@@ -2,6 +2,17 @@
 
 All notable changes to Dopbase are documented in this file.
 
+## Unreleased
+
+### Added
+
+- `npm install --global dopbase` installs the CLI on macOS, Linux and
+  Windows. npm downloads only the build for your machine and runs no install
+  script, so pnpm, Bun and `--ignore-scripts` work too. See the
+  [quick start](docs/guide/quick-start.md).
+- `dopbase update` tells a binary installed with npm to upgrade with
+  `npm install --global dopbase@latest` instead of the install script.
+
 ## 0.2.5 - 2026-12-18
 
 [Dopbase](https://dopbase.com) 0.2.5 is a small release.
