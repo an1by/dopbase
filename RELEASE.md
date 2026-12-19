@@ -301,12 +301,18 @@ bun run publish:npm -- --version <version> --assets /tmp/dopbase-release --dry-r
 bun run publish:npm -- --version <version> --assets /tmp/dopbase-release
 ```
 
-Then, for each of the six packages on npmjs.com, open Settings, add a trusted
-publisher for GitHub Actions with organization `dophq`, repository `dopbase`
-and workflow `release.yml`, and set publishing access to require two-factor
-authentication and disallow tokens. A new trusted publisher expires unless the
-workflow publishes with it within two days, so set it up shortly before the
-next release, or re-add it if it lapses.
+Then, for each of the six packages on npmjs.com, open Settings, then Trusted
+publishing, and add a GitHub Actions publisher with organization `dophq`,
+repository `dopbase` and workflow filename `release.yml`. Under allowed
+actions, also allow `npm publish`: new publishers allow only
+`npm stage publish` by default, and the workflow runs `npm publish`. Then, in
+Publishing access, choose "Require two-factor authentication and disallow
+tokens".
+
+A new trusted publisher expires unless the workflow publishes with it within
+two days, so set it up shortly before the next release tag, or delete and
+re-add it if it lapses. Until all six are set up, the `Publish npm packages`
+job fails, though the GitHub release and the Docker image still go out.
 
 ## release instruction
 
