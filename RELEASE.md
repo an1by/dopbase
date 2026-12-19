@@ -211,13 +211,16 @@ Watch the `Release` GitHub Actions workflow triggered by the tag. It must:
 - pass the e2e suites on the linux amd64 release binary;
 - generate `checksums.txt`;
 - generate notes from `CHANGELOG.md` and `.github/RELEASE_TEMPLATE.md`;
-- publish the GitHub release and all six assets; and
+- publish the GitHub release and all six assets;
+- publish `dopbase@<version>` and the five `@dopbase/<os>-<arch>` packages to
+  npm; and
 - push `dopbase/dopbase:<version>` and `latest` to Docker Hub for
   linux/amd64 and linux/arm64.
 
 The release is complete only when the workflow succeeds, the GitHub release
 named `Dopbase <version>` is visible with its notes, four tar.gz archives, the
-Windows zip, and `checksums.txt`, and Docker Hub lists the new tag. Report the release URL and
+Windows zip, and `checksums.txt`, npm shows `<version>` as the latest
+`dopbase`, and Docker Hub lists the new tag. Report the release URL and
 workflow result to the owner.
 
 The source map upload signs in with the `SENTRY_AUTH_TOKEN` repository secret,
@@ -265,6 +268,45 @@ After the push, the job copies `docker/DOCKERHUB.md` to the Docker Hub page.
 That step runs even when the image was already there, so re-running the job
 fixes a page an earlier run couldn't update. After a `publish:docker` run by
 hand, paste `docker/DOCKERHUB.md` on the repository page if it changed.
+
+## 10. The npm packages
+
+The `Publish npm packages` job runs `bun run publish:npm` on the verified
+bundle once the GitHub release is out. It builds one package per archive,
+named in `npm/platforms.json` (`@dopbase/darwin-arm64`, `@dopbase/linux-x64`
+and so on), with the binary in `bin/`. Then it builds `dopbase`, which holds
+the `npm/bin/dopbase.js` launcher and lists every platform package as an
+optional dependency at the same version. npm installs only the one that
+matches the machine.
+
+The script stops when an archive doesn't match `checksums.txt`, or when npm's
+latest `dopbase` is newer than the release, since npm would otherwise make the
+older version `latest`. It skips any package npm already has at this version
+and publishes the platform packages before `dopbase`. If the job fails
+halfway, re-run it.
+
+There is no npm token. Each of the six packages has a trusted publisher on
+npmjs.com that names this repository and `release.yml`, and npm attaches
+provenance to every publish from the workflow.
+
+### First publish
+
+npm can only add a trusted publisher to a package that exists, so the first
+version goes out by hand from an npm account that owns the `@dopbase` scope:
+
+```bash
+gh release download <version> --repo dophq/dopbase --dir /tmp/dopbase-release
+npm login
+bun run publish:npm -- --version <version> --assets /tmp/dopbase-release --dry-run
+bun run publish:npm -- --version <version> --assets /tmp/dopbase-release
+```
+
+Then, for each of the six packages on npmjs.com, open Settings, add a trusted
+publisher for GitHub Actions with organization `dophq`, repository `dopbase`
+and workflow `release.yml`, and set publishing access to require two-factor
+authentication and disallow tokens. A new trusted publisher expires unless the
+workflow publishes with it within two days, so set it up shortly before the
+next release, or re-add it if it lapses.
 
 ## release instruction
 
