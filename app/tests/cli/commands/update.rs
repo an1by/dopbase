@@ -118,6 +118,23 @@ fn a_binary_outside_node_modules_counts_as_standalone() {
   }
 }
 
+#[test]
+fn an_executable_path_the_os_refuses_counts_as_standalone() {
+  let refused = std::io::Error::new(std::io::ErrorKind::NotFound, "no /proc/self/exe");
+
+  assert_eq!(Install::from_current_exe(Err(refused)), Install::Standalone);
+}
+
+#[test]
+fn the_current_executable_path_decides_the_install() {
+  let path = Path::new("/usr/local/lib/node_modules/@dopbase/linux-x64/bin/dopbase");
+
+  assert_eq!(
+    Install::from_current_exe(Ok(path.to_path_buf())),
+    Install::Npm
+  );
+}
+
 #[tokio::test]
 async fn release_check_uses_the_http_contract_and_reports_availability() {
   use app::cli::commands::update::check_release;

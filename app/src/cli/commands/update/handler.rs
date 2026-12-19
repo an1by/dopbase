@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anstyle::{AnsiColor, Color, Effects, Style};
@@ -31,7 +32,10 @@ pub async fn run(json_output: bool) -> Result<i32> {
   if json_output {
     println!("{}", serde_json::to_string_pretty(&status)?);
   } else if status.update_available {
-    anstream::println!("{}", update_message(&status, Install::current()));
+    anstream::println!(
+      "{}",
+      update_message(&status, Install::from_current_exe(std::env::current_exe()))
+    );
   } else {
     println!(
       "dopbase {current} is up to date (latest release {}).",
@@ -66,10 +70,10 @@ impl Install {
     }
   }
 
-  /// A path the OS won't give gets the installer's instructions, the
-  /// common case.
-  fn current() -> Self {
-    std::env::current_exe()
+  /// Takes what `std::env::current_exe` returned. A path the OS won't
+  /// give gets the installer's instructions, the common case.
+  pub fn from_current_exe(executable: io::Result<PathBuf>) -> Self {
+    executable
       .map(|path| Self::of(&path))
       .unwrap_or(Self::Standalone)
   }
