@@ -1,4 +1,6 @@
-use app::cli::update::{UpdateStatus, parse_release, parse_version, update_message};
+use std::path::Path;
+
+use app::cli::update::{Install, UpdateStatus, parse_release, parse_version, update_message};
 use serde_json::{Value, json};
 
 #[test]
@@ -64,7 +66,7 @@ fn update_message_explains_how_to_install_safely() {
     release_url: "https://github.com/dopbase/dopbase/releases/tag/0.1.0".into(),
   };
 
-  let message = update_message(&status);
+  let message = update_message(&status, Install::Standalone);
 
   assert!(message.contains("A new Dopbase release is available"));
   assert!(message.contains("Current version  \u{1b}[36m0.0.12"));
@@ -78,6 +80,59 @@ fn update_message_explains_how_to_install_safely() {
     assert!(!message.contains("install.sh"));
   }
   assert!(message.contains("https://github.com/dopbase/dopbase/releases/tag/0.1.0"));
+}
+
+#[test]
+fn update_message_tells_an_npm_install_to_upgrade_through_npm() {
+  let status = UpdateStatus {
+    current_version: "0.2.5",
+    latest_version: "0.2.6".into(),
+    update_available: true,
+    release_url: "https://github.com/dopbase/dopbase/releases/tag/0.2.6".into(),
+  };
+
+  let message = update_message(&status, Install::Npm);
+
+  assert!(message.contains("npm install --global dopbase@latest"));
+  assert!(!message.contains("install.sh"));
+  assert!(!message.contains("windows_amd64.zip"));
+}
+
+#[test]
+fn a_binary_inside_node_modules_counts_as_an_npm_install() {
+  for path in [
+    "/usr/local/lib/node_modules/@dopbase/darwin-arm64/bin/dopbase",
+    "/home/dev/.local/share/pnpm/global/5/.pnpm/@dopbase+linux-x64@0.2.6/node_modules/@dopbase/linux-x64/bin/dopbase",
+  ] {
+    assert_eq!(Install::of(Path::new(path)), Install::Npm, "{path}");
+  }
+}
+
+#[test]
+fn a_binary_outside_node_modules_counts_as_standalone() {
+  for path in [
+    "/home/dev/.local/bin/dopbase",
+    "/opt/node_modules_backup/dopbase",
+  ] {
+    assert_eq!(Install::of(Path::new(path)), Install::Standalone, "{path}");
+  }
+}
+
+#[test]
+fn an_executable_path_the_os_refuses_counts_as_standalone() {
+  let refused = std::io::Error::new(std::io::ErrorKind::NotFound, "no /proc/self/exe");
+
+  assert_eq!(Install::from_current_exe(Err(refused)), Install::Standalone);
+}
+
+#[test]
+fn the_current_executable_path_decides_the_install() {
+  let path = Path::new("/usr/local/lib/node_modules/@dopbase/linux-x64/bin/dopbase");
+
+  assert_eq!(
+    Install::from_current_exe(Ok(path.to_path_buf())),
+    Install::Npm
+  );
 }
 
 #[tokio::test]

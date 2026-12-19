@@ -1,3 +1,5 @@
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anstyle::{AnsiColor, Color, Effects, Style};
@@ -30,7 +32,10 @@ pub async fn run(json_output: bool) -> Result<i32> {
   if json_output {
     println!("{}", serde_json::to_string_pretty(&status)?);
   } else if status.update_available {
-    anstream::println!("{}", update_message(&status));
+    anstream::println!(
+      "{}",
+      update_message(&status, Install::from_current_exe(std::env::current_exe()))
+    );
   } else {
     println!(
       "dopbase {current} is up to date (latest release {}).",
@@ -40,18 +45,51 @@ pub async fn run(json_output: bool) -> Result<i32> {
   Ok(0)
 }
 
+/// How this copy of dopbase was installed, which decides the upgrade
+/// command `dopbase update` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Install {
+  /// install.sh, install.ps1, or a binary put in place by hand.
+  Standalone,
+  /// The dopbase npm package. Upgrading it any other way leaves two copies
+  /// on PATH, and the npm one keeps winning.
+  Npm,
+}
+
+impl Install {
+  /// npm, pnpm, Yarn and Bun all keep the binary under `node_modules`, in
+  /// the `@dopbase/<os>-<arch>` package.
+  pub fn of(executable: &Path) -> Self {
+    if executable
+      .components()
+      .any(|component| component.as_os_str() == "node_modules")
+    {
+      Self::Npm
+    } else {
+      Self::Standalone
+    }
+  }
+
+  /// Takes what `std::env::current_exe` returned. A path the OS won't
+  /// give gets the installer's instructions, the common case.
+  pub fn from_current_exe(executable: io::Result<PathBuf>) -> Self {
+    executable
+      .map(|path| Self::of(&path))
+      .unwrap_or(Self::Standalone)
+  }
+}
+
 #[doc(hidden)]
-pub fn update_message(status: &UpdateStatus) -> String {
-  // install.sh doesn't run on Windows, so Windows gets the release archive.
-  #[cfg(not(windows))]
-  let install =
-    format!("Then run:\n\n  {COMMAND}curl -fsSL https://dopbase.com/install.sh | sh{COMMAND:#}");
-  #[cfg(windows)]
-  let install = format!(
-    "Then download {COMMAND}dopbase_{}_windows_amd64.zip{COMMAND:#} from the release page\n\
-     and replace dopbase.exe with the one inside.",
-    status.latest_version
-  );
+pub fn update_message(
+  status: &UpdateStatus,
+  install: Install,
+) -> String {
+  let install = match install {
+    Install::Npm => {
+      format!("Then run:\n\n  {COMMAND}npm install --global dopbase@latest{COMMAND:#}")
+    }
+    Install::Standalone => standalone_install(status),
+  };
   format!(
     "{HEADING}A new Dopbase release is available{HEADING:#}\n\n\
      Current version  {VERSION}{}{VERSION:#}\n\
@@ -60,6 +98,21 @@ pub fn update_message(status: &UpdateStatus) -> String {
      {HEADING}Stop every running Dopbase server before updating.{HEADING:#}\n\
      {install}",
     status.current_version, status.latest_version, status.release_url
+  )
+}
+
+// install.sh doesn't run on Windows, so Windows gets the release archive.
+#[cfg(not(windows))]
+fn standalone_install(_status: &UpdateStatus) -> String {
+  format!("Then run:\n\n  {COMMAND}curl -fsSL https://dopbase.com/install.sh | sh{COMMAND:#}")
+}
+
+#[cfg(windows)]
+fn standalone_install(status: &UpdateStatus) -> String {
+  format!(
+    "Then download {COMMAND}dopbase_{}_windows_amd64.zip{COMMAND:#} from the release page\n\
+     and replace dopbase.exe with the one inside.",
+    status.latest_version
   )
 }
 

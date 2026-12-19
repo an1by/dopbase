@@ -70,6 +70,12 @@ reaches only the secrets you grant it.
    irm https://dopbase.com/install.ps1 | iex
    ```
 
+   Or, on any of them, with npm:
+
+   ```bash
+   npm install --global dopbase
+   ```
+
 2. Connect to your server. Skip this step for a server on this machine, which
    the CLI uses by default:
 

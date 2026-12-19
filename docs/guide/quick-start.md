@@ -42,6 +42,19 @@ same way the shell installer does. It installs `dopbase.exe` in
 Terminals that were already open need a restart to see it. Run the same line
 to update. Windows 11 on ARM runs the AMD64 build under emulation.
 
+If you already use Node.js, npm installs the same binary on macOS, Linux and
+Windows:
+
+```bash
+npm install --global dopbase
+```
+
+npm downloads only the build for your machine, from a `@dopbase/<os>-<arch>`
+package, and runs no install script, so pnpm, Bun and `--ignore-scripts` work
+too. Install it globally: the binary is also the server, so it doesn't belong
+in a project's dependencies. Run `npm install --global dopbase@latest` to
+update.
+
 Add the reported installation directory to `PATH` if the installer asks you
 to, then confirm the installation:
 

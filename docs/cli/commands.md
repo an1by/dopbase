@@ -115,6 +115,13 @@ On Windows, run this in PowerShell:
 irm https://dopbase.com/install.ps1 | iex
 ```
 
+A binary installed with npm prints this instead, on every platform, since
+running the installer would leave a second copy on `PATH`:
+
+```sh
+npm install --global dopbase@latest
+```
+
 The command exits with status 0 whether or not an update is available, and with
 status 1 when the release cannot be queried. Run it with `--json` for
 automation. No other command contacts GitHub.

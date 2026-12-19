@@ -41,7 +41,7 @@
     "coverage:app": "bun run prepare:app && cargo llvm-cov --manifest-path app/Cargo.toml --locked --all-targets --all-features --summary-only && cargo llvm-cov report --manifest-path app/Cargo.toml --html",
     "coverage:ui:open": "open ui/coverage/index.html",
     "coverage:app:open": "open app/target/llvm-cov/html/index.html",
-    "test:github": "bun test --timeout 60000 scripts/github-templates.test.ts scripts/release.test.ts",
+    "test:github": "bun test --timeout 60000 scripts/github-templates.test.ts scripts/release.test.ts scripts/npm-publish.test.ts",
     "clean:docs": "rm -rf ./docs/.vitepress/dist/",
     "clean:ui": "rm -rf ./ui/dist",
     "clean:app": "cargo clean --manifest-path app/Cargo.toml",
@@ -62,7 +62,8 @@
     "preview:ui": "bun run --cwd ui preview",
     "preview:docs": "bun run --cwd docs preview",
     "publish:docs": "bun run --cwd docs deploy",
-    "publish:docker": "bun ./scripts/docker-publish.ts"
+    "publish:docker": "bun ./scripts/docker-publish.ts",
+    "publish:npm": "bun ./scripts/npm-publish.ts"
   },
   "devDependencies": {
     "@types/bun": "1.4.3",
