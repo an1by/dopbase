@@ -1,10 +1,5 @@
 use crate::utils::time::Stamp;
-use std::{
-  fs::{self, OpenOptions},
-  io::Write,
-  path::Path,
-  sync::{Arc, RwLock},
-};
+use std::{fs, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use chacha20poly1305::{
@@ -20,9 +15,64 @@ const VERIFICATION_TEXT: &[u8] = b"dopbase-master-key-v1";
 /// stored ciphertext is the value's length plus this.
 pub const VALUE_TAG_BYTES: i64 = 16;
 
+/// The master key: exactly 32 bytes, wiped from memory when dropped.
+/// `Debug` never prints it, and two keys compare in constant time.
+#[derive(Clone)]
+pub struct MasterKey(Zeroizing<[u8; 32]>);
+
+impl MasterKey {
+  pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+    if bytes.len() != 32 {
+      bail!("master key must contain exactly 32 bytes");
+    }
+    let mut key = Zeroizing::new([0_u8; 32]);
+    key.copy_from_slice(bytes);
+    Ok(Self(key))
+  }
+
+  fn generate() -> Result<Self> {
+    let mut key = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(key.as_mut_slice())?;
+    Ok(Self(key))
+  }
+
+  pub fn as_bytes(&self) -> &[u8; 32] {
+    &self.0
+  }
+
+  /// The cipher keyed with this key. The type carries the length, so
+  /// building it cannot fail.
+  fn cipher(&self) -> XChaCha20Poly1305 {
+    XChaCha20Poly1305::new(self.as_bytes().into())
+  }
+}
+
+impl PartialEq for MasterKey {
+  fn eq(
+    &self,
+    other: &Self,
+  ) -> bool {
+    use subtle::ConstantTimeEq;
+    bool::from(self.0.as_slice().ct_eq(other.0.as_slice()))
+  }
+}
+
+impl Eq for MasterKey {}
+
+impl std::fmt::Debug for MasterKey {
+  fn fmt(
+    &self,
+    f: &mut std::fmt::Formatter<'_>,
+  ) -> std::fmt::Result {
+    f.write_str("MasterKey(..)")
+  }
+}
+
 #[derive(Clone)]
 pub struct CryptoService {
-  master_key: Arc<RwLock<Zeroizing<Vec<u8>>>>,
+  // Read on every request and never replaced while the server runs, so a
+  // shared pointer is enough and no lock is needed.
+  master_key: Arc<MasterKey>,
 }
 
 /// How the master key file on disk compares with the key the server loaded.
@@ -46,7 +96,7 @@ impl KeyFileState {
   }
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub struct EncryptedValue {
   pub ciphertext: Vec<u8>,
   pub value_nonce: Vec<u8>,
@@ -70,15 +120,13 @@ impl CryptoService {
     } else {
       read_key_file(path)?
     };
-    let service = Self {
-      master_key: Arc::new(RwLock::new(Zeroizing::new(key))),
-    };
+    let service = Self::from_key(key);
 
     if let Some((ciphertext, nonce)) = record {
       let clear = service
         .decrypt_master(&ciphertext, &nonce, b"instance-verification")
         .context("configured master key does not match this database")?;
-      if clear != VERIFICATION_TEXT {
+      if clear.as_slice() != VERIFICATION_TEXT {
         bail!("configured master key does not match this database");
       }
     } else {
@@ -105,13 +153,11 @@ impl CryptoService {
     let (ciphertext, nonce) = record.context(
       "this instance has never been started, so it has no master key yet. Start the server once first",
     )?;
-    let service = Self {
-      master_key: Arc::new(RwLock::new(Zeroizing::new(read_key_file(path)?))),
-    };
+    let service = Self::from_key(read_key_file(path)?);
     let clear = service
       .decrypt_master(&ciphertext, &nonce, b"instance-verification")
       .context("configured master key does not match this database")?;
-    if clear != VERIFICATION_TEXT {
+    if clear.as_slice() != VERIFICATION_TEXT {
       bail!("configured master key does not match this database");
     }
     Ok(service)
@@ -126,8 +172,7 @@ impl CryptoService {
     use subtle::ConstantTimeEq;
     match fs::read(path).map(Zeroizing::new) {
       Ok(bytes) => {
-        let key = self.master_key.read().unwrap();
-        if bool::from(bytes.as_slice().ct_eq(key.as_slice())) {
+        if bool::from(bytes.as_slice().ct_eq(self.master_key.as_bytes())) {
           KeyFileState::Matches
         } else {
           KeyFileState::Changed
@@ -138,22 +183,9 @@ impl CryptoService {
     }
   }
 
-  pub fn master_key_bytes(&self) -> Vec<u8> {
-    self.master_key.read().unwrap().to_vec()
-  }
-
-  pub fn replace_master_key(
-    &self,
-    path: &Path,
-    new_key: &[u8],
-  ) -> Result<()> {
-    if new_key.len() != 32 {
-      bail!("master key must contain exactly 32 bytes");
-    }
-    write_key_file(path, new_key)?;
-    let mut lock = self.master_key.write().unwrap();
-    *lock = Zeroizing::new(new_key.to_vec());
-    Ok(())
+  /// The key this server runs with.
+  pub fn master_key(&self) -> &MasterKey {
+    &self.master_key
   }
 
   pub fn encrypt(
@@ -163,12 +195,11 @@ impl CryptoService {
     key: &str,
     version: i64,
   ) -> Result<EncryptedValue> {
-    let mut data_key = Zeroizing::new(vec![0_u8; 32]);
-    getrandom::fill(&mut data_key)?;
+    let mut data_key = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(data_key.as_mut_slice())?;
     let aad = aad(environment_id, key, version);
     let value_nonce = random_nonce()?;
-    let cipher = XChaCha20Poly1305::new_from_slice(&data_key).expect("32-byte key");
-    let ciphertext = cipher
+    let ciphertext = XChaCha20Poly1305::new((&*data_key).into())
       .encrypt(
         XNonce::from_slice(&value_nonce),
         Payload {
@@ -177,7 +208,7 @@ impl CryptoService {
         },
       )
       .map_err(|_| anyhow::anyhow!("secret encryption failed"))?;
-    let (wrapped_key, key_nonce) = self.encrypt_master(&data_key, &aad)?;
+    let (wrapped_key, key_nonce) = self.encrypt_master(data_key.as_slice(), &aad)?;
     Ok(EncryptedValue {
       ciphertext,
       value_nonce,
@@ -194,13 +225,13 @@ impl CryptoService {
     version: i64,
   ) -> Result<Zeroizing<Vec<u8>>> {
     let aad = aad(environment_id, key, version);
-    let data_key =
-      Zeroizing::new(self.decrypt_master(&encrypted.wrapped_key, &encrypted.key_nonce, &aad)?);
+    let data_key = self.decrypt_master(&encrypted.wrapped_key, &encrypted.key_nonce, &aad)?;
+    // Fallible on purpose: a data key's length comes from stored data.
     let cipher = XChaCha20Poly1305::new_from_slice(&data_key)
       .map_err(|_| anyhow::anyhow!("invalid data key"))?;
     let clear = cipher
       .decrypt(
-        XNonce::from_slice(&encrypted.value_nonce),
+        stored_nonce(&encrypted.value_nonce)?,
         Payload {
           msg: &encrypted.ciphertext,
           aad: &aad,
@@ -216,9 +247,9 @@ impl CryptoService {
     aad: &[u8],
   ) -> Result<(Vec<u8>, Vec<u8>)> {
     let nonce = random_nonce()?;
-    let key = self.master_key.read().unwrap();
-    let cipher = XChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
-    let ciphertext = cipher
+    let ciphertext = self
+      .master_key
+      .cipher()
       .encrypt(XNonce::from_slice(&nonce), Payload { msg: value, aad })
       .map_err(|_| anyhow::anyhow!("key wrapping failed"))?;
     Ok((ciphertext, nonce))
@@ -229,20 +260,18 @@ impl CryptoService {
     ciphertext: &[u8],
     nonce: &[u8],
     aad: &[u8],
-  ) -> Result<Vec<u8>> {
-    if nonce.len() != 24 {
-      bail!("invalid nonce");
-    }
-    let key = self.master_key.read().unwrap();
-    let cipher = XChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
-    cipher
+  ) -> Result<Zeroizing<Vec<u8>>> {
+    self
+      .master_key
+      .cipher()
       .decrypt(
-        XNonce::from_slice(nonce),
+        stored_nonce(nonce)?,
         Payload {
           msg: ciphertext,
           aad,
         },
       )
+      .map(Zeroizing::new)
       .map_err(|_| anyhow::anyhow!("key authentication failed"))
   }
 
@@ -251,9 +280,9 @@ impl CryptoService {
     payload: &[u8],
   ) -> Result<Vec<u8>> {
     let nonce = random_nonce()?;
-    let key = self.master_key.read().unwrap();
-    let cipher = XChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
-    let ciphertext = cipher
+    let ciphertext = self
+      .master_key
+      .cipher()
       .encrypt(
         XNonce::from_slice(&nonce),
         Payload {
@@ -273,25 +302,21 @@ impl CryptoService {
     &self,
     data: &[u8],
   ) -> Result<Vec<u8>> {
-    let key = self.master_key.read().unwrap();
-    Self::decrypt_backup_payload(data, &key)
+    Self::decrypt_backup_payload(data, &self.master_key)
   }
 
   pub fn decrypt_backup_with_key(
     data: &[u8],
-    key: &[u8],
+    key: &MasterKey,
   ) -> Result<Vec<u8>> {
     Self::decrypt_backup_payload(data, key)
   }
 
   fn decrypt_backup_payload(
     data: &[u8],
-    key: &[u8],
+    key: &MasterKey,
   ) -> Result<Vec<u8>> {
     const MAGIC: &[u8] = b"DOPBASE_BK1\0";
-    if key.len() != 32 {
-      bail!("master key must contain exactly 32 bytes");
-    }
     if data.len() < MAGIC.len() + 24 + 16 {
       bail!("invalid backup file: file too short");
     }
@@ -300,8 +325,8 @@ impl CryptoService {
     }
     let nonce = &data[MAGIC.len()..MAGIC.len() + 24];
     let ciphertext = &data[MAGIC.len() + 24..];
-    let cipher = XChaCha20Poly1305::new_from_slice(key).expect("32-byte key");
-    cipher
+    key
+      .cipher()
       .decrypt(
         XNonce::from_slice(nonce),
         Payload {
@@ -312,27 +337,24 @@ impl CryptoService {
       .map_err(|_| anyhow::anyhow!("backup decryption/authentication failed"))
   }
 
-  pub fn from_key(key: Vec<u8>) -> Self {
+  pub fn from_key(key: MasterKey) -> Self {
     Self {
-      master_key: Arc::new(RwLock::new(Zeroizing::new(key))),
+      master_key: Arc::new(key),
     }
   }
 }
 
 pub async fn rekey_database(
   pool: &SqlitePool,
-  old_master_key: &[u8],
-  new_master_key: &[u8],
+  old_master_key: &MasterKey,
+  new_master_key: &MasterKey,
 ) -> Result<()> {
   if old_master_key == new_master_key {
     return Ok(());
   }
-  if old_master_key.len() != 32 || new_master_key.len() != 32 {
-    bail!("master keys must be exactly 32 bytes");
-  }
 
-  let old_crypto = CryptoService::from_key(old_master_key.to_vec());
-  let new_crypto = CryptoService::from_key(new_master_key.to_vec());
+  let old_crypto = CryptoService::from_key(old_master_key.clone());
+  let new_crypto = CryptoService::from_key(new_master_key.clone());
   // Reads every row before rewriting it, so take the write lock first.
   let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -347,7 +369,7 @@ pub async fn rekey_database(
     let clear = old_crypto
       .decrypt_master(&ciphertext, &nonce, b"instance-verification")
       .context("provided master key cannot decrypt instance metadata")?;
-    if clear != VERIFICATION_TEXT {
+    if clear.as_slice() != VERIFICATION_TEXT {
       bail!("provided master key verification text mismatch");
     }
     let (new_cipher, new_nonce) =
@@ -426,46 +448,18 @@ pub fn sso_client_secret_aad(provider_id: &str) -> Vec<u8> {
   format!("sso_provider:{provider_id}:client_secret").into_bytes()
 }
 
-pub fn parse_master_key(input: &[u8]) -> Result<Vec<u8>> {
+/// A master key given as 32 raw bytes or as 64 hex characters.
+pub fn parse_master_key(input: &[u8]) -> Result<MasterKey> {
   if input.len() == 32 {
-    return Ok(input.to_vec());
+    return MasterKey::from_slice(input);
   }
   let trimmed = std::str::from_utf8(input).map(|s| s.trim()).unwrap_or("");
   if trimmed.len() == 64
-    && let Ok(bytes) = hex::decode(trimmed)
-    && bytes.len() == 32
+    && let Ok(bytes) = hex::decode(trimmed).map(Zeroizing::new)
   {
-    return Ok(bytes);
+    return MasterKey::from_slice(&bytes);
   }
   bail!("master key must contain 32 raw bytes or 64-character hex string");
-}
-
-pub fn write_key_file(
-  path: &Path,
-  bytes: &[u8],
-) -> Result<()> {
-  if bytes.len() != 32 {
-    bail!("master key must contain exactly 32 bytes");
-  }
-  if let Some(parent) = path.parent() {
-    fs::create_dir_all(parent)?;
-  }
-  let temp_path = path.with_extension("tmp");
-  let mut options = OpenOptions::new();
-  options.write(true).create(true).truncate(true);
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600);
-  }
-  let mut file = options
-    .open(&temp_path)
-    .with_context(|| format!("failed to create temp master key {}", temp_path.display()))?;
-  file.write_all(bytes)?;
-  file.sync_all()?;
-  fs::rename(&temp_path, path)
-    .with_context(|| format!("failed to atomically replace master key {}", path.display()))?;
-  Ok(())
 }
 
 fn aad(
@@ -482,18 +476,25 @@ fn random_nonce() -> Result<Vec<u8>> {
   Ok(nonce)
 }
 
-fn read_key_file(path: &Path) -> Result<Vec<u8>> {
-  let bytes =
-    fs::read(path).with_context(|| format!("failed to read master key {}", path.display()))?;
-  if bytes.len() != 32 {
-    bail!("master key must contain exactly 32 bytes");
+/// A nonce read back from the database or a backup, as the cipher takes it.
+/// `XNonce::from_slice` panics on any length but 24.
+fn stored_nonce(bytes: &[u8]) -> Result<&XNonce> {
+  if bytes.len() != 24 {
+    bail!("invalid nonce");
   }
-  Ok(bytes)
+  Ok(XNonce::from_slice(bytes))
 }
 
-fn generate_key_file(path: &Path) -> Result<Vec<u8>> {
-  let mut bytes = vec![0_u8; 32];
-  getrandom::fill(&mut bytes)?;
-  write_key_file(path, &bytes)?;
-  Ok(bytes)
+fn read_key_file(path: &Path) -> Result<MasterKey> {
+  let bytes = fs::read(path)
+    .map(Zeroizing::new)
+    .with_context(|| format!("failed to read master key {}", path.display()))?;
+  MasterKey::from_slice(&bytes)
+}
+
+fn generate_key_file(path: &Path) -> Result<MasterKey> {
+  let key = MasterKey::generate()?;
+  crate::utils::private_file::write(path, key.as_bytes(), false)
+    .with_context(|| format!("failed to write master key {}", path.display()))?;
+  Ok(key)
 }

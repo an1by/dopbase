@@ -4,7 +4,14 @@ import SsoLinkCard from "./components/SsoLinkCard.vue";
 import PersonalTokensCard from "./components/PersonalTokensCard.vue";
 import { DashboardLayout } from "~/layouts";
 import PageHeader from "~/components/app/PageHeader.vue";
-import { DbAlert, DbButton, DbInput, DbModal, DbTabNav } from "~/components/ui";
+import {
+  DbAlert,
+  DbButton,
+  DbExpand,
+  DbInput,
+  DbModal,
+  DbTabNav,
+} from "~/components/ui";
 
 /**
  * Account — your profile and sign-in, and the tokens your role may hold.
@@ -195,7 +202,9 @@ const {
           type="password"
           autocomplete="new-password"
           :error="fieldErrors.confirmPassword" />
-        <DbAlert v-if="formError">{{ formError }}</DbAlert>
+        <DbExpand gap="1rem">
+          <DbAlert v-if="formError">{{ formError }}</DbAlert>
+        </DbExpand>
       </form>
       <template #footer>
         <DbButton

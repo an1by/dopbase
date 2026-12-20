@@ -187,6 +187,10 @@ impl Editor {
       .stdin(Stdio::inherit())
       .stdout(Stdio::inherit())
       .stderr(Stdio::inherit());
+    // SAFETY: the closure runs in the forked child before exec, where only
+    // async-signal-safe calls are allowed. `umask` is one and cannot fail,
+    // and the closure does nothing else: no allocation, no lock, no
+    // captured state.
     #[cfg(unix)]
     unsafe {
       command.pre_exec(|| {
@@ -199,7 +203,7 @@ impl Editor {
 }
 
 pub struct Session {
-  directory: Option<TempDir>,
+  directory: TempDir,
   _lock: File,
   child: Option<Child>,
   _terminal: TerminalRestore,
@@ -212,7 +216,7 @@ impl Session {
     {
       use std::os::unix::fs::{MetadataExt, PermissionsExt};
       let parent = fs::metadata(root.parent().context("editor session root has no parent")?)?;
-      if parent.uid() != unsafe { nix::libc::geteuid() } || parent.permissions().mode() & 0o022 != 0
+      if parent.uid() != nix::unistd::geteuid().as_raw() || parent.permissions().mode() & 0o022 != 0
       {
         bail!("editor session parent must be owned by you and not writable by other users");
       }
@@ -248,7 +252,7 @@ impl Session {
     drop(file);
     drop(registry_lock);
     Ok(Self {
-      directory: Some(directory),
+      directory,
       _lock: lock,
       child: None,
       _terminal: TerminalRestore::capture(),
@@ -256,11 +260,7 @@ impl Session {
   }
 
   pub fn path(&self) -> &Path {
-    self
-      .directory
-      .as_ref()
-      .expect("active editor session")
-      .path()
+    self.directory.path()
   }
   pub fn file_path(&self) -> PathBuf {
     self.path().join("secrets.env")
@@ -301,11 +301,11 @@ impl Session {
       .command(self)?
       .spawn()
       .context("failed to start editor")?;
-    self.child = Some(child);
+    // Kept on the session while it runs, so `close` can stop an editor
+    // whose wait was cancelled.
     let status = self
       .child
-      .as_mut()
-      .unwrap()
+      .insert(child)
       .wait()
       .await
       .context("failed to wait for editor")?;
@@ -316,12 +316,21 @@ impl Session {
     Ok(())
   }
 
-  pub async fn close(mut self) -> Result<()> {
-    if let Some(mut child) = self.child.take() {
+  pub async fn close(self) -> Result<()> {
+    // `_lock` and `_terminal` are bound too, so the lock is held and the
+    // terminal left alone until the directory is gone.
+    let Self {
+      directory,
+      child,
+      _lock,
+      _terminal,
+    } = self;
+    if let Some(mut child) = child {
+      // The editor may have exited already, and then there is nothing to
+      // kill. The wait below reports a real failure.
       let _ = child.start_kill();
       child.wait().await.context("failed to stop editor")?;
     }
-    let directory = self.directory.take().unwrap();
     let path = directory.path().to_owned();
     directory.close().with_context(|| {
       format!(
@@ -384,7 +393,7 @@ fn check_file(file: &File) -> Result<()> {
   #[cfg(unix)]
   {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if metadata.uid() != unsafe { nix::libc::geteuid() }
+    if metadata.uid() != nix::unistd::geteuid().as_raw()
       || metadata.permissions().mode() & 0o077 != 0
       || metadata.nlink() != 1
     {
@@ -402,7 +411,7 @@ fn secure_directory(path: &Path) -> Result<()> {
   #[cfg(unix)]
   {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if metadata.uid() != unsafe { nix::libc::geteuid() } {
+    if metadata.uid() != nix::unistd::geteuid().as_raw() {
       bail!("editor directory must be owned by you");
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
@@ -418,7 +427,7 @@ fn check_directory(path: &Path) -> Result<()> {
   #[cfg(unix)]
   {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if metadata.uid() != unsafe { nix::libc::geteuid() }
+    if metadata.uid() != nix::unistd::geteuid().as_raw()
       || metadata.permissions().mode() & 0o077 != 0
     {
       bail!("editor directory must be owned by you and private");
@@ -435,15 +444,13 @@ impl TerminalRestore {
   fn capture() -> Self {
     #[cfg(unix)]
     {
-      let mut original = std::mem::MaybeUninit::uninit();
-      let original = unsafe {
-        if nix::libc::tcgetattr(0, original.as_mut_ptr()) == 0 {
-          Some(original.assume_init())
-        } else {
-          None
-        }
-      };
-      Self { original }
+      // `None` when stdin is closed or is not a terminal: nothing to
+      // restore then.
+      Self {
+        original: nix::sys::termios::tcgetattr(std::io::stdin())
+          .ok()
+          .map(Into::into),
+      }
     }
     #[cfg(not(unix))]
     {
@@ -454,10 +461,14 @@ impl TerminalRestore {
 impl Drop for TerminalRestore {
   fn drop(&mut self) {
     #[cfg(unix)]
-    if let Some(original) = &self.original {
-      unsafe {
-        nix::libc::tcsetattr(0, nix::libc::TCSANOW, original);
-      }
+    if let Some(original) = self.original {
+      // Best effort: this runs in `Drop`, and when the terminal is gone
+      // there is nothing left to restore.
+      let _ = nix::sys::termios::tcsetattr(
+        std::io::stdin(),
+        nix::sys::termios::SetArg::TCSANOW,
+        &original.into(),
+      );
     }
   }
 }
@@ -465,14 +476,8 @@ impl Drop for TerminalRestore {
 pub(crate) fn disable_core_dumps() -> Result<()> {
   #[cfg(unix)]
   {
-    let limit = nix::libc::rlimit {
-      rlim_cur: 0,
-      rlim_max: 0,
-    };
-    if unsafe { nix::libc::setrlimit(nix::libc::RLIMIT_CORE, &limit) } != 0 {
-      return Err(std::io::Error::last_os_error())
-        .context("failed to disable core dumps for secret editing");
-    }
+    nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)
+      .context("failed to disable core dumps for secret editing")?;
   }
   Ok(())
 }

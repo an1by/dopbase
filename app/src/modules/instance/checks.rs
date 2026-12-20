@@ -16,7 +16,10 @@ use super::model::{
 };
 use crate::{
   config::PublicUrlSource,
-  services::status::{AuditCheck, ReleaseState},
+  services::{
+    crypto::KeyFileState,
+    status::{AuditCheck, ReleaseState},
+  },
   state::AppState,
 };
 
@@ -43,6 +46,27 @@ pub struct Report {
   pub health: HealthReport,
 }
 
+/// What the Status page reads from disk. Read together in one blocking
+/// task, because walking the data directory can be slow.
+struct DiskReadings {
+  database_bytes: Option<u64>,
+  key_file: KeyFileState,
+  disk: Option<DiskHealth>,
+  newest_backup: Option<NewestBackup>,
+}
+
+/// Runs a filesystem reading off the async workers. `None` when the task
+/// itself failed, which is logged.
+pub(super) async fn off_workers<T: Send + 'static>(
+  what: &'static str,
+  read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+  tokio::task::spawn_blocking(read)
+    .await
+    .inspect_err(|error| tracing::warn!(%error, what, "a status disk reading failed"))
+    .ok()
+}
+
 /// Run every check. The audit chain result comes from the cache.
 pub async fn run(
   state: &AppState,
@@ -52,11 +76,29 @@ pub async fn run(
 ) -> Report {
   let now = Utc::now();
   let pool = state.db.pool();
-  let (database_check, database) = database(state, now).await;
-  let (key_check, master_key) = master_key(state, now);
-  let disk = disk_usage(state);
+  let readings = {
+    let state = state.clone();
+    off_workers("status", move || DiskReadings {
+      database_bytes: database_bytes(&state),
+      key_file: state.crypto.key_file_state(&state.config.master_key.path),
+      disk: disk_usage(&state),
+      newest_backup: newest_backup(&state),
+    })
+    .await
+  };
+  // A failed task reads as "unknown" everywhere.
+  let (database_bytes, key_file, disk, newest) = match readings {
+    Some(readings) => (
+      readings.database_bytes,
+      readings.key_file,
+      readings.disk,
+      readings.newest_backup,
+    ),
+    None => (None, KeyFileState::Unreadable, None, None),
+  };
+  let (database_check, database) = database(state, database_bytes, now).await;
+  let (key_check, master_key) = master_key(key_file, now);
   let (audit_check, audit_log) = audit_chain(audit);
-  let newest = newest_backup(state);
 
   let mut checks = vec![database_check, key_check, audit_check];
   checks.push(settle(
@@ -178,21 +220,26 @@ fn settle(
   result.unwrap_or_else(|error| failed(id, what, &error, now))
 }
 
-async fn database(
-  state: &AppState,
-  now: DateTime<Utc>,
-) -> (Check, DatabaseHealth) {
-  let started = Instant::now();
-  let ping = state.db.ping().await;
-  let ping_ms = started.elapsed().as_secs_f64() * 1000.0;
-  let size_bytes = crate::config::database_path(&state.config.database_url)
+/// The database file and its write-ahead log, in bytes.
+fn database_bytes(state: &AppState) -> Option<u64> {
+  crate::config::database_path(&state.config.database_url)
     .ok()
     .and_then(|path| {
       let main = std::fs::metadata(&path).ok()?.len();
       let mut wal = path.into_os_string();
       wal.push("-wal");
       Some(main + std::fs::metadata(wal).map_or(0, |meta| meta.len()))
-    });
+    })
+}
+
+async fn database(
+  state: &AppState,
+  size_bytes: Option<u64>,
+  now: DateTime<Utc>,
+) -> (Check, DatabaseHealth) {
+  let started = Instant::now();
+  let ping = state.db.ping().await;
+  let ping_ms = started.elapsed().as_secs_f64() * 1000.0;
   let (result, ping_ms) = match ping {
     Err(error) => {
       tracing::warn!(%error, "status database ping failed");
@@ -245,14 +292,11 @@ async fn database(
 /// server refuses to start on a key that doesn't match the database, so the
 /// key in memory is always right; the file is what can drift.
 fn master_key(
-  state: &AppState,
+  key_file: KeyFileState,
   now: DateTime<Utc>,
 ) -> (Check, MasterKeyHealth) {
   const RESTART: &str = "Download the key in use now and put it back in place before you restart.";
-  let file = state
-    .crypto
-    .key_file_state(&state.config.master_key.path)
-    .as_str();
+  let file = key_file.as_str();
   let result = match file {
     "matches" => check(
       "master_key.file",
@@ -372,6 +416,18 @@ fn audit_chain(audit: &AuditCheck) -> (Check, AuditLogHealth) {
     checked_at: Some(audit.checked_at.stamp()),
   };
   (result, health)
+}
+
+/// How many backup files are on disk.
+pub(super) fn backup_count(state: &AppState) -> i64 {
+  std::fs::read_dir(state.config.data_dir.join("backups"))
+    .map(|entries| {
+      entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "dop"))
+        .count() as i64
+    })
+    .unwrap_or(0)
 }
 
 pub struct NewestBackup {
@@ -1034,25 +1090,4 @@ pub fn format_count(count: u64) -> String {
     out.push(digit);
   }
   out
-}
-
-/// Binary units, rounded the way the Admin UI's `formatBytes` rounds them,
-/// so a check's value and its card agree.
-pub fn format_bytes(bytes: u64) -> String {
-  const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-  if bytes < 1024 {
-    return format!("{bytes} B");
-  }
-  let mut value = bytes as f64;
-  let mut unit = 0;
-  value /= 1024.0;
-  while value >= 1024.0 && unit < UNITS.len() - 1 {
-    value /= 1024.0;
-    unit += 1;
-  }
-  if value >= 10.0 {
-    format!("{} {}", value.round(), UNITS[unit])
-  } else {
-    format!("{value:.1} {}", UNITS[unit])
-  }
 }

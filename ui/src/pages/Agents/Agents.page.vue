@@ -80,7 +80,7 @@ const tokenUsage = computed(() =>
   <DashboardLayout>
     <div class="page-width flex flex-col gap-5 py-6 lg:py-8">
       <PageHeader
-        title="AI agents"
+        title="AI agents and machine accounts"
         subtitle="Token-only accounts for bots and CI. Each has an owner and never reaches more than that person.">
         <template v-if="canAdd" #actions>
           <DbButton
@@ -109,7 +109,10 @@ const tokenUsage = computed(() =>
         <DbButton size="sm" @click="controller.load">Try again</DbButton>
       </div>
 
-      <div v-else-if="agents === null" class="flex flex-col gap-2">
+      <div
+        v-else-if="agents === null"
+        class="flex flex-col gap-2"
+        data-testid="agents-loading">
         <DbSkeleton
           v-for="line in 3"
           :key="line"
@@ -119,10 +122,17 @@ const tokenUsage = computed(() =>
       <template v-else>
         <DbEmptyState
           v-if="agents.length === 0"
-          title="No AI agents yet"
+          title="No AI agents or machine accounts yet"
           description="Add one for a bot or CI job that needs its own token and access.">
           <template #art><AgentsEmptyArt /></template>
         </DbEmptyState>
+
+        <p
+          v-else-if="visibleRows.length === 0"
+          class="rounded-card border border-line bg-panel px-4 py-6 text-center text-sm text-ink-muted"
+          data-testid="agents-no-match">
+          No agents match these filters.
+        </p>
 
         <!-- Table on wider screens -->
         <div
@@ -206,16 +216,11 @@ const tokenUsage = computed(() =>
               </tr>
             </tbody>
           </table>
-          <p
-            v-if="visibleRows.length === 0"
-            class="px-4 py-6 text-center text-sm text-ink-muted">
-            No agents match these filters.
-          </p>
         </div>
 
         <!-- Cards on phones -->
         <ul
-          v-if="agents.length > 0"
+          v-if="visibleRows.length > 0"
           class="flex flex-col gap-2 sm:hidden"
           data-testid="agents-cards">
           <li
@@ -245,7 +250,8 @@ const tokenUsage = computed(() =>
 
         <p
           v-if="showsPersonalTokenHint"
-          class="flex items-start gap-2 rounded-card border border-line bg-panel px-4 py-3 text-sm text-ink-muted">
+          class="flex items-start gap-2 rounded-card border border-line bg-panel px-4 py-3 text-sm text-ink-muted"
+          data-testid="personal-token-hint">
           <KeyIcon class="mt-0.5 h-4 w-4 shrink-0" />
           An agent on your own machine doesn't need an account. Create a
           personal token with Names only from your account menu.

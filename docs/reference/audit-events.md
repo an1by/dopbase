@@ -44,6 +44,17 @@ identifies the actor and environment and includes only the import mode and
 submitted entry count in its metadata. It contains no submitted values or
 comparison results. Applying an import records `secret.imported`.
 
+Storing a file records `secret.created` or `secret.updated` with the
+filename in `file`, next to the key and the new version. A plain value has no
+`file`. Downloading a file is a reveal, so it records `secret.revealed`. No
+event holds file content.
+
+A value the server generated adds `generated` with its `format` and `bytes` to
+`secret.created` or `secret.updated`. The value itself is never recorded.
+
+An export limited to some keys, as `dopbase export --only` asks for, adds
+`keys` to `secret.exported` next to `count`.
+
 Copying a value from another environment records `secret.copied` on the
 target environment, with the key, the new `version`, `fromEnvironmentId` and
 `fromVersion`. It stores no value. Comparing environments is not audited, the
@@ -165,8 +176,10 @@ Expired legacy records are archived the same way, to
 sit outside the chain.
 
 Retention runs once at startup and then once a day while the server is up,
-so a record can stay up to a day past its window. Each run writes at most one
-archive file and one `audit.pruned` record. Only the oldest contiguous run of records
+so a record can stay up to a day past its window. Each pass removes at most
+5,000 records and writes one archive file and one `audit.pruned` record, so a
+larger backlog, such as after you lower `audit_retention_days`, takes several
+passes in one run and gives several files. Only the oldest contiguous run of records
 is removed; a record timestamped before its predecessor, which a backwards
 clock step can produce, is kept until everything before it has expired too,
 because deleting it would leave a hole no anchor can describe.

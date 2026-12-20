@@ -13,7 +13,8 @@ use axum::{
 /// List personal tokens
 ///
 /// List a person's personal tokens. Use `me` for your own. Another
-/// person's tokens need users.view. An AI agent's tokens are at
+/// person's tokens need users.view. Tokens revoked or expired more than
+/// 30 days ago are left out. An AI agent's tokens are at
 /// `/api/v1/agents/{id}/tokens`.
 #[utoipa::path(
   get,

@@ -26,7 +26,9 @@ pub fn routes() -> Router<AppState> {
     )
     .route(
       crate::constants::api::backups::UPLOAD,
-      post(controller::upload),
+      // Only the upload carries a file. The other routes keep the
+      // server-wide limit.
+      post(controller::upload).layer(DefaultBodyLimit::max(snapshot::MAX_BACKUP_FILE_BYTES)),
     )
     .route(
       crate::constants::api::backups::ITEM,
@@ -36,5 +38,4 @@ pub fn routes() -> Router<AppState> {
       crate::constants::api::backups::RESTORE,
       post(controller::restore),
     )
-    .layer(DefaultBodyLimit::max(250 * 1024 * 1024))
 }

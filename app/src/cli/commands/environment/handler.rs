@@ -7,15 +7,20 @@ use crate::cli::{
 use crate::cli::{output, prompt};
 use crate::constants::api as api_paths;
 use crate::models::SecretInput;
+use crate::modules::secrets::model::{SecretFile, SecretFileInput};
 use anyhow::{Context, Result, bail};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use zeroize::Zeroize;
 
 #[derive(Deserialize)]
 struct CloneExport {
   entries: Vec<SecretInput>,
+  /// Which entries are files. An older server leaves it out.
+  #[serde(default)]
+  files: BTreeMap<String, SecretFile>,
 }
 
 #[derive(Serialize)]
@@ -24,6 +29,9 @@ struct CloneImport<'a> {
   mode: &'static str,
   dry_run: bool,
   entries: &'a [SecretInput],
+  /// The file tags of the source, so a cloned file stays a file.
+  #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+  files: BTreeMap<&'a str, SecretFileInput>,
 }
 
 struct SensitiveEntries(Vec<SecretInput>);
@@ -63,12 +71,13 @@ pub(crate) async fn execute(
   server: &local_config::ResolvedServer,
   json_output: bool,
 ) -> Result<i32> {
-  let command = match command {
+  match command {
     EnvCommand::Edit {
       environment,
       editor,
       dry_run,
     } => {
+      let environment = server.environment(environment)?.reference;
       return super::edit::execute(
         server,
         &environment,
@@ -79,44 +88,10 @@ pub(crate) async fn execute(
       .await;
     }
     EnvCommand::Default { environment, clear } => {
-      if clear {
-        let cleared = local_config::clear_default_environment(server)?;
-        let data = json!({"server_url":server.url,"environment":Value::Null,"cleared":cleared});
-        if json_output {
-          output::print_json(&data)?;
-        } else if cleared {
-          output::print_success("Cleared the default environment.");
-        } else {
-          output::print_text("No default environment was set.");
-        }
-        return Ok(0);
-      }
-      let reference = environment.context("default environment is required")?;
-      let api = client::human_client(server).await?;
-      let environment = resolve_environment(&api, &reference).await?;
-      let id = env_id(&environment)?;
-      local_config::save_default_environment(server, id)?;
-      let data = json!({"server_url":server.url,"environment":environment,"default":true});
-      if json_output {
-        output::print_json(&data)?;
-      } else {
-        output::print_success(&format!("Set {reference} as the default environment."));
-      }
-      return Ok(0);
+      return set_default(server, environment, clear, json_output).await;
     }
-    command => command,
-  };
-  let api = if matches!(&command, EnvCommand::List { .. } | EnvCommand::Show { .. }) {
-    client::metadata_client(server).await?
-  } else {
-    client::human_client(server).await?
-  };
-  match command {
-    EnvCommand::Edit { .. } => {
-      unreachable!("editor commands are handled before client acquisition")
-    }
-    EnvCommand::Default { .. } => unreachable!(),
     EnvCommand::Create { target } => {
+      let api = client::human_client(server).await?;
       let (project, name) = target.into_parts();
       let data = api
         .request(
@@ -140,8 +115,12 @@ pub(crate) async fn execute(
       source,
       new_name,
       yes,
-    } => clone_environment(&api, source, &new_name, yes, json_output).await?,
+    } => {
+      let api = client::human_client(server).await?;
+      clone_environment(&api, source, &new_name, yes, json_output).await?;
+    }
     EnvCommand::List { project } => {
+      let api = client::metadata_client(server).await?;
       let project = project
         .as_deref()
         .map(|value| {
@@ -157,6 +136,8 @@ pub(crate) async fn execute(
       }
     }
     EnvCommand::Show { environment } => {
+      let environment = server.environment(environment)?.reference;
+      let api = client::metadata_client(server).await?;
       let env = resolve_environment(&api, &environment).await?;
       let id = env_id(&env)?;
       let data = api
@@ -172,6 +153,8 @@ pub(crate) async fn execute(
       environment,
       new_name,
     } => {
+      let environment = server.qualify(&environment);
+      let api = client::human_client(server).await?;
       let env = resolve_environment(&api, &environment).await?;
       let id = env_id(&env)?;
       let data = api
@@ -193,6 +176,8 @@ pub(crate) async fn execute(
       }
     }
     EnvCommand::Delete { environment, yes } => {
+      let environment = server.qualify(&environment);
+      let api = client::human_client(server).await?;
       let env = resolve_environment(&api, &environment).await?;
       let id = env_id(&env)?;
       let secrets = api
@@ -218,6 +203,66 @@ pub(crate) async fn execute(
         output::print_success(&format!("Deleted environment {environment}."));
         print_affected(&data);
       }
+    }
+  }
+  Ok(0)
+}
+
+/// `env default`: save or clear the environment commands fall back to.
+async fn set_default(
+  server: &local_config::ResolvedServer,
+  environment: Option<String>,
+  clear: bool,
+  json_output: bool,
+) -> Result<i32> {
+  if clear {
+    let cleared = local_config::clear_default_environment(server)?;
+    let data = json!({"server":server.url,"environment":Value::Null,"cleared":cleared});
+    if json_output {
+      output::print_json(&data)?;
+    } else if cleared {
+      output::print_success("Cleared the default environment.");
+    } else {
+      output::print_text("No default environment was set.");
+    }
+    return Ok(0);
+  }
+  if let (local_config::ServerSource::Project, Some(file)) = (server.source, &server.project_file) {
+    bail!(
+      "{} picks the server here, so a default saved in {} wouldn't apply. Set \"environment\" in {} instead, or run this outside the project",
+      file.path.display(),
+      server.config_path.display(),
+      file.path.display()
+    );
+  }
+  let reference = server.qualify(&environment.context("default environment is required")?);
+  let api = client::human_client(server).await?;
+  let environment = resolve_environment(&api, &reference).await?;
+  // Saved by name, so the file reads the way you'd type it.
+  let project = environment
+    .get("projectName")
+    .and_then(Value::as_str)
+    .context("environment response did not contain a project name")?;
+  let name = environment
+    .get("name")
+    .and_then(Value::as_str)
+    .context("environment response did not contain a name")?;
+  let server_saved = local_config::save_default_environment(server, project, name)?;
+  let data = json!({
+    "server": server.url,
+    "environment": environment,
+    "default": true,
+    "server_saved": server_saved,
+  });
+  if json_output {
+    output::print_json(&data)?;
+  } else {
+    output::print_success(&format!("Set {reference} as the default environment."));
+    if server_saved {
+      output::print_text(&format!(
+        "Also saved {} as the server, because the default belongs to it.",
+        server.url
+      ));
     }
   }
   Ok(0)
@@ -277,8 +322,8 @@ async fn clone_environment(
     .request(Method::POST, &api_paths::secrets::export(source_id), None)
     .await
     .and_then(parse_clone_export);
-  let entries = match export {
-    Ok(entries) => SensitiveEntries(entries),
+  let (entries, files) = match export {
+    Ok(export) => (SensitiveEntries(export.entries), export.files),
     Err(error) => {
       return Err(
         rollback_clone(
@@ -296,6 +341,18 @@ async fn clone_environment(
     mode: "merge",
     dry_run: false,
     entries: entries.as_slice(),
+    files: files
+      .iter()
+      .map(|(key, file)| {
+        (
+          key.as_str(),
+          SecretFileInput {
+            name: file.name.clone(),
+            encoding: file.encoding,
+          },
+        )
+      })
+      .collect(),
   };
   if let Err(error) = api
     .request_json(
@@ -418,9 +475,8 @@ async fn rollback_clone(
   }
 }
 
-fn parse_clone_export(value: Value) -> Result<Vec<SecretInput>> {
+fn parse_clone_export(value: Value) -> Result<CloneExport> {
   serde_json::from_value::<CloneExport>(value)
-    .map(|export| export.entries)
     .context("source export response did not contain valid entries")
 }
 

@@ -10,6 +10,7 @@ import {
   DbAvatar,
   DbButton,
   DbConfirmDialog,
+  DbExpand,
   DbMenu,
   DbMenuItem,
   DbSkeleton,
@@ -94,7 +95,9 @@ const {
               Add members
             </DbButton>
           </div>
-          <DbAlert v-if="membersError">{{ membersError }}</DbAlert>
+          <DbExpand gap="1rem">
+            <DbAlert v-if="membersError">{{ membersError }}</DbAlert>
+          </DbExpand>
           <div
             v-if="memberRows.length === 0"
             class="rounded-card border border-dashed border-line px-6 py-10 text-center text-sm text-ink-muted">

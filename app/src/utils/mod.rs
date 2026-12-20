@@ -1,6 +1,8 @@
 pub mod cli_path_argument;
 pub mod env_layout;
 pub mod environment_reference;
+pub mod executable;
+pub mod file_name;
 pub mod generator;
 pub mod passcode;
 pub mod private_file;

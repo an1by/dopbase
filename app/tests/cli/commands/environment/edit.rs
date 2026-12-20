@@ -201,7 +201,12 @@ async fn editor_rejects_automation_and_acknowledgement_cancellation_before_plain
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn termination_stops_the_editor_and_cleans_up_even_during_confirmation() {
-  for phase in ["editor", "confirmation"] {
+  use nix::sys::signal::Signal::{SIGINT, SIGTERM};
+  for (phase, signal) in [
+    ("editor", SIGTERM),
+    ("confirmation", SIGTERM),
+    ("editor", SIGINT),
+  ] {
     let fixture = Fixture::new().await;
     let id = fixture.environment().await;
     let executable = fixture.directory.path().join("editor");
@@ -232,15 +237,11 @@ async fn termination_stops_the_editor_and_cleans_up_even_during_confirmation() {
       .unwrap()
       .parse::<i32>()
       .unwrap();
-    nix::sys::signal::kill(
-      nix::unistd::Pid::from_raw(pid),
-      nix::sys::signal::Signal::SIGTERM,
-    )
-    .unwrap();
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).unwrap();
     assert_eq!(
       terminal.finish().code(),
       Some(130),
-      "{phase}: {}",
+      "{phase} {signal}: {}",
       terminal.transcript
     );
     assert!(!terminal.transcript.contains("interrupted-private-marker"));
@@ -305,67 +306,68 @@ async fn interruption_after_confirming_apply_waits_for_the_save_result() {
     let response = forwarded.send().await.unwrap();
     (response.status(), Json(response.json().await.unwrap()))
   }
-  let fixture = Fixture::new().await;
-  let id = fixture.environment().await;
-  let proxy = Proxy {
-    url: fixture.url.clone(),
-    started: Arc::new(Notify::new()),
-    release: Arc::new(Notify::new()),
-  };
-  let (url, task) =
-    super::super::support::serve(Router::new().fallback(forward).with_state(proxy.clone())).await;
-  let mut resolved = fixture.resolved();
-  resolved.url = url.clone();
-  app::cli::session::save(&resolved, &fixture.token, None).unwrap();
-  let executable = fixture.directory.path().join("editor");
-  let pid_file = fixture.directory.path().join("cli-pid");
-  let marker = fixture.directory.path().join("editor-path");
-  fs::write(&executable, format!("#!/bin/sh\numask 077\nprintf '%s' \"$PPID\" > '{}'\nprintf '%s' \"$1\" > '{}'\nprintf 'A=confirmed-private-marker\\n' > \"$1\"\n", pid_file.display(), marker.display())).unwrap();
-  fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-  let mut command = super::super::support::command(&fixture.client_dir);
-  command
-    .args(["--server", &url, "env", "edit", &id, "--editor"])
-    .arg(&executable);
-  let mut terminal = Terminal::new(command);
-  terminal.reply("No secrets yet. Add some?", "y\n");
-  terminal.reply("Open secrets with this custom editor command?", "y\n");
-  terminal.reply("Password:", &format!("{PASSWORD}\n"));
-  terminal.reply("(a)Apply, (e)edit again, or (c)cancel?", "apply\n");
-  tokio::time::timeout(std::time::Duration::from_secs(10), proxy.started.notified())
-    .await
-    .unwrap();
-  let pid = fs::read_to_string(pid_file)
-    .unwrap()
-    .parse::<i32>()
-    .unwrap();
-  nix::sys::signal::kill(
-    nix::unistd::Pid::from_raw(pid),
+  for signal in [
     nix::sys::signal::Signal::SIGTERM,
-  )
-  .unwrap();
-  terminal.reply("Waiting for the server response.", "");
-  let editor_path = fs::read_to_string(&marker).unwrap();
-  assert!(
-    !std::path::Path::new(&editor_path)
-      .parent()
+    nix::sys::signal::Signal::SIGINT,
+  ] {
+    let fixture = Fixture::new().await;
+    let id = fixture.environment().await;
+    let proxy = Proxy {
+      url: fixture.url.clone(),
+      started: Arc::new(Notify::new()),
+      release: Arc::new(Notify::new()),
+    };
+    let (url, task) =
+      super::super::support::serve(Router::new().fallback(forward).with_state(proxy.clone())).await;
+    let mut resolved = fixture.resolved();
+    resolved.url = url.clone();
+    app::cli::session::save(&resolved, &fixture.token, None).unwrap();
+    let executable = fixture.directory.path().join("editor");
+    let pid_file = fixture.directory.path().join("cli-pid");
+    let marker = fixture.directory.path().join("editor-path");
+    fs::write(&executable, format!("#!/bin/sh\numask 077\nprintf '%s' \"$PPID\" > '{}'\nprintf '%s' \"$1\" > '{}'\nprintf 'A=confirmed-private-marker\\n' > \"$1\"\n", pid_file.display(), marker.display())).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = super::super::support::command(&fixture.client_dir);
+    command
+      .args(["--server", &url, "env", "edit", &id, "--editor"])
+      .arg(&executable);
+    let mut terminal = Terminal::new(command);
+    terminal.reply("No secrets yet. Add some?", "y\n");
+    terminal.reply("Open secrets with this custom editor command?", "y\n");
+    terminal.reply("Password:", &format!("{PASSWORD}\n"));
+    terminal.reply("(a)Apply, (e)edit again, or (c)cancel?", "apply\n");
+    tokio::time::timeout(std::time::Duration::from_secs(10), proxy.started.notified())
+      .await
+      .unwrap();
+    let pid = fs::read_to_string(pid_file)
       .unwrap()
-      .exists()
-  );
-  proxy.release.notify_one();
-  assert!(terminal.finish().success(), "{}", terminal.transcript);
-  assert!(!terminal.transcript.contains("confirmed-private-marker"));
-  let values = fixture
-    .request(
-      Method::POST,
-      &format!("/api/v1/environments/{id}/secrets/export"),
-      None,
-    )
-    .await;
-  assert_eq!(values["entries"][0]["value"], "confirmed-private-marker");
-  let path = fs::read_to_string(marker).unwrap();
-  assert!(!std::path::Path::new(&path).parent().unwrap().exists());
-  task.abort();
-  fixture.stop().await;
+      .parse::<i32>()
+      .unwrap();
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).unwrap();
+    terminal.reply("Waiting for the server response.", "");
+    let editor_path = fs::read_to_string(&marker).unwrap();
+    assert!(
+      !std::path::Path::new(&editor_path)
+        .parent()
+        .unwrap()
+        .exists()
+    );
+    proxy.release.notify_one();
+    assert!(terminal.finish().success(), "{}", terminal.transcript);
+    assert!(!terminal.transcript.contains("confirmed-private-marker"));
+    let values = fixture
+      .request(
+        Method::POST,
+        &format!("/api/v1/environments/{id}/secrets/export"),
+        None,
+      )
+      .await;
+    assert_eq!(values["entries"][0]["value"], "confirmed-private-marker");
+    let path = fs::read_to_string(marker).unwrap();
+    assert!(!std::path::Path::new(&path).parent().unwrap().exists());
+    task.abort();
+    fixture.stop().await;
+  }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -447,4 +449,253 @@ async fn existing_sessions_confirm_plaintext_access_but_a_fresh_login_does_not_p
     assert_eq!(confirmations, 1);
   }
   fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_editor_leaves_file_secrets_out_and_keeps_them() {
+  for case in ["apply", "typed-over"] {
+    let fixture = Fixture::new().await;
+    let id = fixture.environment().await;
+    let base = format!("/api/v1/environments/{id}/secrets");
+    fixture
+      .request(
+        Method::PUT,
+        &format!("{base}/OLD"),
+        Some(json!({"value":"original-private-marker"})),
+      )
+      .await;
+    fixture
+      .request(
+        Method::PUT,
+        &format!("{base}/TLS_CERT"),
+        Some(json!({"value":"-----BEGIN CERTIFICATE-----\nfile-private-marker\n","file":{"name":"server.pem","encoding":"text"}})),
+      )
+      .await;
+    let executable = fixture.directory.path().join("editor");
+    let opened = fixture.directory.path().join("opened-with");
+    let content = match case {
+      "typed-over" => "OLD=original-private-marker\nTLS_CERT=typed-private-marker\n",
+      _ => "NEW=edited-private-marker\n",
+    };
+    // The editor keeps a copy of what it was given, then writes its edit.
+    fs::write(
+      &executable,
+      format!(
+        "#!/bin/sh\numask 077\ncp \"$1\" '{}'\nprintf '%s' '{content}' > \"$1\"\nexit 0\n",
+        opened.display()
+      ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = fixture.command();
+    command
+      .args(["env", "edit", "fixture/local", "--editor"])
+      .arg(&executable);
+    let mut terminal = Terminal::new(command);
+    terminal.reply("Open secrets with this custom editor command?", "y\n");
+    terminal.reply("Password:", &format!("{PASSWORD}\n"));
+    match case {
+      "typed-over" => terminal.reply("Edit again?", "n\n"),
+      _ => terminal.reply("(a)Apply, (e)edit again, or (c)cancel?", "apply\n"),
+    }
+    let status = terminal.finish();
+    assert_eq!(
+      status.success(),
+      case == "apply",
+      "{case}: {}",
+      terminal.transcript
+    );
+    assert!(
+      terminal
+        .transcript
+        .contains("1 file secret isn't shown and won't change: TLS_CERT"),
+      "{case}: {}",
+      terminal.transcript
+    );
+    // The file never reached the editor.
+    let given = fs::read_to_string(&opened).unwrap();
+    assert!(given.contains("OLD="), "{given}");
+    assert!(!given.contains("TLS_CERT"), "{given}");
+    assert!(!given.contains("file-private-marker"), "{given}");
+    assert!(!terminal.transcript.contains("file-private-marker"));
+
+    let keys = fixture.json(&["secret", "list", &id]).await;
+    let file = keys
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|secret| secret["key"] == "TLS_CERT")
+      .unwrap_or_else(|| panic!("{case}: the file secret was deleted"));
+    assert_eq!(file["version"], 1, "{case}: the file was rewritten");
+    assert_eq!(file["file"]["name"], "server.pem");
+    match case {
+      "apply" => {
+        // The edit replaced what the editor showed, and only that.
+        let names: Vec<&str> = keys
+          .as_array()
+          .unwrap()
+          .iter()
+          .map(|secret| secret["key"].as_str().unwrap())
+          .collect();
+        assert_eq!(names, ["NEW", "TLS_CERT"]);
+      }
+      _ => {
+        assert!(
+          terminal.transcript.contains("TLS_CERT is a file secret"),
+          "{}",
+          terminal.transcript
+        );
+        assert_eq!(keys.as_array().unwrap().len(), 2, "nothing was saved");
+      }
+    }
+  }
+}
+
+/// An editor at `directory/name` that records it ran in `marker` and
+/// changes nothing.
+fn recording_editor(
+  directory: &std::path::Path,
+  name: &str,
+  marker: &std::path::Path,
+) {
+  fs::create_dir_all(directory).unwrap();
+  let executable = directory.join(name);
+  fs::write(
+    &executable,
+    format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display()),
+  )
+  .unwrap();
+  fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A fixture whose environment holds one secret, so `env edit` opens the
+/// editor without asking to add secrets first.
+async fn fixture_with_a_secret() -> (Fixture, String) {
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  fixture
+    .request(
+      Method::PUT,
+      &format!("/api/v1/environments/{id}/secrets/OLD"),
+      Some(json!({"value":"private-marker"})),
+    )
+    .await;
+  (fixture, id)
+}
+
+/// A dry-run `env edit` for `id` with no editor flag and no editor
+/// variables.
+fn edit_without_an_editor_flag(
+  fixture: &Fixture,
+  id: &str,
+) -> std::process::Command {
+  let mut command = fixture.command();
+  command
+    .env_remove("VISUAL")
+    .env_remove("EDITOR")
+    .args(["env", "edit", id, "--dry-run"]);
+  command
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_edit_opens_the_editor_named_in_visual_before_editor() {
+  let (fixture, id) = fixture_with_a_secret().await;
+  let bin = fixture.directory.path().join("bin");
+  let visual = fixture.directory.path().join("visual-ran");
+  let editor = fixture.directory.path().join("editor-ran");
+  recording_editor(&bin, "visual", &visual);
+  recording_editor(&bin, "editor", &editor);
+  let mut command = edit_without_an_editor_flag(&fixture, &id);
+  command
+    .env("VISUAL", bin.join("visual"))
+    .env("EDITOR", bin.join("editor"));
+  let mut terminal = Terminal::new(command);
+  terminal.reply("Open secrets with this custom editor command?", "y\n");
+  terminal.reply("Password:", &format!("{PASSWORD}\n"));
+  assert!(terminal.finish().success(), "{}", terminal.transcript);
+  assert!(visual.exists());
+  assert!(!editor.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_edit_uses_editor_when_visual_is_blank_and_finds_it_on_path() {
+  let (fixture, id) = fixture_with_a_secret().await;
+  let empty = fixture.directory.path().join("empty");
+  fs::create_dir(&empty).unwrap();
+  let bin = fixture.directory.path().join("bin");
+  let marker = fixture.directory.path().join("editor-ran");
+  recording_editor(&bin, "my-editor", &marker);
+  let mut command = edit_without_an_editor_flag(&fixture, &id);
+  command
+    .env("VISUAL", "  ")
+    .env("EDITOR", "my-editor")
+    .env("PATH", std::env::join_paths([&empty, &bin]).unwrap());
+  let mut terminal = Terminal::new(command);
+  terminal.reply("Open secrets with this custom editor command?", "y\n");
+  terminal.reply("Password:", &format!("{PASSWORD}\n"));
+  assert!(terminal.finish().success(), "{}", terminal.transcript);
+  assert!(marker.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_edit_without_editor_variables_opens_a_known_editor_from_path_without_the_warning() {
+  let (fixture, id) = fixture_with_a_secret().await;
+  let bin = fixture.directory.path().join("bin");
+  let marker = fixture.directory.path().join("nano-ran");
+  recording_editor(&bin, "nano", &marker);
+  let mut command = edit_without_an_editor_flag(&fixture, &id);
+  command.env("PATH", &bin);
+  let mut terminal = Terminal::new(command);
+  terminal.reply("Password:", &format!("{PASSWORD}\n"));
+  assert!(terminal.finish().success(), "{}", terminal.transcript);
+  assert!(marker.exists());
+  assert!(
+    !terminal.transcript.contains("custom editor command"),
+    "{}",
+    terminal.transcript
+  );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_edit_without_any_editor_says_how_to_choose_one() {
+  let (fixture, id) = fixture_with_a_secret().await;
+  let empty = fixture.directory.path().join("empty");
+  fs::create_dir(&empty).unwrap();
+  let mut command = edit_without_an_editor_flag(&fixture, &id);
+  command.env("PATH", &empty);
+  let mut terminal = Terminal::new(command);
+  assert!(!terminal.finish().success());
+  assert!(
+    terminal.transcript.contains("Set VISUAL or EDITOR"),
+    "{}",
+    terminal.transcript
+  );
+  assert!(!terminal.transcript.contains("Password:"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_editor_counts_hidden_file_secrets_in_the_plural() {
+  let (fixture, id) = fixture_with_a_secret().await;
+  for key in ["TLS_CERT", "TLS_KEY"] {
+    fixture
+      .request(
+        Method::PUT,
+        &format!("/api/v1/environments/{id}/secrets/{key}"),
+        Some(json!({"value":"file-private-marker","file":{"name":"server.pem","encoding":"text"}})),
+      )
+      .await;
+  }
+  let mut command = fixture.command();
+  command.args(["env", "edit", &id, "--editor", "/usr/bin/true", "--dry-run"]);
+  let mut terminal = Terminal::new(command);
+  terminal.reply("Open secrets with this custom editor command?", "y\n");
+  terminal.reply("Password:", &format!("{PASSWORD}\n"));
+  assert!(terminal.finish().success(), "{}", terminal.transcript);
+  assert!(
+    terminal
+      .transcript
+      .contains("2 file secrets aren't shown and won't change: TLS_CERT, TLS_KEY"),
+    "{}",
+    terminal.transcript
+  );
 }

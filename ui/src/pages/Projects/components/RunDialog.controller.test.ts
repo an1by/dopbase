@@ -5,6 +5,7 @@ import * as tokensApi from "~/services/tokens.api";
 import type { RunnerToken } from "~/services/tokens.api";
 import type { Environment } from "~/services";
 import { mountController } from "~/tests/mount-controller";
+import { settle } from "~/tests/people";
 
 vi.mock("~/services/tokens.api");
 
@@ -59,7 +60,7 @@ describe("useRunDialogController", () => {
 
     c.target.value = "docker";
     await nextTick();
-    expect(c.command.value).toContain(`-e DOPBASE_URL=${origin}`);
+    expect(c.command.value).toContain(`-e DOPBASE_SERVER=${origin}`);
     expect(c.command.value).toContain("dopbase run env_482731 -- npm start");
 
     c.target.value = "github";
@@ -67,6 +68,7 @@ describe("useRunDialogController", () => {
     expect(c.command.value).toContain(
       "run: dopbase run env_482731 -- npm test",
     );
+    expect(c.command.value).toContain(`DOPBASE_SERVER: ${origin}`);
     expect(c.command.value).toContain(
       "DOPBASE_TOKEN: ${{ secrets.DOPBASE_TOKEN }}",
     );
@@ -80,7 +82,11 @@ describe("useRunDialogController", () => {
         lastUsedAt: "2026-10-29T00:00:00Z",
         expiresAt: "2099-01-25T00:00:00Z",
       }),
-      token({ id: "tok_revoked", revokedAt: "2026-10-03" }),
+      token({
+        id: "tok_revoked",
+        lastUsedAt: "2026-11-01T00:00:00Z",
+        revokedAt: "2026-11-02T00:00:00Z",
+      }),
     ]);
     const { controller: c } = dialog();
 
@@ -91,14 +97,51 @@ describe("useRunDialogController", () => {
     );
   });
 
-  it("loads tokens only once opened, and only for managers", async () => {
-    const closed = dialog(true, false);
-    expect(tokensApi.listTokens).not.toHaveBeenCalled();
-    closed.isOpen.value = true;
-    await vi.waitFor(() => expect(tokensApi.listTokens).toHaveBeenCalledOnce());
+  it.each([
+    ["cli", /Nothing is written to disk/],
+    ["docker", /image needs the dopbase CLI/],
+    ["github", /repository secret/],
+  ] as const)("hints what the %s target needs", async (target, hint) => {
+    const { controller: c } = dialog();
 
-    vi.mocked(tokensApi.listTokens).mockClear();
+    c.target.value = target;
+    await nextTick();
+
+    expect(c.hint.value).toMatch(hint);
+  });
+
+  it("falls back to the newest token when none has been used", async () => {
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([
+      token({ id: "tok_a", createdAt: "2026-10-01T00:00:00Z" }),
+      token({ id: "tok_b", createdAt: "2026-10-05T00:00:00Z" }),
+    ]);
+    const { controller: c } = dialog();
+
+    await vi.waitFor(() => expect(c.tokensLoaded.value).toBe(true));
+    expect(c.deployToken.value?.id).toBe("tok_b");
+    expect(c.deployTokenSummary.value).toBe("Not used yet. Never expires.");
+  });
+
+  it("has no summary without an active token", async () => {
+    const { controller: c } = dialog();
+    await vi.waitFor(() => expect(c.tokensLoaded.value).toBe(true));
+    expect(c.deployTokenSummary.value).toBeNull();
+  });
+
+  it("loads tokens once the dialog opens", async () => {
+    const closed = dialog(true, false);
+    await settle();
+    expect(tokensApi.listTokens).not.toHaveBeenCalled();
+
+    closed.isOpen.value = true;
+
+    await vi.waitFor(() => expect(tokensApi.listTokens).toHaveBeenCalledOnce());
+  });
+
+  it("loads no tokens for someone who can't manage the environment", async () => {
     dialog(false);
+    await settle();
+
     expect(tokensApi.listTokens).not.toHaveBeenCalled();
   });
 });

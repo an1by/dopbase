@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
-import { useProjectController } from "./Project.controller";
 import * as projectsApi from "~/services/projects.api";
 import * as environmentsApi from "~/services/environments.api";
 import type { Environment } from "~/services";
@@ -77,7 +76,13 @@ async function loaded() {
   return controller;
 }
 
-beforeEach(() => {
+let useProjectController: typeof import("./Project.controller").useProjectController;
+
+beforeEach(async () => {
+  // The controller remembers the last environment per project at module
+  // level; a fresh copy of the module keeps one test's visits out of the next.
+  vi.resetModules();
+  ({ useProjectController } = await import("./Project.controller"));
   vi.resetAllMocks();
   capabilities.clear();
   at("environment", { projectRef: "payments", environmentName: "dev" });
@@ -94,6 +99,11 @@ describe("useProjectController", () => {
       expect.any(AbortSignal),
     );
     expect(c.environment.value?.id).toBe("env_1");
+  });
+
+  it("shows your level on the open environment", async () => {
+    const c = await loaded();
+
     expect(c.meter.value).toEqual({ label: "Manage", filled: 4, strong: true });
   });
 
@@ -256,9 +266,10 @@ describe("useProjectController", () => {
     await loaded();
 
     await vi.waitFor(() =>
-      expect(replace).toHaveBeenCalledWith(
-        expect.objectContaining({ name: "environment" }),
-      ),
+      expect(replace).toHaveBeenCalledWith({
+        name: "environment",
+        params: { projectRef: "payments", environmentName: "dev" },
+      }),
     );
   });
 
@@ -288,25 +299,26 @@ describe("useProjectController", () => {
     );
   });
 
-  it("keeps the Tokens tab when switching to an environment you manage", async () => {
-    at("environment-tokens", {
-      projectRef: "payments",
-      environmentName: "dev",
-    });
-    const c = await loaded();
+  it.each([
+    ["manage", "environment-tokens"],
+    ["read", "environment"],
+  ] as const)(
+    "switching from Tokens to an environment you can %s opens %s",
+    async (level, name) => {
+      at("environment-tokens", {
+        projectRef: "payments",
+        environmentName: "dev",
+      });
+      const c = await loaded();
 
-    c.switchEnvironment(environment("env_3", "staging", { level: "manage" }));
-    expect(push).toHaveBeenLastCalledWith({
-      name: "environment-tokens",
-      params: { projectRef: "payments", environmentName: "staging" },
-    });
+      c.switchEnvironment(environment("env_3", "staging", { level }));
 
-    c.switchEnvironment(prod);
-    expect(push).toHaveBeenLastCalledWith({
-      name: "environment",
-      params: { projectRef: "payments", environmentName: "prod" },
-    });
-  });
+      expect(push).toHaveBeenLastCalledWith({
+        name,
+        params: { projectRef: "payments", environmentName: "staging" },
+      });
+    },
+  );
 
   it("stays on Compare when switching environment, re-based on the new one", async () => {
     at("environment-compare", {
@@ -374,5 +386,117 @@ describe("useProjectController", () => {
         "Could not load this project's environments.",
       ),
     );
+  });
+
+  it("reloads each list on Try again", async () => {
+    const c = await loaded();
+    const projectCalls = vi.mocked(projectsApi.listProjects).mock.calls.length;
+    const envCalls = vi.mocked(environmentsApi.listEnvironments).mock.calls
+      .length;
+
+    await c.reload();
+    await c.reloadProjects();
+
+    expect(environmentsApi.listEnvironments).toHaveBeenCalledTimes(
+      envCalls + 1,
+    );
+    expect(projectsApi.listProjects).toHaveBeenCalledTimes(projectCalls + 1);
+  });
+
+  it("finds the project when the address names it by id", async () => {
+    at("environment", { projectRef: "prj_1", environmentName: "dev" });
+    const c = await loaded();
+
+    expect(c.project.value?.id).toBe("prj_1");
+    expect(c.projectName.value).toBe("payments");
+  });
+
+  it("ignores a switch to the project you are on", async () => {
+    const c = await loaded();
+
+    c.switchProject(payments);
+
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it("ignores a switch to the environment you are on", async () => {
+    const c = await loaded();
+
+    c.switchEnvironment(dev);
+
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it("names the project from the address while the list doesn't have it", async () => {
+    at("environment", { projectRef: "ghost", environmentName: "dev" });
+    const c = await loaded();
+
+    expect(c.project.value).toBeNull();
+    expect(c.projectName.value).toBe("ghost");
+  });
+
+  it("lets you manage a project the list doesn't report", async () => {
+    at("environment", { projectRef: "ghost", environmentName: "dev" });
+    const c = await loaded();
+
+    // Without a project level, the server's default applies.
+    expect(c.managesProject.value).toBe(true);
+  });
+
+  describe("on a project tab before any environment exists", () => {
+    beforeEach(() => {
+      vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([]);
+      vi.mocked(projectsApi.listProjects).mockResolvedValue([
+        { ...payments, level: undefined },
+      ]);
+      at("project-access", { projectRef: "payments" });
+    });
+
+    it("names no environment", async () => {
+      const { controller: c } = mountController(useProjectController);
+      expect(c.environmentName.value).toBeNull();
+      await vi.waitFor(() => expect(c.environments.value).toEqual([]));
+
+      expect(c.environmentName.value).toBeNull();
+    });
+
+    it("shows no level when the project reports none", async () => {
+      const c = await loaded();
+
+      expect(c.meter.value).toBeNull();
+    });
+
+    it("opens no activity", async () => {
+      const c = await loaded();
+
+      c.openActivity();
+
+      expect(push).not.toHaveBeenCalled();
+    });
+  });
+
+  it("shows no level while the named environment is missing", async () => {
+    at("environment", { projectRef: "payments", environmentName: "gone" });
+    const c = await loaded();
+
+    expect(c.environmentMissing.value).toBe(true);
+    expect(c.meter.value).toBeNull();
+  });
+
+  it("treats an environment without a level as managed", async () => {
+    const legacy = environment("env_7", "legacy");
+    vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([legacy]);
+    at("environment-tokens", {
+      projectRef: "payments",
+      environmentName: "legacy",
+    });
+    const c = await loaded();
+
+    expect(c.managesEnvironment.value).toBe(true);
+    c.switchEnvironment(environment("env_8", "old"));
+    expect(push).toHaveBeenLastCalledWith({
+      name: "environment-tokens",
+      params: { projectRef: "payments", environmentName: "old" },
+    });
   });
 });

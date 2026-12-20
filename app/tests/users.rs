@@ -200,6 +200,143 @@ async fn root_can_manage_admins_but_cannot_delete_root_and_can_reset() {
   state.db.close().await;
 }
 
+// Production review, must fix 3: a reset that couldn't write its marker
+// left maintenance mode on, so every route answered 503 until a restart.
+#[tokio::test]
+async fn a_factory_reset_that_cannot_start_leaves_the_server_working() {
+  let (dir, state, router) = fixture().await;
+  let setup = state.setup.read().await.token.clone().unwrap();
+  let (status, bootstrap, headers) = call(
+    &router,
+    "POST",
+    "/api/v1/bootstrap/admin",
+    None,
+    None,
+    Some(json!({"setupToken": setup, "email":"root@dopbase.com", "password":"correct-horse-123"})),
+  )
+  .await;
+  assert_eq!(status, 201);
+  let cookie = headers
+    .get(header::SET_COOKIE)
+    .unwrap()
+    .to_str()
+    .unwrap()
+    .split(';')
+    .next()
+    .unwrap()
+    .to_string();
+  let csrf = bootstrap["data"]["csrfToken"].as_str().unwrap().to_string();
+  // A directory where the marker file goes makes writing it fail, the way
+  // a full or read-only disk would.
+  let marker = dir.path().join(".factory-reset.pending");
+  std::fs::create_dir(&marker).unwrap();
+  let reset = json!({"currentPassword":"correct-horse-123","confirmation":"FACTORY RESET","acknowledged":true});
+  let (status, _, _) = call(
+    &router,
+    "POST",
+    "/api/v1/instance/factory-reset",
+    Some(&cookie),
+    Some(&csrf),
+    Some(reset.clone()),
+  )
+  .await;
+  assert_eq!(status, 500);
+
+  // Nothing was wiped and the server still answers.
+  let (status, body, _) = call(&router, "GET", "/api/v1/users", Some(&cookie), None, None).await;
+  assert_eq!(status, 200, "{body}");
+  assert_eq!(body["data"].as_array().unwrap().len(), 1);
+
+  // Once the disk is fixed, the reset runs instead of being refused as
+  // already in progress.
+  std::fs::remove_dir(&marker).unwrap();
+  let (status, body, _) = call(
+    &router,
+    "POST",
+    "/api/v1/instance/factory-reset",
+    Some(&cookie),
+    Some(&csrf),
+    Some(reset),
+  )
+  .await;
+  assert_eq!(status, 200, "{body}");
+  state.db.close().await;
+}
+
+// Production review, should fix 11: a reset that couldn't remove its
+// marker answered 200, and the next start asked for setup again, which
+// wipes whatever was made in between.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_factory_reset_that_cannot_remove_its_marker_keeps_the_server_closed() {
+  use std::os::unix::fs::PermissionsExt;
+  let dir = TempDir::new().unwrap();
+  // The database lives outside the data directory, so the directory can be
+  // made read-only without stopping SQLite.
+  let data_dir = dir.path().join("data");
+  std::fs::create_dir(&data_dir).unwrap();
+  let config = ServerConfig {
+    data_dir: data_dir.clone(),
+    database_url: format!("sqlite://{}", dir.path().join("dopbase.db").display()),
+    master_key: app::config::MasterKeyConfig {
+      provider: "file".into(),
+      path: dir.path().join("master.key"),
+    },
+    features: app::services::features::Features::all(),
+    ..ServerConfig::default()
+  };
+  let state = server::build_setup_state(config).await.unwrap();
+  let router = server::router(state.clone());
+  let setup = state.setup.read().await.token.clone().unwrap();
+  let (status, bootstrap, headers) = call(
+    &router,
+    "POST",
+    "/api/v1/bootstrap/admin",
+    None,
+    None,
+    Some(json!({"setupToken": setup, "email":"root@dopbase.com", "password":"correct-horse-123"})),
+  )
+  .await;
+  assert_eq!(status, 201);
+  let cookie = headers
+    .get(header::SET_COOKIE)
+    .unwrap()
+    .to_str()
+    .unwrap()
+    .split(';')
+    .next()
+    .unwrap()
+    .to_string();
+  let csrf = bootstrap["data"]["csrfToken"].as_str().unwrap().to_string();
+
+  // In a read-only folder an existing marker can still be rewritten, but
+  // not removed.
+  std::fs::write(data_dir.join(".factory-reset.pending"), b"").unwrap();
+  std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+  if std::fs::write(data_dir.join("probe"), b"").is_ok() {
+    // Running as root, where the mode has no effect.
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    state.db.close().await;
+    return;
+  }
+  let (status, body, _) = call(
+    &router,
+    "POST",
+    "/api/v1/instance/factory-reset",
+    Some(&cookie),
+    Some(&csrf),
+    Some(json!({"currentPassword":"correct-horse-123","confirmation":"FACTORY RESET","acknowledged":true})),
+  )
+  .await;
+  std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+  assert_eq!(status, 500, "{body}");
+  assert!(state.setup.read().await.token.is_none());
+  let (status, body, _) = call(&router, "GET", "/api/v1/users", Some(&cookie), None, None).await;
+  assert_eq!(status, 503, "{body}");
+  assert!(body["error"]["INSTANCE_RESETTING"].is_string(), "{body}");
+  state.db.close().await;
+}
+
 #[tokio::test]
 async fn accounts_keep_their_role_row_and_starting_grant_in_step() {
   let (_dir, state, router) = fixture().await;

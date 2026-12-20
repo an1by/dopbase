@@ -29,6 +29,13 @@ test(
         page.getByRole("heading", { name: "Create the root account" }),
       ).toBeVisible();
     });
+    await step("Setup shares the split layout's version footer", async () => {
+      const footer = page.getByTestId("auth-version");
+      await expect(footer).toHaveText(/^Self-hosted, Dopbase \d+\.\d+\.\d+/);
+      await expect(
+        footer.getByRole("link", { name: "Dopbase" }),
+      ).toHaveAttribute("href", "https://dopbase.com");
+    });
     await step("Fill in the setup token, email and password", async () => {
       await page.getByLabel("Setup token").fill(app.server.setupToken!);
       await page.getByLabel("Root email").fill(ROOT_EMAIL);

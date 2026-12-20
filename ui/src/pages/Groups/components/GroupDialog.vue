@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { toRef } from "vue";
 import { useGroupDialog } from "./GroupDialog.controller";
-import { DbAlert, DbButton, DbInput, DbModal } from "~/components/ui";
+import { DbAlert, DbButton, DbExpand, DbInput, DbModal } from "~/components/ui";
 import type { Group, GroupDetail } from "~/services/access.api";
 
 /** GroupDialog — New group, or rename one. Emits the saved group. */
@@ -44,7 +44,9 @@ async function save(): Promise<void> {
         The group reaches nothing until you give it access. Everyone you add
         then gets that access, capped by their own role.
       </p>
-      <DbAlert v-if="error">{{ error }}</DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="error">{{ error }}</DbAlert>
+      </DbExpand>
     </form>
     <template #footer>
       <DbButton variant="ghost" :disabled="saving" @click="emit('close')">

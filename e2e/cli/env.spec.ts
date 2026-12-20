@@ -167,13 +167,22 @@ test(
   {
     tag: "@environments",
     annotation: about(
-      "`env clone <project>/<env> <name> --yes` creates the environment with the same keys and values, and refuses a name that exists.",
+      "`env clone <project>/<env> <name> --yes` creates the environment with the same keys and values, keeps a file secret a file, and refuses a name that exists.",
     ),
   },
   async () => {
     const source = await app.make.environment();
     const apiKey = await app.make.secret(source, "API_KEY");
     const dbUrl = await app.make.secret(source, "DATABASE_URL");
+    await app.api.must(
+      "PUT",
+      `/environments/${source.id}/secrets/ANDROID_KEYSTORE`,
+      {
+        value: Buffer.from([0xfe, 0xed, 0x00, 0x02]).toString("base64"),
+        file: { name: "release.jks", encoding: "base64" },
+      },
+      { record: false },
+    );
     const result = await step(
       `dopbase --json env clone ${source.ref} preview --yes`,
       async () =>
@@ -185,19 +194,27 @@ test(
         expect(result.code).toBe(0);
         const list = JSON.parse(result.stdout) as any[];
         const preview = list.find((e) => e.name === "preview");
-        expect(preview.secretCount).toBe(2);
-        expect(result.stderr).toMatch(/Secrets:\s+2/);
+        expect(preview.secretCount).toBe(3);
+        expect(result.stderr).toMatch(/Secrets:\s+3/);
       },
     );
     const ref = `${source.projectName}/preview`;
-    await step(`dopbase secret list ${ref} shows both keys`, async () => {
+    await step(`dopbase secret list ${ref} shows every key`, async () => {
       const keys = await app
         .cli(["--json", "secret", "list", ref])
         .json<any[]>();
       expect(keys.map((s) => s.key).sort()).toEqual([
+        "ANDROID_KEYSTORE",
         "API_KEY",
         "DATABASE_URL",
       ]);
+      // The cloned keystore is still a file, not a line of base64.
+      expect(keys.find((s) => s.key === "ANDROID_KEYSTORE").file).toEqual({
+        name: "release.jks",
+        encoding: "base64",
+        size: 4,
+      });
+      expect(keys.find((s) => s.key === "API_KEY")).not.toHaveProperty("file");
     });
     await step("dopbase run in the clone sees the same values", async () => {
       expect(await injected(app, ref, "API_KEY")).toBe(apiKey);
@@ -208,9 +225,9 @@ test(
       async () =>
         app.cli(["env", "clone", source.ref, "preview2", "--yes"]).stdout(),
     );
-    await step("It says Cloned 2 secrets", async () => {
+    await step("It says Cloned 3 secrets", async () => {
       expect(human).toContain(
-        `Cloned 2 secrets from ${source.ref} to ${source.projectName}/preview2.`,
+        `Cloned 3 secrets from ${source.ref} to ${source.projectName}/preview2.`,
       );
     });
     const again = await step(
@@ -281,13 +298,24 @@ test(
   {
     tag: "@environments",
     annotation: about(
-      "`env edit` needs a terminal; with an editor that adds a line, --dry-run previews the new key without saving, and a confirmed edit saves it. The catalog asked for the protected flag, but `env edit` edits the .env document only.",
+      "`env edit` needs a terminal; with an editor that adds a line, --dry-run previews the new key without saving, and a confirmed edit saves it. A file secret is left out of the editor and kept. The catalog asked for the protected flag, but `env edit` edits the .env document only.",
     ),
   },
   async () => {
+    test.skip(
+      process.platform === "win32",
+      "env edit supports Linux and macOS only and refuses on Windows",
+    );
     test.setTimeout(60_000);
     const env = await app.make.environment();
     const kept = await app.make.secret(env, "API_KEY");
+    const certificate = `-----BEGIN CERTIFICATE-----\n${app.value()}\n`;
+    await app.api.must(
+      "PUT",
+      `/environments/${env.id}/secrets/TLS_CERT`,
+      { value: certificate, file: { name: "server.pem", encoding: "text" } },
+      { record: false },
+    );
     const added = app.value();
     const editor = await script(
       app,
@@ -327,8 +355,18 @@ test(
       const keys = await app
         .cli(["--json", "secret", "list", env.ref])
         .json<any[]>();
-      expect(keys.map((s) => s.key)).toEqual(["API_KEY"]);
+      expect(keys.map((s) => s.key)).toEqual(["API_KEY", "TLS_CERT"]);
     });
+    await step(
+      "The file secret is named, left out and not deleted",
+      async () => {
+        expect(dryRun.output).toContain(
+          "1 file secret isn't shown and won't change: TLS_CERT",
+        );
+        expect(dryRun.output).toMatch(/Deleted:\s+0/);
+        expect(dryRun.output).not.toContain("BEGIN CERTIFICATE");
+      },
+    );
 
     const applied = await step(
       `dopbase env edit ${env.ref} --editor add-line.sh, then a to apply`,
@@ -348,6 +386,15 @@ test(
     await step("run sees the new key and the old one unchanged", async () => {
       expect(await injected(app, env.ref, "NEW_KEY")).toBe(added);
       expect(await injected(app, env.ref, "API_KEY")).toBe(kept);
+    });
+    await step("The file secret is still there, still version 1", async () => {
+      const keys = await app
+        .cli(["--json", "secret", "list", env.ref])
+        .json<any[]>();
+      const file = keys.find((s) => s.key === "TLS_CERT");
+      expect(file.version).toBe(1);
+      expect(file.file.name).toBe("server.pem");
+      expect(await injected(app, env.ref, "TLS_CERT")).toBe(certificate);
     });
   },
 );

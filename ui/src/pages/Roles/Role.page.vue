@@ -1,10 +1,5 @@
 <script setup lang="ts">
-import {
-  LIFETIME_OPTIONS,
-  MAX_LEVEL_OPTIONS,
-  TOKEN_LEVEL_OPTIONS,
-  useRoleController,
-} from "./Role.controller";
+import { MAX_LEVEL_OPTIONS, useRoleController } from "./Role.controller";
 import { CAPABILITY_GROUPS, CAPABILITY_LABELS } from "./Roles.controller";
 import { DashboardLayout } from "~/layouts";
 import PageHeader from "~/components/app/PageHeader.vue";
@@ -13,6 +8,7 @@ import {
   DbBadge,
   DbButton,
   DbCheckbox,
+  DbExpand,
   DbInput,
   DbLevelBadge,
   DbRadioCard,
@@ -23,7 +19,7 @@ import {
 import { CopyIcon, InfoIcon } from "~/assets/icons";
 import type { Level } from "~/services/access.api";
 import type { SignIn } from "~/services/roles.api";
-import { formatLevel } from "~/utils/format";
+import { formatDays, formatLevel } from "~/utils/format";
 import { LEVEL_HINTS, levelMeter } from "~/utils/level";
 
 const controller = useRoleController();
@@ -41,7 +37,9 @@ const {
   signIn,
   tokenScope,
   tokenMaxLevel,
+  tokenLevelOptions,
   tokenLifetime,
+  lifetimeOptions,
   holdsTokens,
   summary,
   saving,
@@ -240,62 +238,70 @@ const factNote = "hidden text-xs leading-5 text-ink-muted sm:block";
         </section>
 
         <!-- Personal tokens -->
-        <section
-          v-if="holdsTokens"
-          :class="card"
-          aria-labelledby="tokens-heading"
-          data-testid="token-policy">
-          <div>
-            <h2 id="tokens-heading" :class="heading">Personal tokens</h2>
-            <p :class="explain">
-              What tokens created by holders can do. A token never reaches more
-              than its owner.
-            </p>
-          </div>
-          <div
-            v-if="readOnly"
-            class="grid grid-cols-[10rem_1fr] gap-y-2 text-sm">
-            <span class="text-ink-muted">Tokens reach</span>
-            <span class="text-ink">
-              {{
-                tokenScope === "audit" ? "The audit log only" : "Project data"
-              }}
-            </span>
-            <template v-if="tokenScope === 'data'">
-              <span class="text-ink-muted">Tokens can</span>
-              <span class="text-ink">{{ formatLevel(tokenMaxLevel) }}</span>
-            </template>
-            <span class="text-ink-muted">Longest lifetime</span>
-            <span class="text-ink">{{ tokenLifetime }} days</span>
-          </div>
-          <div
-            v-else
-            class="flex flex-col gap-4 lg:flex-row lg:items-end lg:gap-6">
-            <DbSelect
-              :model-value="tokenScope"
-              label="Tokens reach"
-              :options="TOKEN_SCOPE_OPTIONS"
-              class="lg:min-w-0 lg:flex-1"
-              @update:model-value="tokenScope = $event as 'data' | 'audit'" />
-            <div v-if="tokenScope === 'data'" class="flex flex-col gap-1.5">
-              <p class="text-sm font-medium text-ink-muted">Tokens can</p>
-              <DbSegment
-                :model-value="tokenMaxLevel"
-                :options="TOKEN_LEVEL_OPTIONS"
-                label="Tokens can"
-                class="self-start"
-                @update:model-value="tokenMaxLevel = $event as Level" />
+        <DbExpand gap="1rem">
+          <section
+            v-if="holdsTokens"
+            :class="card"
+            aria-labelledby="tokens-heading"
+            data-testid="token-policy">
+            <div>
+              <h2 id="tokens-heading" :class="heading">Personal tokens</h2>
+              <p :class="explain">
+                What tokens created by holders can do. A token never reaches
+                more than its owner.
+              </p>
             </div>
-            <div class="flex flex-col gap-1.5">
-              <p class="text-sm font-medium text-ink-muted">Longest lifetime</p>
-              <DbSegment
-                v-model="tokenLifetime"
-                :options="LIFETIME_OPTIONS"
-                label="Longest lifetime"
-                class="self-start" />
+            <div
+              v-if="readOnly"
+              class="grid grid-cols-[10rem_1fr] gap-y-2 text-sm">
+              <span class="text-ink-muted">Tokens reach</span>
+              <span class="text-ink">
+                {{
+                  tokenScope === "audit" ? "The audit log only" : "Project data"
+                }}
+              </span>
+              <template v-if="tokenScope === 'data'">
+                <span class="text-ink-muted">Tokens can</span>
+                <span class="text-ink">{{ formatLevel(tokenMaxLevel) }}</span>
+              </template>
+              <span class="text-ink-muted">Longest lifetime</span>
+              <span class="text-ink">{{
+                formatDays(Number(tokenLifetime))
+              }}</span>
             </div>
-          </div>
-        </section>
+            <div
+              v-else
+              class="flex flex-col gap-4 lg:flex-row lg:items-end lg:gap-6">
+              <DbSelect
+                :model-value="tokenScope"
+                label="Tokens reach"
+                :options="TOKEN_SCOPE_OPTIONS"
+                class="lg:min-w-0 lg:flex-1"
+                @update:model-value="tokenScope = $event as 'data' | 'audit'" />
+              <DbExpand gap="1rem" class="lg:!mt-0">
+                <div v-if="tokenScope === 'data'" class="flex flex-col gap-1.5">
+                  <p class="text-sm font-medium text-ink-muted">Tokens can</p>
+                  <DbSegment
+                    :model-value="tokenMaxLevel"
+                    :options="tokenLevelOptions"
+                    label="Tokens can"
+                    class="self-start"
+                    @update:model-value="tokenMaxLevel = $event as Level" />
+                </div>
+              </DbExpand>
+              <div class="flex flex-col gap-1.5">
+                <p class="text-sm font-medium text-ink-muted">
+                  Longest lifetime
+                </p>
+                <DbSegment
+                  v-model="tokenLifetime"
+                  :options="lifetimeOptions"
+                  label="Longest lifetime"
+                  class="self-start" />
+              </div>
+            </div>
+          </section>
+        </DbExpand>
 
         <!-- Hidden on New role for now: picking a sign-in method comes in a
              later release. Existing roles still show theirs. -->
@@ -347,59 +353,65 @@ const factNote = "hidden text-xs leading-5 text-ink-muted sm:block";
                   : "Check this before you save. It updates as you edit."
             }}
           </p>
-          <div
-            v-if="summary.warnings.length > 0"
-            class="mt-4 flex flex-col gap-2">
-            <DbAlert
-              v-for="warning in summary.warnings"
-              :key="warning.title"
-              tone="warn"
-              :title="warning.title">
-              {{ warning.body }}
-            </DbAlert>
-          </div>
-          <dl class="mt-4 grid lg:grid-cols-2 lg:gap-x-10">
-            <div :class="fact">
-              <dt :class="factLabel">Reaches at most</dt>
-              <dd :class="factBody">
-                <DbLevelBadge v-bind="levelMeter(summary.maxLevel)" />
-                <span :class="factNote">Higher grants are cut down</span>
-              </dd>
+          <DbExpand>
+            <div
+              v-if="summary.warnings.length > 0"
+              class="mt-4 flex flex-col gap-2">
+              <DbAlert
+                v-for="warning in summary.warnings"
+                :key="warning.title"
+                tone="warn"
+                :title="warning.title">
+                {{ warning.body }}
+              </DbAlert>
             </div>
-            <div :class="fact">
-              <dt :class="factLabel">Holders can</dt>
-              <dd :class="factBody">
-                <span :class="factValue">
-                  {{ summary.held }} of {{ summary.total }}
-                </span>
-                <span :class="factNote">{{ summary.heldList }}</span>
-              </dd>
-            </div>
-            <div :class="fact">
-              <dt :class="factLabel">Their tokens</dt>
-              <dd :class="factBody">
-                <span :class="factValue">{{ summary.tokens }}</span>
-                <span :class="factNote">{{ summary.tokensDetail }}</span>
-              </dd>
-            </div>
-            <div :class="fact">
-              <dt :class="factLabel">Who can give it</dt>
-              <dd :class="factBody">
-                <span :class="factValue">{{ summary.givers }}</span>
-                <span :class="factNote">{{ summary.giversDetail }}</span>
-              </dd>
-            </div>
-            <div v-if="summary.closest" :class="fact">
-              <dt :class="factLabel">Closest built-in</dt>
-              <dd :class="factBody">
-                <DbBadge>{{ summary.closest.name }}</DbBadge>
-                <span :class="factNote">{{ summary.closestDetail }}</span>
-              </dd>
-            </div>
-          </dl>
+          </DbExpand>
+          <DbExpand>
+            <dl class="mt-4 grid lg:grid-cols-2 lg:gap-x-10">
+              <div :class="fact">
+                <dt :class="factLabel">Reaches at most</dt>
+                <dd :class="factBody">
+                  <DbLevelBadge v-bind="levelMeter(summary.maxLevel)" />
+                  <span :class="factNote">Higher grants are cut down</span>
+                </dd>
+              </div>
+              <div :class="fact">
+                <dt :class="factLabel">Holders can</dt>
+                <dd :class="factBody">
+                  <span :class="factValue">
+                    {{ summary.held }} of {{ summary.total }}
+                  </span>
+                  <span :class="factNote">{{ summary.heldList }}</span>
+                </dd>
+              </div>
+              <div :class="fact">
+                <dt :class="factLabel">Their tokens</dt>
+                <dd :class="factBody">
+                  <span :class="factValue">{{ summary.tokens }}</span>
+                  <span :class="factNote">{{ summary.tokensDetail }}</span>
+                </dd>
+              </div>
+              <div :class="fact">
+                <dt :class="factLabel">Who can give it</dt>
+                <dd :class="factBody">
+                  <span :class="factValue">{{ summary.givers }}</span>
+                  <span :class="factNote">{{ summary.giversDetail }}</span>
+                </dd>
+              </div>
+              <div v-if="summary.closest" :class="fact">
+                <dt :class="factLabel">Closest built-in</dt>
+                <dd :class="factBody">
+                  <DbBadge>{{ summary.closest.name }}</DbBadge>
+                  <span :class="factNote">{{ summary.closestDetail }}</span>
+                </dd>
+              </div>
+            </dl>
+          </DbExpand>
         </section>
 
-        <DbAlert v-if="saveError">{{ saveError }}</DbAlert>
+        <DbExpand gap="1rem">
+          <DbAlert v-if="saveError">{{ saveError }}</DbAlert>
+        </DbExpand>
 
         <!-- Phones: full width, the primary first. Wider: right-aligned. -->
         <div

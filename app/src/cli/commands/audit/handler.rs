@@ -153,7 +153,11 @@ async fn export(
   }
   let filters = resolve(api, filters).await?;
   let page_size = PAGE_SIZE.to_string();
-  let mut file = Vec::new();
+  // Opened before the first page, so an existing file is refused before
+  // anything is downloaded, and each record is written as it arrives.
+  let mut file = output
+    .map(|path| crate::utils::private_file::Pending::create(path, force))
+    .transpose()?;
   let mut cursor: Option<String> = None;
   let mut exported = 0u64;
   'stream: loop {
@@ -162,8 +166,8 @@ async fn export(
     for item in page_items(&page)? {
       let mut line = serde_json::to_vec(item)?;
       line.push(b'\n');
-      match output {
-        Some(_) => file.extend_from_slice(&line),
+      match &mut file {
+        Some(file) => file.write_all(&line)?,
         None => std::io::stdout()
           .write_all(&line)
           .context("failed to write audit export")?,
@@ -178,8 +182,8 @@ async fn export(
       None => break,
     }
   }
-  if let Some(path) = output {
-    output::write_private(path, &file, force)?;
+  if let Some(file) = file {
+    file.commit()?;
   }
   Ok(exported)
 }

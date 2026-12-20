@@ -7,7 +7,6 @@ import type { Environment } from "~/services";
 import { FRESH_FOR } from "~/queries/options";
 import { environmentsQuery } from "~/queries/projects";
 import { mountController } from "~/tests/mount-controller";
-import { forgetQueries } from "~/tests/pinia";
 
 vi.mock("~/services/environments.api");
 
@@ -80,33 +79,45 @@ describe("useEmptyEnvironmentController", () => {
     ]);
   });
 
-  it("treats an older server without counts, or a failed load, as a new project", async () => {
-    vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([
-      staging,
-      environment("env_dev", "dev", { secretCount: undefined }),
-    ]);
-    const first = mount();
-    await vi.waitFor(() =>
-      expect(first.controller.view.value).toBe("first-run"),
-    );
+  it.each([
+    [
+      "an older server sends no counts",
+      () =>
+        vi
+          .mocked(environmentsApi.listEnvironments)
+          .mockResolvedValue([
+            staging,
+            environment("env_dev", "dev", { secretCount: undefined }),
+          ]),
+    ],
+    [
+      "the list fails to load",
+      () =>
+        vi
+          .mocked(environmentsApi.listEnvironments)
+          .mockRejectedValue(new Error("offline")),
+    ],
+  ])("treats the project as new when %s", async (_, answer) => {
+    answer();
+    const { controller } = mount();
 
-    vi.mocked(environmentsApi.listEnvironments).mockRejectedValue(
-      new Error("offline"),
-    );
-    forgetQueries();
-    const second = mount();
-    await vi.waitFor(() =>
-      expect(second.controller.view.value).toBe("first-run"),
-    );
+    await vi.waitFor(() => expect(controller.view.value).toBe("first-run"));
   });
 
-  it("loads only while the environment is empty, and again once the list is stale", async () => {
+  it("loads nothing until the environment is empty", async () => {
     vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([staging]);
     const { controller, active } = mount(false);
     await nextTick();
     expect(environmentsApi.listEnvironments).not.toHaveBeenCalled();
 
     active.value = true;
+
+    await vi.waitFor(() => expect(controller.view.value).toBe("first-run"));
+  });
+
+  it("loads the list again when an environment turns up empty after it went stale", async () => {
+    vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([staging]);
+    const { controller, active } = mount();
     await vi.waitFor(() => expect(controller.view.value).toBe("first-run"));
     active.value = false;
     await nextTick();
@@ -114,6 +125,7 @@ describe("useEmptyEnvironmentController", () => {
     vi.setSystemTime(Date.now() + FRESH_FOR + 1);
     try {
       active.value = true;
+
       await vi.waitFor(() =>
         expect(environmentsApi.listEnvironments).toHaveBeenCalledTimes(2),
       );

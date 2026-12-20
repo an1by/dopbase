@@ -3,16 +3,20 @@ import { computed } from "vue";
 import {
   DbAlert,
   DbButton,
+  DbExpand,
   DbModal,
   DbRadioCard,
   DbTextarea,
 } from "~/components/ui";
+import SecretFileDrop from "./SecretFileDrop.vue";
 import type { FillDialog } from "./ComparePanel.controller";
+import type { SecretFileDraft } from "~/utils/file-secret";
 
 /**
  * FillSecretDialog — sets a key where Compare shows Not set. Either match
  * an environment that has it, copied on the server so nobody sees the
- * value, or type a value of its own. Renders props, reports choices.
+ * value, or give it a value of its own: typed, or uploaded as a file.
+ * Renders props, reports choices.
  */
 const props = defineProps<{
   dialog: FillDialog | null;
@@ -23,6 +27,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   "update:choice": [choice: string];
   "update:value": [value: string];
+  "update:file": [file: SecretFileDraft | null];
   confirm: [];
   close: [];
 }>();
@@ -64,20 +69,37 @@ const nextVersion = computed(() => (props.dialog?.target.version ?? 0) + 1);
         label="Use its own value"
         :description="`Type the value ${target} should use.`"
         @select="emit('update:choice', $event)" />
-      <DbTextarea
-        v-if="dialog.choice === 'own'"
-        :model-value="dialog.value"
-        label="Value"
-        name="value"
-        :rows="3"
-        placeholder="paste the value"
-        hint="Sent over HTTPS and stored encrypted."
-        @update:model-value="emit('update:value', $event)" />
+      <DbExpand gap="0.75rem">
+        <DbTextarea
+          v-if="dialog.choice === 'own'"
+          :model-value="dialog.value"
+          label="Value"
+          name="value"
+          :rows="3"
+          placeholder="paste the value"
+          hint="Sent over HTTPS and stored encrypted."
+          @update:model-value="emit('update:value', $event)" />
+      </DbExpand>
+      <DbRadioCard
+        name="fill-choice"
+        value="file"
+        :checked="dialog.choice === 'file'"
+        label="Upload a file"
+        :description="`Store a key, certificate or keystore as the value in ${target}.`"
+        @select="emit('update:choice', $event)" />
+      <DbExpand gap="0.75rem">
+        <SecretFileDrop
+          v-if="dialog.choice === 'file'"
+          :file="dialog.file"
+          @update:file="emit('update:file', $event)" />
+      </DbExpand>
       <p class="text-[13px] text-ink-muted">
         Saved as v{{ nextVersion }} in {{ target }}. Apps pick it up on their
         next start, and the audit log records the change.
       </p>
-      <DbAlert v-if="error">{{ error }}</DbAlert>
+      <DbExpand gap="0.75rem">
+        <DbAlert v-if="error">{{ error }}</DbAlert>
+      </DbExpand>
     </form>
     <template #footer>
       <DbButton variant="ghost" :disabled="filling" @click="emit('close')">

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { toRef } from "vue";
 import { useAddAgentDialog } from "./AddAgentDialog.controller";
-import { DbAlert, DbButton, DbInput, DbModal } from "~/components/ui";
+import { DbAlert, DbButton, DbExpand, DbInput, DbModal } from "~/components/ui";
 import type { Role } from "~/services/roles.api";
 import type { Agent } from "~/services/agents.api";
 
@@ -37,7 +37,9 @@ async function save(): Promise<void> {
         You own this agent, and it never reaches more than you do. It starts
         with no access: give it some from its page, then create its token.
       </DbAlert>
-      <DbAlert v-if="error">{{ error }}</DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="error">{{ error }}</DbAlert>
+      </DbExpand>
     </form>
     <template #footer>
       <DbButton variant="ghost" :disabled="saving" @click="emit('close')">

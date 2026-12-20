@@ -33,6 +33,7 @@ afterEach(() => {
   app?.unmount();
   app = null;
   document.body.innerHTML = "";
+  vi.restoreAllMocks();
 });
 
 describe("DbMenu", () => {
@@ -120,7 +121,7 @@ describe("DbMenu", () => {
     expect(items()[0]!.className).not.toContain("text-crit");
   });
 
-  it("marks the current choice in a pick-one menu", async () => {
+  async function openPickOne(): Promise<HTMLElement[]> {
     const host = mount("Environment", () => [
       h(DbMenuItem, { selected: false }, () => "dev"),
       h(DbMenuItem, { selected: true }, () => "prod"),
@@ -128,16 +129,25 @@ describe("DbMenu", () => {
     host.querySelector<HTMLButtonElement>("button")!.click();
     await nextTick();
     await nextTick();
-
-    const choices = Array.from(
+    return Array.from(
       document.querySelectorAll<HTMLElement>('[role="menuitemradio"]'),
     );
+  }
+
+  it("marks the current choice in a pick-one menu", async () => {
+    const choices = await openPickOne();
+
     expect(choices.map((item) => item.getAttribute("aria-checked"))).toEqual([
       "false",
       "true",
     ]);
     expect(choices[1]!.className).toContain("bg-accent-soft");
-    // It opens on the current choice.
+    expect(choices[0]!.className).not.toContain("bg-accent-soft");
+  });
+
+  it("opens a pick-one menu on the current choice", async () => {
+    const choices = await openPickOne();
+
     expect(document.activeElement).toBe(choices[1]);
   });
 
@@ -169,5 +179,76 @@ describe("DbMenu", () => {
       document.querySelectorAll<HTMLElement>('[role="menuitemradio"]'),
     );
     expect(document.activeElement).toBe(choices[1]);
+  });
+  it("closes on Tab", async () => {
+    const { trigger } = mountMenu();
+    trigger.click();
+    await nextTick();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab" }));
+    await nextTick();
+    expect(menu()).toBeNull();
+  });
+
+  it("stays open for a key it doesn't use", async () => {
+    const { trigger } = mountMenu();
+    trigger.click();
+    await nextTick();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await nextTick();
+    expect(menu()).not.toBeNull();
+  });
+
+  it("wraps up to the last item", async () => {
+    const { trigger } = mountMenu();
+    trigger.click();
+    await nextTick();
+    await nextTick();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp" }));
+    expect(document.activeElement).toBe(items()[1]);
+  });
+
+  it("stays open on a click inside its list", async () => {
+    const { trigger } = mountMenu();
+    trigger.click();
+    await nextTick();
+    menu()!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await nextTick();
+    expect(menu()).not.toBeNull();
+  });
+
+  it("closes when the window resizes", async () => {
+    const { trigger } = mountMenu();
+    trigger.click();
+    await nextTick();
+    window.dispatchEvent(new Event("resize"));
+    await nextTick();
+    expect(menu()).toBeNull();
+  });
+
+  it("flips above its trigger near the bottom of the screen", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      top: window.innerHeight - 20,
+      bottom: window.innerHeight - 10,
+      left: 0,
+      right: 32,
+      width: 32,
+      height: 10,
+    } as DOMRect);
+    const { trigger } = mountMenu();
+    trigger.click();
+    await nextTick();
+    expect(menu()!.style.top).toBe(`${window.innerHeight - 24}px`);
+  });
+
+  it("places nothing once it is gone before the list renders", async () => {
+    const { trigger } = mountMenu();
+    const onError = vi.fn();
+    app!.config.errorHandler = onError;
+    trigger.click();
+    await nextTick();
+    app!.unmount();
+    app = null;
+    await nextTick();
+    expect(onError).not.toHaveBeenCalled();
   });
 });

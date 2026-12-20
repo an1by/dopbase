@@ -11,7 +11,8 @@ export interface RunnerToken {
 }
 
 export interface CreateTokenRequest {
-  name: string;
+  /** Left out, the server picks a random name such as `token-7kq2mx`. */
+  name?: string;
   role: string;
   expiresIn?: string;
 }

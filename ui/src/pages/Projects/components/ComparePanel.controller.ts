@@ -10,6 +10,7 @@ import type { Environment } from "~/services";
 import { compareQuery } from "~/queries/compare";
 import { loadFailure } from "~/queries/helpers";
 import { useInvalidate } from "~/queries/invalidate";
+import type { SecretFileDraft } from "~/utils/file-secret";
 
 export const MAX_COMPARE = compareApi.MAX_COMPARE_ENVIRONMENTS;
 
@@ -46,15 +47,20 @@ export interface CompareRow {
 
 export type CompareView = "differences" | "all";
 
-/** Filling one Not set cell: match another environment, or type a value. */
+/**
+ * Filling one Not set cell: match another environment, type a value, or
+ * upload a file.
+ */
 export interface FillDialog {
   key: string;
   target: CompareCellView;
   /** Cells that hold the key and can be read: what "Match" can copy. */
   sources: CompareCellView[];
-  /** A source column id, or "own" to type a value. */
+  /** A source column id, "own" to type a value, or "file" to upload one. */
   choice: string;
   value: string;
+  /** The file to store when the choice is "file". */
+  file: SecretFileDraft | null;
 }
 
 const storageKey = (projectId: string) => `dopbase.compare.${projectId}`;
@@ -312,6 +318,7 @@ export function useComparePanelController(
       sources,
       choice: sources[0]?.column.id ?? "own",
       value: "",
+      file: null,
     };
   }
 
@@ -323,16 +330,34 @@ export function useComparePanelController(
     const dialog = fillDialog.value;
     if (!dialog) return;
     const own = dialog.choice === "own";
+    const file = dialog.choice === "file" ? dialog.file : null;
+    const elsewise =
+      dialog.sources.length > 0 ? ", or match another environment" : "";
     if (own && dialog.value === "") {
-      fillError.value = "Enter a value, or match another environment.";
+      fillError.value = `Enter a value${elsewise}.`;
+      return;
+    }
+    if (dialog.choice === "file" && !file) {
+      fillError.value = `Choose a file to upload${elsewise}.`;
       return;
     }
     filling.value = true;
     fillError.value = null;
     try {
-      if (own) {
-        // The cell was Not set when the table loaded. Only create, so a
-        // value set since then gets the same conflict a copy would.
+      // The cell was Not set when the table loaded. A typed value or a
+      // file is only created, so a value set since then gets the same
+      // conflict a copy would.
+      if (file) {
+        await secretsApi.setSecret(
+          dialog.target.column.id,
+          dialog.key,
+          file.value,
+          {
+            createOnly: true,
+            file: { name: file.name, encoding: file.encoding },
+          },
+        );
+      } else if (own) {
         await secretsApi.setSecret(
           dialog.target.column.id,
           dialog.key,

@@ -15,6 +15,24 @@ use crate::{
   state::AppState,
 };
 use axum::http::HeaderMap;
+
+/// The key file compared with the key in use, read off the async workers.
+async fn key_file_state(state: &AppState) -> KeyFileState {
+  let state = state.clone();
+  super::checks::off_workers("key file", move || {
+    state.crypto.key_file_state(&state.config.master_key.path)
+  })
+  .await
+  .unwrap_or(KeyFileState::Unreadable)
+}
+
+/// How many backups are on disk, read off the async workers.
+async fn backup_count(state: &AppState) -> i64 {
+  let state = state.clone();
+  super::checks::off_workers("backup count", move || super::checks::backup_count(&state))
+    .await
+    .unwrap_or(0)
+}
 pub async fn status(
   state: &AppState,
   identity: &AuthIdentity,
@@ -30,7 +48,7 @@ pub async fn status(
       "setupRequired"
     },
     database_health: "healthy",
-    key_availability: match state.crypto.key_file_state(&state.config.master_key.path) {
+    key_availability: match key_file_state(state).await {
       KeyFileState::Matches => "available",
       other => other.as_str(),
     },
@@ -106,14 +124,7 @@ async fn build_status(
   )
   .await;
   let active_agent_tokens = count(pool, "SELECT COUNT(*) FROM personal_tokens t JOIN agents a ON a.id = t.account_id WHERE t.revoked_at IS NULL AND t.expires_at > $1", Some(&now)).await;
-  let backups = std::fs::read_dir(state.config.data_dir.join("backups"))
-    .map(|entries| {
-      entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "dop"))
-        .count() as i64
-    })
-    .unwrap_or(0);
+  let backups = backup_count(state).await;
   let (summary, checks, health, activity, latest_release) = match identity {
     AuthIdentity::Admin { access, .. } if access.has(Capability::InstanceView) => {
       // Only viewers who get the checks back pay for the chain walk.
@@ -221,14 +232,7 @@ pub async fn preview(
       .fetch_one(pool)
       .await
   }
-  let backups = std::fs::read_dir(state.config.data_dir.join("backups"))
-    .map(|entries| {
-      entries
-        .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "dop"))
-        .count() as i64
-    })
-    .unwrap_or(0);
+  let backups = backup_count(state).await;
   Ok(super::model::FactoryResetPreview {
     users: count(state.db.pool(), "users").await?,
     projects: count(state.db.pool(), "projects").await?,
@@ -259,7 +263,7 @@ pub async fn factory_reset(
   request: super::model::FactoryResetRequest,
 ) -> Result<(), HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   let (root_id, _) = require_capability_browser(identity, Capability::InstanceReset)?;
   // The root password verification here shares the reauthentication
   // limiter budget for this account.
@@ -300,7 +304,15 @@ pub async fn factory_reset(
     ));
   }
   let marker = state.config.data_dir.join(".factory-reset.pending");
-  std::fs::write(&marker, b"reset in progress").map_err(|_| HttpError::internal())?;
+  if let Err(error) = std::fs::write(&marker, b"reset in progress") {
+    // Nothing has been wiped yet, so the server goes back to normal instead
+    // of answering 503 until it restarts.
+    tracing::error!(%error, "could not write the factory reset marker");
+    state
+      .maintenance
+      .store(false, std::sync::atomic::Ordering::SeqCst);
+    return Err(HttpError::internal());
+  }
   let result = async {
     let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
     crate::services::instance_tables::wipe(&mut tx).await?;
@@ -321,13 +333,29 @@ pub async fn factory_reset(
       for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_some_and(|x| x == "dop") {
-          std::fs::remove_file(path).map_err(|_| HttpError::internal())?;
+          tokio::fs::remove_file(&path).await.map_err(|error| {
+            tracing::error!(%error, path = %path.display(), "factory reset could not remove a backup");
+            HttpError::internal()
+          })?;
         }
       }
     }
-    state.setup.write().await.token =
-      Some(crate::services::token::generate("setup_").map_err(|_| HttpError::internal())?);
-    let _ = std::fs::remove_file(&marker);
+    // The marker goes before setup reopens. If it can't be removed, the
+    // reset fails here with maintenance mode still on: the next start runs
+    // the wipe again, so nothing new may be written until then.
+    match tokio::fs::remove_file(&marker).await {
+      Ok(()) => {}
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+      Err(error) => {
+        tracing::error!(%error, "factory reset could not remove its marker");
+        return Err(HttpError::internal());
+      }
+    }
+    let setup_token = crate::services::token::generate("setup_").map_err(|error| {
+      tracing::error!(%error, "factory reset could not make a setup token");
+      HttpError::internal()
+    })?;
+    state.setup.write().await.token = Some(setup_token);
     Ok::<(), HttpError>(())
   }
   .await;

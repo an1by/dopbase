@@ -14,6 +14,7 @@ import {
   DbButton,
   DbCode,
   DbCodeInput,
+  DbExpand,
   DbSpinner,
 } from "~/components/ui";
 import {
@@ -40,6 +41,7 @@ const {
   isConfirmation,
   machine,
   sessionDays,
+  reauthIntervalMinutes,
   expiresIn,
   codeError,
   formError,
@@ -53,7 +55,7 @@ const {
   deny,
   switchAccount,
   startOver,
-  goBack,
+  closeTab,
 } = useCliApproveController();
 
 const host = window.location.host;
@@ -115,8 +117,17 @@ const approveLabel = computed(() =>
           :disabled="code.length !== CODE_LENGTH">
           Continue
         </DbButton>
-        <DbButton data-testid="cli-go-back" @click="goBack">Go back</DbButton>
+        <DbButton data-testid="cli-close-tab" @click="closeTab"
+          >Close tab</DbButton
+        >
       </div>
+      <p
+        v-if="closeBlocked"
+        role="status"
+        class="text-[13px] text-ink-muted"
+        data-testid="cli-close-note">
+        Your browser kept this tab open. You can close it now.
+      </p>
       <p v-if="account" class="text-[13px] text-ink-muted">
         Signed in as <span class="text-ink">{{ account.email }}</span
         >. Not you?
@@ -219,7 +230,11 @@ const approveLabel = computed(() =>
           <template v-if="isConfirmation">
             Lets the terminal signed in as
             <span data-testid="cli-account-email">{{ account.email }}</span>
-            show secret values for the next 10 minutes.
+            <template v-if="reauthIntervalMinutes > 0">
+              show secret values for the next {{ reauthIntervalMinutes }}
+              {{ reauthIntervalMinutes === 1 ? "minute" : "minutes" }}.
+            </template>
+            <template v-else> show secret values.</template>
           </template>
           <template v-else>
             Signs in as
@@ -238,7 +253,9 @@ const approveLabel = computed(() =>
         </p>
       </div>
 
-      <DbAlert v-if="formError">{{ formError }}</DbAlert>
+      <DbExpand gap="1.25rem">
+        <DbAlert v-if="formError">{{ formError }}</DbAlert>
+      </DbExpand>
 
       <div class="grid grid-cols-2 gap-2">
         <DbButton
@@ -257,6 +274,11 @@ const approveLabel = computed(() =>
           <span class="truncate">{{ approveLabel }}</span>
         </DbButton>
       </div>
+      <p class="text-[13px] leading-relaxed text-ink-muted">
+        Didn't run
+        <span class="font-mono text-ink">dopbase login</span>? Deny it, then
+        tell your admin.
+      </p>
     </div>
 
     <!-- Expired while on screen -->
@@ -277,11 +299,20 @@ const approveLabel = computed(() =>
       </p>
       <DbCode>dopbase login --browser</DbCode>
       <div class="grid grid-cols-2 gap-2">
-        <DbButton data-testid="cli-go-back" @click="goBack">Go back</DbButton>
+        <DbButton data-testid="cli-close-tab" @click="closeTab"
+          >Close tab</DbButton
+        >
         <DbButton variant="primary" @click="startOver">
           Enter a new code
         </DbButton>
       </div>
+      <p
+        v-if="closeBlocked"
+        role="status"
+        class="text-[13px] text-ink-muted"
+        data-testid="cli-close-note">
+        Your browser kept this tab open. You can close it now.
+      </p>
     </div>
 
     <!-- Approved or denied -->
@@ -352,8 +383,17 @@ const approveLabel = computed(() =>
             : "You can close this tab."
         }}
       </p>
+      <p
+        v-else-if="closeBlocked"
+        role="status"
+        class="text-[13px] text-ink-muted"
+        data-testid="cli-close-note">
+        Your browser kept this tab open. You can close it now.
+      </p>
       <div class="grid grid-cols-2 gap-2">
-        <DbButton data-testid="cli-go-back" @click="goBack">Go back</DbButton>
+        <DbButton data-testid="cli-close-tab" @click="closeTab"
+          >Close tab</DbButton
+        >
         <DbButton
           :variant="step === 'denied' ? 'primary' : 'ghost'"
           @click="startOver">
@@ -362,13 +402,9 @@ const approveLabel = computed(() =>
       </div>
     </div>
 
-    <template #footer>
-      <span>Didn't run dopbase login? Deny, then tell your admin.</span>
-    </template>
-
     <!-- What the terminal should show, so both sides can be compared. -->
     <template #aside>
-      <div class="flex flex-1 flex-col justify-center px-16 py-12">
+      <div class="relative flex flex-1 flex-col justify-center px-16 py-12">
         <p class="text-[13px] text-ink-muted">What your terminal should show</p>
         <div
           class="mt-3 max-w-[600px] overflow-hidden rounded-card border border-line bg-canvas font-mono text-[13px]"

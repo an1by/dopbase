@@ -81,9 +81,9 @@ pub async fn policy(state: &AppState) -> Result<SsoPolicy, sqlx::Error> {
 }
 
 /// [`policy`] without a running server, for commands that open the
-/// database directly.
-pub async fn policy_for(
-  pool: &sqlx::SqlitePool,
+/// database directly, or on a connection or transaction the caller holds.
+pub async fn policy_for<'e>(
+  executor: impl sqlx::SqliteExecutor<'e>,
   features: &crate::services::features::Features,
 ) -> Result<SsoPolicy, sqlx::Error> {
   // With the feature off a stored provider changes nothing: no button, and
@@ -91,7 +91,7 @@ pub async fn policy_for(
   if !features.enabled(Feature::Sso) {
     return Ok(SsoPolicy::default());
   }
-  Ok(match repository::enabled_policy(pool).await? {
+  Ok(match repository::enabled_policy(executor).await? {
     Some((name, require_sso, hide_password_form)) => SsoPolicy {
       enabled_name: Some(name),
       require_sso,
@@ -128,7 +128,9 @@ fn provider_settings(
   Ok(ProviderSettings {
     issuer: row.issuer.clone(),
     client_id: row.client_id.clone(),
-    client_secret: String::from_utf8(secret).map_err(|_| HttpError::internal())?,
+    client_secret: std::str::from_utf8(&secret)
+      .map_err(|_| HttpError::internal())?
+      .to_owned(),
   })
 }
 
@@ -195,9 +197,12 @@ async fn discover_issuer(issuer: &str) -> Option<String> {
 
 /// Changing single sign-on decides who can reach the instance, so it takes
 /// the root account in the Admin UI with a fresh password.
-fn require_root_change(identity: &AuthIdentity) -> Result<(&str, &str), HttpError> {
+fn require_root_change<'a>(
+  state: &AppState,
+  identity: &'a AuthIdentity,
+) -> Result<(&'a str, &'a str), HttpError> {
   let result = require_capability_browser(identity, Capability::SsoManage)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   Ok(result)
 }
 
@@ -249,7 +254,7 @@ pub async fn put_provider(
   identity: &AuthIdentity,
   request: ProviderRequest,
 ) -> Result<ProviderSettingsResponse, HttpError> {
-  let (admin_id, email) = require_root_change(identity)?;
+  let (admin_id, email) = require_root_change(state, identity)?;
   require_secure_public_url(state)?;
   let preset = presets::find(&request.preset)
     .ok_or_else(|| invalid(SSO_PRESET_INVALID, "Choose a provider from the list."))?;
@@ -331,7 +336,9 @@ pub async fn put_provider(
       row.client_secret_ciphertext.clone(),
       row.client_secret_nonce.clone(),
     ),
-    (None, None) => unreachable!("a new provider has a secret, checked above"),
+    // Refused above, before the discovery call. Said again here so the
+    // match needs no assumption.
+    (None, None) => return Err(invalid(SSO_CLIENT_INVALID, "Enter the client secret.")),
   };
   let fields = ProviderFields {
     id: &provider_id,
@@ -380,7 +387,7 @@ pub async fn set_enabled(
   identity: &AuthIdentity,
   enabled: bool,
 ) -> Result<ProviderSettingsResponse, HttpError> {
-  let (admin_id, email) = require_root_change(identity)?;
+  let (admin_id, email) = require_root_change(state, identity)?;
   let row = provider_row(state)
     .await?
     .ok_or_else(|| HttpError::not_found(SSO_NOT_CONFIGURED, "Single sign-on is not configured."))?;
@@ -422,7 +429,7 @@ pub async fn set_required(
   identity: &AuthIdentity,
   required: bool,
 ) -> Result<ProviderSettingsResponse, HttpError> {
-  let (admin_id, email) = require_root_change(identity)?;
+  let (admin_id, email) = require_root_change(state, identity)?;
   let row = provider_row(state)
     .await?
     .filter(|row| row.enabled)
@@ -466,7 +473,7 @@ pub async fn set_password_form_hidden(
   identity: &AuthIdentity,
   hidden: bool,
 ) -> Result<ProviderSettingsResponse, HttpError> {
-  let (admin_id, email) = require_root_change(identity)?;
+  let (admin_id, email) = require_root_change(state, identity)?;
   let row = provider_row(state)
     .await?
     .ok_or_else(|| HttpError::not_found(SSO_NOT_CONFIGURED, "Single sign-on is not configured."))?;
@@ -493,7 +500,7 @@ pub async fn delete_provider(
   state: &AppState,
   identity: &AuthIdentity,
 ) -> Result<(), HttpError> {
-  let (admin_id, email) = require_root_change(identity)?;
+  let (admin_id, email) = require_root_change(state, identity)?;
   let row = provider_row(state)
     .await?
     .ok_or_else(|| HttpError::not_found(SSO_NOT_CONFIGURED, "Single sign-on is not configured."))?;
@@ -571,9 +578,11 @@ async fn create_flow(
   let now_text = now.stamp();
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
   repository::delete_expired_flows(&mut tx, &now_text).await?;
-  let client = client_ip::current().map(|address| address.to_string());
-  let (pending, pending_here) = repository::pending_flows(&mut tx, client.as_deref()).await?;
-  if pending >= MAX_PENDING_SSO_FLOWS || pending_here >= MAX_PENDING_SSO_FLOWS_PER_CLIENT {
+  let address = client_ip::current();
+  let client = address.map(|address| address.to_string());
+  let stored = repository::pending_flow_clients(&mut tx).await?;
+  let pending = client_ip::pending_from(address, &stored);
+  if pending.total >= MAX_PENDING_SSO_FLOWS || pending.here >= MAX_PENDING_SSO_FLOWS_PER_CLIENT {
     return Err(HttpError::new(
       StatusCode::TOO_MANY_REQUESTS,
       RATE_LIMITED,
@@ -643,7 +652,7 @@ pub async fn start_link(
   };
   // A link is a new way into the account, so a stolen or forgotten browser
   // session alone can't add one.
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   let row = provider_row(state)
     .await?
     .filter(|row| row.enabled || *role == AdminRole::Root)
@@ -653,7 +662,7 @@ pub async fn start_link(
 
 /// Confirm the current user again at the provider, for accounts that have
 /// no password to confirm with. The browser opens the returned URL in a
-/// popup; the session counts as recently authenticated once it returns.
+/// new tab; the session counts as recently authenticated once it returns.
 pub async fn start_reauth(
   state: &AppState,
   identity: &AuthIdentity,
@@ -736,6 +745,23 @@ impl From<HttpError> for Failure {
   }
 }
 
+/// Where the callback sends the browser, and whether the binding cookie
+/// has more work to do.
+pub enum CallbackRedirect {
+  /// A login goes on to the handoff page, which still needs the cookie.
+  Handoff(String),
+  /// A link, a confirmation or a failure. The binding is finished.
+  Finished(String),
+}
+
+/// A failed sign-in's page. Nothing is left for the binding cookie to do.
+fn refused(
+  target: Target,
+  reason: &str,
+) -> CallbackRedirect {
+  CallbackRedirect::Finished(error_location(target, reason))
+}
+
 /// Handle the provider's redirect back. Always returns a location in the
 /// Admin UI: the handoff page on a successful login, or a page with an
 /// `sso_error` reason.
@@ -743,20 +769,18 @@ pub async fn callback(
   state: &AppState,
   binding: Option<&str>,
   query: CallbackQuery,
-) -> String {
-  let limit_key = format!(
-    "sso_callback:{}",
-    client_ip::current().map_or_else(|| "unknown".to_owned(), |ip| ip.to_string())
-  );
+) -> CallbackRedirect {
+  // IPv6 clients share one budget per /64.
+  let limit_key = format!("sso_callback:{}", client_ip::bucket(client_ip::current()));
   let Some(attempt) = state.rate_limiter.reserve(&limit_key).await else {
-    return error_location(Target::Login, "rate_limited");
+    return refused(Target::Login, "rate_limited");
   };
   // Without the binding cookie the callback cannot be tied to the browser
   // that started it. Refuse before touching the database, so a replayed
   // callback URL can neither use nor burn someone else's sign-in.
   let (Some(binding), Some(state_param)) = (binding, query.state.as_deref()) else {
     attempt.fail();
-    return error_location(Target::Login, "expired");
+    return refused(Target::Login, "expired");
   };
   let now = Utc::now().stamp();
   let flow: Result<Option<FlowRow>, sqlx::Error> = repository::consume_flow(
@@ -770,11 +794,11 @@ pub async fn callback(
   // reads the returned error page as the flow itself and reports it reaching
   // the nonce check.
   let Ok(found) = flow else {
-    return error_location(Target::Login, "failed");
+    return refused(Target::Login, "failed");
   };
   let Some(flow) = found else {
     attempt.fail();
-    return error_location(Target::Login, "expired");
+    return refused(Target::Login, "expired");
   };
 
   match finish_callback(state, &flow, &query).await {
@@ -786,8 +810,14 @@ pub async fn callback(
     }
     Err(failure) => {
       attempt.fail();
-      if let Ok(mut conn) = state.db.pool().acquire().await {
-        let _ = repository::delete_flow(&mut conn, &flow.id).await;
+      // Best effort, since the sign-in has failed either way. A row left
+      // behind counts as pending until it expires, so the log says so.
+      let deleted = async {
+        let mut conn = state.db.pool().acquire().await?;
+        repository::delete_flow(&mut conn, &flow.id).await
+      };
+      if let Err(error) = deleted.await {
+        tracing::warn!(%error, "could not delete a failed single sign-on flow");
       }
       // This answer is a redirect, so a failed record is logged, not
       // returned; the sign-in fails either way.
@@ -807,7 +837,7 @@ pub async fn callback(
       {
         tracing::error!(%error, "could not record a failed single sign-on");
       }
-      error_location(failure.target, failure.reason)
+      refused(failure.target, failure.reason)
     }
   }
 }
@@ -816,7 +846,7 @@ async fn finish_callback(
   state: &AppState,
   flow: &FlowRow,
   query: &CallbackQuery,
-) -> Result<String, Failure> {
+) -> Result<CallbackRedirect, Failure> {
   let target = match flow.purpose.as_str() {
     "link" => {
       let mut conn = state.db.pool().acquire().await?;
@@ -872,7 +902,7 @@ async fn confirm_identity(
   state: &AppState,
   flow: &FlowRow,
   verified: &VerifiedIdentity,
-) -> Result<String, Failure> {
+) -> Result<CallbackRedirect, Failure> {
   let target = Target::Confirmation;
   let admin_id = flow
     .admin_id
@@ -893,14 +923,15 @@ async fn confirm_identity(
     });
   }
   drop(conn);
-  // `auth_time` before the request started means the provider reused an
-  // older sign-in instead of asking again.
+  // When the provider includes `auth_time`, reject one older than this flow.
+  // Providers such as Google and default Microsoft Entra ID omit `auth_time`;
+  // the callback is still bound by state, nonce, PKCE, and the binding cookie.
   let started = chrono::DateTime::parse_from_rfc3339(&flow.created_at)
     .map_err(|_| Failure::new(target, "failed"))?
     .with_timezone(&Utc);
   let fresh = verified
     .authenticated_at
-    .is_some_and(|at| at >= started - Duration::seconds(REAUTH_CLOCK_SKEW_SECONDS));
+    .is_none_or(|at| at >= started - Duration::seconds(REAUTH_CLOCK_SKEW_SECONDS));
   if !fresh {
     return Err(Failure::new(target, "reauth_not_fresh"));
   }
@@ -925,7 +956,7 @@ async fn confirm_identity(
   .await?;
   repository::delete_flow(&mut tx, &flow.id).await?;
   tx.commit().await?;
-  Ok(CONFIRMED_PAGE.to_owned())
+  Ok(CallbackRedirect::Finished(CONFIRMED_PAGE.to_owned()))
 }
 
 /// The audit actor type for a stored role.
@@ -949,18 +980,12 @@ async fn sign_in_refusal(
   })
 }
 
-fn is_unique_violation(error: &sqlx::Error) -> bool {
-  error
-    .as_database_error()
-    .is_some_and(|error| error.is_unique_violation())
-}
-
 async fn login_identity(
   state: &AppState,
   flow: &FlowRow,
   row: &ProviderRow,
   verified: &VerifiedIdentity,
-) -> Result<String, Failure> {
+) -> Result<CallbackRedirect, Failure> {
   let now = Utc::now();
   let now_text = now.stamp();
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
@@ -1021,7 +1046,9 @@ async fn login_identity(
       match inserted {
         Ok(_) => {}
         // The account already has another identity from this provider.
-        Err(error) if is_unique_violation(&error) => return Err(failure("already_linked")),
+        Err(error) if crate::services::db::is_unique_violation(&error) => {
+          return Err(failure("already_linked"));
+        }
         Err(error) => return Err(error.into()),
       }
       common::audit(
@@ -1053,7 +1080,9 @@ async fn login_identity(
   .await?;
   tx.commit().await?;
   // The fragment never reaches a server log; the Admin UI posts it back.
-  Ok(format!("{HANDOFF_PAGE}#code={handoff}"))
+  Ok(CallbackRedirect::Handoff(format!(
+    "{HANDOFF_PAGE}#code={handoff}"
+  )))
 }
 
 async fn link_identity(
@@ -1062,7 +1091,7 @@ async fn link_identity(
   row: &ProviderRow,
   verified: &VerifiedIdentity,
   target: Target,
-) -> Result<String, Failure> {
+) -> Result<CallbackRedirect, Failure> {
   let admin_id = flow
     .admin_id
     .as_deref()
@@ -1103,7 +1132,7 @@ async fn link_identity(
       .await;
       match inserted {
         Ok(_) => {}
-        Err(error) if is_unique_violation(&error) => {
+        Err(error) if crate::services::db::is_unique_violation(&error) => {
           return Err(Failure {
             target,
             reason: "already_linked",
@@ -1149,10 +1178,10 @@ async fn link_identity(
   }
   repository::delete_flow(&mut tx, &flow.id).await?;
   tx.commit().await?;
-  Ok(match target {
+  Ok(CallbackRedirect::Finished(match target {
     Target::Settings => format!("{SETTINGS_PAGE}?linked=1"),
     _ => format!("{ACCOUNT_PAGE}?sso=linked"),
-  })
+  }))
 }
 
 pub struct ExchangeResult {
@@ -1260,7 +1289,7 @@ pub async fn unlink_self(
       "Unlink single sign-on from the Admin UI.",
     ));
   }
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   let hash = repository::password_hash(state.db.pool(), admin_id)
     .await?
     .unwrap_or_default();

@@ -1,9 +1,7 @@
 pub(crate) const AFTER_HELP: &str = "\
 Quickstart:
   dopbase server setup                     # initialize the local instance once
-  dopbase server start                     # start on http://localhost:8840
-  dopbase server stop                      # stop the background server
-  dopbase server restart                   # restart with saved launch settings
+  dopbase server start                     # start on http://localhost:8840, Ctrl+C stops it
   dopbase login                            # authenticate with the active server
   dopbase init myapp/dev --from .env       # create a project + environment from a secrets file
   dopbase secret set myapp/dev API_KEY     # prompts for the value, the web UI works too

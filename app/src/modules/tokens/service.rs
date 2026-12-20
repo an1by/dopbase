@@ -1,10 +1,14 @@
-use super::{model::*, repository};
+use super::{
+  model::*,
+  names::{self, Siblings},
+  repository,
+};
 use crate::modules::common;
 use crate::utils::time::Stamp;
 use crate::{
   constants::{
     errors::TOKEN_SCOPE_INVALID,
-    limits::{RUNNER_TOKEN_DEFAULT_DAYS, RUNNER_TOKEN_MAX_DAYS},
+    limits::{DEAD_TOKEN_LIST_DAYS, RUNNER_TOKEN_DEFAULT_DAYS, RUNNER_TOKEN_MAX_DAYS},
     tokens::{RUNNER_TOKEN_ID_PREFIX, RUNNER_TOKEN_PREFIX},
   },
   extractors::{require_person, require_recent_auth},
@@ -22,7 +26,8 @@ pub async fn list(
 ) -> Result<Vec<TokenMetadata>, HttpError> {
   require_person(identity)?;
   authorize(state, identity, id, Level::Manage).await?;
-  Ok(repository::list(state.db.pool(), id).await?)
+  let cutoff = (Utc::now() - Duration::days(DEAD_TOKEN_LIST_DAYS)).stamp();
+  Ok(repository::list(state.db.pool(), id, &cutoff).await?)
 }
 /// How long a new runner token lives: 90 days unless asked otherwise, and
 /// never longer than a year.
@@ -62,40 +67,38 @@ pub async fn create(
       "Only the runner role is supported by this token endpoint.".into(),
     )])));
   }
-  // Same rule as project and environment names.
-  let name = request.name.trim();
-  common::validate_slug(name, "TOKEN_NAME_INVALID", "Token name")?;
-  let env = authorize(state, identity, id, Level::Manage).await?;
+  // Same rule as project and environment names. Left out or empty, the
+  // token gets a random name.
+  let requested = names::requested(request.name.as_deref());
+  if let Some(name) = requested {
+    common::validate_slug(name, "TOKEN_NAME_INVALID", "Token name")?;
+  }
+  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // Checked under the write lock, so a grant revoked a moment ago is seen.
+  let (env, _) =
+    crate::modules::environments::service::authorize_in(&mut tx, identity, id, Level::Manage)
+      .await?;
   // A runner token reads every secret in the environment, so a stolen CLI
   // session alone can't mint one.
-  require_recent_auth(identity)?;
+  require_recent_auth(state, identity)?;
   let now = Utc::now();
   let expires_at = Some((now + token_lifetime(request.expires_in.as_deref(), "Runner")?).stamp());
   let token_id = token::public_id(RUNNER_TOKEN_ID_PREFIX);
   let raw = token::generate(RUNNER_TOKEN_PREFIX).map_err(|_| HttpError::internal())?;
   let now = now.stamp();
-  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
-  let result = sqlx::query(
+  let name = names::claim(&mut tx, Siblings::Environment(id), requested, &now).await?;
+  sqlx::query(
     "INSERT INTO runner_tokens(id, environment_id, name, token_hash, created_by, created_at, expires_at) VALUES($1, $2, $3, $4, $5, $6, $7)",
   )
   .bind(&token_id)
   .bind(id)
-  .bind(name)
+  .bind(&name)
   .bind(token::hash(&raw))
   .bind(admin_id)
   .bind(&now)
   .bind(&expires_at)
   .execute(&mut *tx)
-  .await;
-  if let Err(error) = result {
-    if error.to_string().contains("UNIQUE") {
-      return Err(HttpError::conflict(
-        "TOKEN_ALREADY_EXISTS",
-        "A token with this name already exists in the environment.",
-      ));
-    }
-    return Err(HttpError::from(error));
-  }
+  .await?;
   common::audit(
     &mut tx,
     identity.audit_actor_type(),
@@ -114,7 +117,7 @@ pub async fn create(
     token: TokenMetadata {
       id: token_id,
       environment_id: id.into(),
-      name: name.into(),
+      name,
       created_at: now,
       expires_at,
       last_used_at: None,

@@ -1,3 +1,4 @@
+/* eslint-disable vue/one-component-per-file */
 import { createApp, nextTick, type Component } from "vue";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Environment, Project } from "~/services";
@@ -133,7 +134,7 @@ describe("ContextBar", () => {
     expect(onNewEnvironment).toHaveBeenCalledOnce();
   });
 
-  it("says No environments in a project without any", async () => {
+  it("offers New environment from the switcher in a project without any", async () => {
     const host = mount(ContextBar, {
       projectName: "payments",
       projectId: "prj_1",
@@ -145,13 +146,10 @@ describe("ContextBar", () => {
       canCreateEnvironment: true,
       onNewEnvironment,
     });
-    const trigger = host.querySelector<HTMLButtonElement>(
-      '[data-testid="environment-switcher"]',
-    )!;
-    expect(trigger.textContent).toContain("No environments");
-    expect(host.querySelector('[data-testid="run-open"]')).toBeNull();
 
-    trigger.click();
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="environment-switcher"]')!
+      .click();
     await nextTick();
     document
       .querySelector<HTMLButtonElement>('[data-testid="new-environment"]')!
@@ -219,28 +217,61 @@ describe("ContextBar", () => {
     expect(onNewEnvironment).toHaveBeenCalledOnce();
   });
 
-  it("opens a bottom sheet on phones and switches environment", async () => {
-    narrow.value = true;
-    const host = mountBar();
-    const trigger = host.querySelector<HTMLButtonElement>(
-      '[data-testid="environment-switcher"]',
-    )!;
+  describe("the environment sheet on phones", () => {
+    async function openSheet(): Promise<HTMLButtonElement> {
+      narrow.value = true;
+      const host = mountBar();
+      const trigger = host.querySelector<HTMLButtonElement>(
+        '[data-testid="environment-switcher"]',
+      )!;
+      trigger.click();
+      await nextTick();
+      return trigger;
+    }
 
-    trigger.click();
-    await nextTick();
+    it("opens a bottom sheet instead of a menu", async () => {
+      const trigger = await openSheet();
 
-    expect(document.querySelector('[role="menu"]')).toBeNull();
-    expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
-    const row = sheetRow("prod")!;
-    expect(row.textContent).toContain("Protected");
-    expect(row.textContent).toContain("Read");
-    expect(sheetRow("dev")?.getAttribute("aria-current")).toBe("true");
+      expect(document.querySelector('[role="menu"]')).toBeNull();
+      expect(
+        document.querySelector('[data-testid="switcher-sheet"]'),
+      ).not.toBeNull();
+      expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    });
 
-    row.click();
-    await nextTick();
+    it("shows each environment's level and protection", async () => {
+      await openSheet();
 
-    expect(onSwitchEnvironment).toHaveBeenCalledWith(prod);
-    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(sheetRow("prod")!.textContent).toContain("Protected");
+      expect(sheetRow("prod")!.textContent).toContain("Read");
+      expect(sheetRow("dev")!.textContent).not.toContain("Protected");
+      expect(sheetRow("dev")!.textContent).toContain("Manage");
+    });
+
+    it("marks the open environment", async () => {
+      await openSheet();
+
+      expect(sheetRow("dev")!.getAttribute("aria-current")).toBe("true");
+      expect(sheetRow("prod")!.hasAttribute("aria-current")).toBe(false);
+    });
+
+    it("switches to the environment you tap", async () => {
+      await openSheet();
+
+      sheetRow("prod")!.click();
+
+      expect(onSwitchEnvironment).toHaveBeenCalledWith(prod);
+    });
+
+    it("closes once you switch", async () => {
+      const trigger = await openSheet();
+
+      sheetRow("prod")!.click();
+      await nextTick();
+
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    });
   });
 
   it("switches project from the sheet on phones", async () => {
@@ -256,6 +287,165 @@ describe("ContextBar", () => {
     expect(onSwitchProject).toHaveBeenCalledWith(
       expect.objectContaining({ id: "prj_2" }),
     );
+  });
+});
+
+describe("ContextBar dropdowns", () => {
+  function menuItem(name: string): HTMLElement | undefined {
+    return Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '[role="menu"] [role^="menuitem"]',
+      ),
+    ).find((item) => item.textContent?.includes(name));
+  }
+
+  const onRun = vi.fn();
+  function mountDropdownBar(): HTMLElement {
+    return mount(ContextBar, {
+      projectName: "payments",
+      projectId: "prj_1",
+      projects: [payments, { ...payments, id: "prj_2", name: "search" }],
+      environments: [dev, prod],
+      environment: dev,
+      meter: null,
+      showRun: true,
+      onSwitchEnvironment,
+      onSwitchProject,
+      onRun,
+    });
+  }
+
+  it.each([
+    {
+      what: "project",
+      trigger: "project-switcher",
+      item: "search",
+      handler: onSwitchProject,
+      payload: [expect.objectContaining({ id: "prj_2" })],
+    },
+    {
+      what: "environment",
+      trigger: "environment-switcher",
+      item: "prod",
+      handler: onSwitchEnvironment,
+      payload: [prod],
+    },
+  ])(
+    "switches $what from its dropdown",
+    async ({ trigger, item, handler, payload }) => {
+      const host = mountDropdownBar();
+
+      host
+        .querySelector<HTMLButtonElement>(`[data-testid="${trigger}"]`)!
+        .click();
+      await nextTick();
+      menuItem(item)!.click();
+
+      expect(handler).toHaveBeenCalledWith(...payload);
+    },
+  );
+
+  it("opens Run from its button", () => {
+    const host = mountDropdownBar();
+
+    host.querySelector<HTMLButtonElement>('[data-testid="run-open"]')!.click();
+
+    expect(onRun).toHaveBeenCalledOnce();
+  });
+
+  describe("on a protected environment", () => {
+    const plain = environment("env_3", "qa", { level: undefined });
+    let bar: { openEnvironmentMenu: () => void };
+    let host: HTMLElement;
+
+    function mountProtected(): void {
+      host = document.createElement("div");
+      document.body.append(host);
+      app = createApp(ContextBar, {
+        projectName: "payments",
+        projectId: "prj_1",
+        projects: null,
+        environments: [prod, plain],
+        environment: prod,
+        meter: null,
+        showRun: false,
+      });
+      bar = app.mount(host) as unknown as typeof bar;
+    }
+
+    it("says it's protected in the switcher's name", () => {
+      mountProtected();
+
+      expect(
+        host
+          .querySelector('[data-testid="environment-switcher"]')!
+          .getAttribute("aria-label"),
+      ).toContain(", protected");
+    });
+
+    it("opens the environment switcher for the E shortcut", async () => {
+      mountProtected();
+
+      bar.openEnvironmentMenu();
+      await nextTick();
+
+      expect(document.querySelector('[role="menu"]')).not.toBeNull();
+    });
+
+    it("shows no level for an environment without one", async () => {
+      mountProtected();
+
+      bar.openEnvironmentMenu();
+      await nextTick();
+
+      expect(menuItem("qa")!.textContent!.trim()).toBe("qa");
+    });
+  });
+
+  it("offers Try again when the project list failed to load", async () => {
+    const onRetryProjects = vi.fn();
+    const host = mount(ContextBar, {
+      projectName: "payments",
+      projectId: "prj_1",
+      projects: null,
+      projectsFailed: true,
+      environments: [dev],
+      environment: dev,
+      meter: null,
+      showRun: false,
+      onRetryProjects,
+    });
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="project-switcher"]')!
+      .click();
+    await nextTick();
+
+    document
+      .querySelector<HTMLButtonElement>('[data-testid="retry-projects"]')
+      ?.click();
+
+    expect(onRetryProjects).toHaveBeenCalledOnce();
+  });
+
+  it("shows no environment switcher before environments load", () => {
+    narrow.value = true;
+    const host = document.createElement("div");
+    document.body.append(host);
+    app = createApp(ContextBar, {
+      projectName: "payments",
+      projectId: "prj_1",
+      projects: [payments],
+      environments: null,
+      environment: null,
+      meter: null,
+      showRun: false,
+    });
+    app.mount(host);
+
+    expect(
+      host.querySelector('[data-testid="environment-switcher"]'),
+    ).toBeNull();
+    expect(host.querySelector('[data-testid="no-environments"]')).toBeNull();
   });
 });
 

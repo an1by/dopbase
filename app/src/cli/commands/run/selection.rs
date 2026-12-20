@@ -15,12 +15,16 @@ pub struct SelectionOptions {
   pub allow_missing: bool,
   /// Keys whose existing parent value wins over the stored secret.
   pub preserve_env: Vec<String>,
+  /// Keys to hand to the child as files. Their variables hold a path.
+  pub mount: Vec<String>,
 }
 
 /// The variables to inject and, by name only, what was left out and why.
 #[derive(Debug, Default)]
 pub struct Selection {
   pub inject: Vec<SecretInput>,
+  /// Secrets to write to files. They are not in `inject`.
+  pub mount: Vec<SecretInput>,
   /// `--only` keys that are not stored (only with `allow_missing`).
   pub missing: Vec<String>,
   /// Reserved names dropped from the payload.
@@ -42,9 +46,44 @@ pub fn select(
 ) -> Result<Selection> {
   let only: HashSet<&str> = options.only.iter().map(String::as_str).collect();
   let preserve: HashSet<&str> = options.preserve_env.iter().map(String::as_str).collect();
+  let mount: HashSet<&str> = options.mount.iter().map(String::as_str).collect();
   let mut selection = Selection::default();
 
   let stored: HashSet<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
+  // A mounted key was asked for by name, so anything that would drop it
+  // stops the run instead of starting the child without its file.
+  let refuse = |keys: Vec<&str>, problem: &str| -> Result<()> {
+    if keys.is_empty() {
+      return Ok(());
+    }
+    let mut keys = keys;
+    keys.sort_unstable();
+    bail!(
+      "--mount key(s) {problem}: {}. The child was not started.",
+      keys.join(", ")
+    )
+  };
+  let mounted = |test: &dyn Fn(&str) -> bool| -> Vec<&str> {
+    mount.iter().copied().filter(|key| test(key)).collect()
+  };
+  refuse(
+    mounted(&|key| !stored.contains(key)),
+    "not stored in this environment",
+  )?;
+  refuse(
+    mounted(&|key| !only.is_empty() && !only.contains(key)),
+    "left out by --only. Add them to --only",
+  )?;
+  refuse(
+    mounted(&|key| preserve.contains(key)),
+    "also named in --preserve-env, which keeps the parent's value",
+  )?;
+  refuse(mounted(&is_reserved), "reserved by Dopbase")?;
+  refuse(
+    mounted(&|key| is_code_loading(key) && !only.contains(key)),
+    "can load code into the child. Name them in --only as well to mount them",
+  )?;
+
   let mut missing: Vec<String> = only
     .iter()
     .filter(|key| !stored.contains(*key))
@@ -72,8 +111,7 @@ pub fn select(
       selection.preserved.push(entry.key);
       continue;
     }
-    let code_loading =
-      matches_any(&RUN_CODE_LOADING_NAMES, key) || has_prefix(&RUN_CODE_LOADING_PREFIXES, key);
+    let code_loading = is_code_loading(key);
     if code_loading && !only.contains(key) {
       selection.blocked.push(entry.key);
       continue;
@@ -81,9 +119,17 @@ pub fn select(
     if code_loading || matches_any(&RUN_SENSITIVE_NAMES, key) {
       selection.dangerous.push(entry.key.clone());
     }
-    selection.inject.push(entry);
+    if mount.contains(key) {
+      selection.mount.push(entry);
+    } else {
+      selection.inject.push(entry);
+    }
   }
   Ok(selection)
+}
+
+fn is_code_loading(key: &str) -> bool {
+  matches_any(&RUN_CODE_LOADING_NAMES, key) || has_prefix(&RUN_CODE_LOADING_PREFIXES, key)
 }
 
 fn matches_any(

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import DbExpand from "./DbExpand.vue";
+
 /**
  * DbTextarea — labeled multiline input for secret values.
  * Presentation-only.
@@ -66,12 +68,14 @@ function onInput(event: Event): void {
         :class="!label ? 'pb-2.5 pt-2.5' : ''"
         @input="onInput" />
     </div>
-    <p v-if="error" class="text-xs text-crit">
-      {{ error }}
-    </p>
-    <p v-else-if="hint" class="text-xs text-ink-muted">
-      {{ hint }}
-    </p>
+    <DbExpand gap="0.375rem">
+      <p v-if="error" class="text-xs text-crit">
+        {{ error }}
+      </p>
+      <p v-else-if="hint" class="text-xs text-ink-muted">
+        {{ hint }}
+      </p>
+    </DbExpand>
   </div>
 </template>
 

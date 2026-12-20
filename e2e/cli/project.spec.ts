@@ -192,3 +192,34 @@ test(
     });
   },
 );
+
+test(
+  "a project name with URL syntax reaches no other project",
+  {
+    tag: "@projects",
+    annotation: about(
+      "Names and ids go into request paths encoded, so `project delete 'app#old'` looks for a project with that exact name and leaves the project `app` alone.",
+    ),
+  },
+  async () => {
+    const name = app.uniq("app");
+    await app.cli(["project", "create", name]).ok();
+    for (const reference of [`${name}#old`, `${name}?force=1`, `${name}/x`]) {
+      await step(`dopbase project delete '${reference}' --yes`, async () => {
+        const result = await app
+          .cli(["project", "delete", reference, "--yes"])
+          .fails();
+        expect(result.stderr).toContain("PROJECT_NOT_FOUND");
+      });
+    }
+    await step("dopbase project delete .. --yes is refused", async () => {
+      const result = await app
+        .cli(["project", "delete", "..", "--yes"])
+        .fails();
+      expect(result.stderr).toContain("would change where it goes");
+    });
+    await step(`The project ${name} is still there`, async () => {
+      expect((await app.api.get(`/projects/${name}`)).status).toBe(200);
+    });
+  },
+);

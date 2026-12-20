@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { DbAlert, DbButton, DbModal } from "~/components/ui";
+import {
+  DbAlert,
+  DbButton,
+  DbCheckbox,
+  DbExpand,
+  DbModal,
+} from "~/components/ui";
 import { errorMessage, isAbortError } from "~/services/api-errors";
 import { DownloadIcon } from "~/assets/icons";
 
@@ -13,13 +19,21 @@ const props = defineProps<{
   open: boolean;
   environmentName: string;
   projectName: string;
-  action: (signal: AbortSignal) => Promise<string>;
+  /** Builds the file. `resolve` asks for references filled in. */
+  action: (
+    signal: AbortSignal,
+    options: { resolve: boolean },
+  ) => Promise<string>;
+  /** Whether the server fills in `${KEY}` references. */
+  references?: boolean;
 }>();
 
 const emit = defineEmits<{ close: []; exported: [] }>();
 
 const working = ref(false);
 const error = ref<string | null>(null);
+/** Write `${KEY}` as stored instead of the values apps get. */
+const keepReferences = ref(false);
 let operation = new AbortController();
 
 watch(
@@ -30,6 +44,7 @@ watch(
       operation = new AbortController();
       working.value = false;
       error.value = null;
+      keepReferences.value = false;
     } else {
       operation.abort();
     }
@@ -55,7 +70,9 @@ async function confirmExport(): Promise<void> {
   working.value = true;
   error.value = null;
   try {
-    const content = await props.action(signal);
+    const content = await props.action(signal, {
+      resolve: props.references === true && !keepReferences.value,
+    });
     if (signal.aborted) return;
     download(content, `${target.projectName}_${target.environmentName}.env`);
     if (signal.aborted) return;
@@ -91,7 +108,20 @@ async function confirmExport(): Promise<void> {
           is not encrypted — handle the file carefully.
         </p>
       </div>
-      <DbAlert v-if="error">{{ error }}</DbAlert>
+      <div v-if="references" class="flex flex-col gap-1">
+        <DbCheckbox
+          v-model="keepReferences"
+          label="Keep references"
+          :disabled="working"
+          data-testid="export-keep-references" />
+        <p class="pl-7 text-xs text-ink-muted">
+          Write <span class="font-mono">${KEY}</span> as stored instead of the
+          values apps get.
+        </p>
+      </div>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="error">{{ error }}</DbAlert>
+      </DbExpand>
       <div class="flex items-center justify-end gap-2">
         <DbButton variant="ghost" :disabled="working" @click="emit('close')">
           Cancel

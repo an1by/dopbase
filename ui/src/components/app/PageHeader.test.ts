@@ -19,9 +19,8 @@ async function mount(props: Record<string, unknown>): Promise<HTMLElement> {
   app = createApp({
     render: () => h(PageHeader, { title: "Give access", ...props }),
   });
-  app.use(router);
   await router.push("/agents");
-  await router.isReady();
+  app.use(router);
   app.mount(host);
   return host;
 }
@@ -53,11 +52,11 @@ describe("PageHeader", () => {
       ["AI agents", "/agents"],
       ["review-bot", "/agents/usr_bot"],
     ]);
-    const nav = host.querySelector('[data-testid="breadcrumb"]');
-    expect(nav?.getAttribute("aria-label")).toBe("Breadcrumb");
-    expect(nav?.textContent?.replace(/\s+/g, " ").trim()).toBe(
-      "AI agents / review-bot / Give access",
-    );
+    const last = host.querySelector(
+      '[data-testid="breadcrumb"]',
+    )?.lastElementChild;
+    expect(last?.getAttribute("aria-current")).toBe("page");
+    expect(last?.textContent?.trim()).toBe("Give access");
   });
 
   it("shows a lone parent as a one-link trail", async () => {

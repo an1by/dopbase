@@ -164,3 +164,42 @@ async fn a_key_reserved_up_to_its_own_limit_keeps_that_limit() {
   }
   assert!(limiter.reserve("other").await.is_none());
 }
+
+#[tokio::test]
+async fn new_keys_cannot_reserve_once_locked_buckets_fill_the_hard_cap() {
+  let limiter = RateLimiter::with_capacity(4, 8);
+  for index in 0..8 {
+    fail(&limiter, &format!("locked-{index}"), 5).await;
+  }
+
+  assert!(limiter.reserve("newcomer").await.is_none());
+
+  limiter.clear("locked-0").await;
+  assert!(limiter.reserve("newcomer").await.is_some());
+}
+
+#[tokio::test]
+async fn a_success_does_not_hand_back_attempts_still_in_flight() {
+  let limiter = RateLimiter::default();
+  let mut held: Vec<_> = Vec::new();
+  for _ in 0..5 {
+    held.push(limiter.reserve("key").await.unwrap());
+  }
+
+  held.pop().unwrap().succeed();
+
+  // The four still running hold their place: one more fits, not five.
+  let one_more = limiter.reserve("key").await;
+  assert!(one_more.is_some());
+  assert!(limiter.reserve("key").await.is_none());
+}
+
+#[tokio::test]
+async fn releasing_an_attempt_keeps_the_failures_before_it() {
+  let limiter = RateLimiter::default();
+  limiter.reserve("key").await.unwrap().fail();
+
+  limiter.reserve("key").await.unwrap().release();
+
+  assert_eq!(limiter.remaining("key").await, 4);
+}

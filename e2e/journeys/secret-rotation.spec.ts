@@ -50,7 +50,7 @@ test(
       await page.getByRole("menuitem", { name: "Edit value" }).click();
       const form = page.getByRole("dialog", { name: "Update secret" });
       await expect(form.getByTestId("secret-key-field")).toContainText("v1");
-      await form.getByLabel("Value").fill(second);
+      await form.getByRole("textbox", { name: "Value" }).fill(second);
       await form.getByRole("button", { name: "Save new version" }).click();
       await expect(form).toBeHidden();
     });

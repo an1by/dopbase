@@ -16,7 +16,7 @@ use crate::{
 use chrono::Utc;
 
 fn unique(error: sqlx::Error) -> HttpError {
-  if error.to_string().contains("UNIQUE") {
+  if crate::services::db::is_unique_violation(&error) {
     HttpError::conflict(
       "ENVIRONMENT_ALREADY_EXISTS",
       "An environment with this name already exists in the project.",
@@ -222,15 +222,16 @@ pub async fn create(
 ) -> Result<EnvironmentResponse, HttpError> {
   common::validate_slug(&request.name, ENVIRONMENT_NAME_INVALID, "Environment name")?;
   let (admin_id, email) = require_person(identity)?;
-  let project = crate::modules::projects::service::authorize(
-    state,
+  let now = Utc::now().stamp();
+  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // Checked under the write lock, so a grant revoked a moment ago is seen.
+  let project = crate::modules::projects::service::authorize_in(
+    &mut tx,
     identity,
     project_ref,
     Level::ProjectManager,
   )
   .await?;
-  let now = Utc::now().stamp();
-  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
   // Protected from the first row, so no grant ever sees it unprotected.
   let id = insert_generated(&mut tx, &project.id, &request.name, request.protected, &now).await?;
   common::audit(
@@ -336,8 +337,9 @@ pub async fn delete(
   id: &str,
 ) -> Result<DeleteEnvironmentResponse, HttpError> {
   let (admin_id, email) = require_person(identity)?;
-  let environment = authorize(state, identity, id, Level::Manage).await?;
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // Checked under the write lock, so a grant revoked a moment ago is seen.
+  let (environment, _) = authorize_in(&mut tx, identity, id, Level::Manage).await?;
   let secrets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets WHERE environment_id=$1")
     .bind(id)
     .fetch_one(&mut *tx)

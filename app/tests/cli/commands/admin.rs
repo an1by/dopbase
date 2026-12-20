@@ -125,6 +125,32 @@ fn factory_reset_no_backup_removes_data_without_an_archive() {
   );
 }
 
+#[test]
+fn factory_reset_leaves_the_data_alone_when_its_backup_name_is_taken() {
+  let directory = TempDir::new().unwrap();
+  let data_dir = directory.path().join("instance");
+  std::fs::create_dir_all(&data_dir).unwrap();
+  std::fs::write(data_dir.join("dopbase.db"), b"database").unwrap();
+  // The backup is named after the current second; take this one and the next.
+  let now = chrono::Utc::now();
+  for at in [now, now + chrono::Duration::seconds(1)] {
+    let name = format!("instance.factory-reset-{}.zip", at.format("%Y%m%d%H%M%S"));
+    std::fs::write(directory.path().join(name), b"older backup").unwrap();
+  }
+
+  let error = complete_factory_reset(&data_dir, false)
+    .unwrap_err()
+    .to_string();
+  assert!(
+    error.contains("factory reset backup path already exists"),
+    "{error}"
+  );
+  assert_eq!(
+    std::fs::read(data_dir.join("dopbase.db")).unwrap(),
+    b"database"
+  );
+}
+
 #[cfg(unix)]
 #[test]
 fn factory_reset_restores_data_when_the_zip_cannot_include_a_symlink() {
@@ -159,7 +185,7 @@ async fn factory_reset_rejects_remote_and_json_modes_before_touching_local_state
   let remote = app::cli::args::Cli::try_parse_from([
     "dopbase",
     "--server",
-    "https://dopbase.example.com",
+    "https://example.dopbase.dev",
     "admin",
     "factory-reset",
   ])
@@ -246,7 +272,9 @@ async fn offline_password_reset_updates_the_account_and_revokes_sessions() {
 
 #[cfg(unix)]
 mod reset_password {
-  use super::super::support::{EMAIL, Fixture, PASSWORD, command, terminal::Terminal};
+  use super::super::support::{
+    EMAIL, Fixture, PASSWORD, command, output, success, terminal::Terminal,
+  };
   use serde_json::json;
 
   const NEW_PASSWORD: &str = "replacement-password-123";
@@ -306,6 +334,32 @@ mod reset_password {
     .unwrap();
     assert_eq!(running, 1);
     assert!(app::services::audit_chain::verify(pool).await.unwrap().ok);
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn json_sets_a_generated_password_without_a_terminal() {
+    let fixture = Fixture::new().await;
+    let _lock = app::server::InstanceLock::acquire(&app::config::sqlite_url(
+      &fixture.data_dir.join("dopbase.db"),
+    ))
+    .unwrap();
+    // Closed stdin, as in a script or `docker exec` without `-it`.
+    let mut cmd = command(&fixture.data_dir);
+    cmd.args(["--json", "admin", "reset-password", EMAIL]);
+    let printed = success(&output(cmd, None).await);
+    assert_eq!(printed["email"], EMAIL);
+    assert_eq!(printed["serverRunning"], true);
+    let password = printed["password"].as_str().unwrap();
+
+    assert_eq!(login(&fixture, password).await, 200);
+    assert_eq!(login(&fixture, PASSWORD).await, 401);
+    let generated: i64 = sqlx::query_scalar(
+      "SELECT COUNT(*) FROM audit_events WHERE action='admin.password_reset' AND json_extract(metadata,'$.generated')=1",
+    )
+    .fetch_one(fixture.state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(generated, 1);
   }
 
   #[tokio::test]
@@ -389,8 +443,8 @@ mod connected_server {
     url: &str,
   ) {
     std::fs::write(
-      fixture.data_dir.join("config.toml"),
-      format!("version = 1\nserver_url = \"{url}\"\n"),
+      fixture.data_dir.join("dopbase.toml"),
+      format!("server = \"{url}\"\n"),
     )
     .unwrap();
   }
@@ -464,9 +518,13 @@ mod connected_server {
   }
 
   #[tokio::test(flavor = "multi_thread")]
-  async fn dopbase_url_counts_as_a_connection_too() {
+  async fn dopbase_server_counts_as_a_connection_too() {
     let fixture = Fixture::new().await;
-    let refused = passcode(&fixture, &[("DOPBASE_URL", "https://dopbase.example.com")]).await;
+    let refused = passcode(
+      &fixture,
+      &[("DOPBASE_SERVER", "https://example.dopbase.dev")],
+    )
+    .await;
     assert!(!refused.status.success());
     let message = String::from_utf8_lossy(&refused.stderr);
     assert!(message.contains(PASSCODE_REFUSED), "{message}");
@@ -479,7 +537,7 @@ mod connected_server {
       &fixture.data_dir.join("dopbase.db"),
     ))
     .unwrap();
-    // No config.toml: nothing is saved, as inside a fresh container.
+    // No dopbase.toml: nothing is saved, as inside a fresh container.
     assert!(passcode(&fixture, &[]).await.status.success());
     for url in ["http://localhost:8840", "http://127.0.0.1:8840"] {
       connect(&fixture, url);
@@ -566,15 +624,15 @@ mod connection_is_local {
 
   #[test]
   fn the_public_url_matches() {
-    let public = "https://dopbase.example.com";
+    let public = "https://example.dopbase.dev";
     assert!(connection_is_local(public, public, "0.0.0.0:8840"));
     assert!(connection_is_local(
-      "https://dopbase.example.com/",
+      "https://example.dopbase.dev/",
       public,
       "0.0.0.0:8840"
     ));
     assert!(!connection_is_local(
-      "http://dopbase.example.com",
+      "http://example.dopbase.dev",
       public,
       "0.0.0.0:8840"
     ));
@@ -584,8 +642,8 @@ mod connection_is_local {
       "0.0.0.0:8840"
     ));
     assert!(!connection_is_local(
-      "https://dopbase.example.com/other",
-      "https://dopbase.example.com/dopbase",
+      "https://example.dopbase.dev/other",
+      "https://example.dopbase.dev/dopbase",
       "0.0.0.0:8840"
     ));
   }
@@ -608,7 +666,7 @@ mod connection_is_local {
   fn loopback_on_the_bind_port_matches_whatever_the_public_url() {
     assert!(connection_is_local(
       "http://localhost:8841",
-      "https://dopbase.example.com",
+      "https://example.dopbase.dev",
       "0.0.0.0:8841"
     ));
     assert!(connection_is_local(
@@ -939,7 +997,7 @@ mod passcode {
     let remote = app::cli::args::Cli::try_parse_from([
       "dopbase",
       "--server",
-      "https://dopbase.example.com",
+      "https://example.dopbase.dev",
       "admin",
       "passcode",
       EMAIL,

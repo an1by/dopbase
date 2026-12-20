@@ -82,7 +82,7 @@ details.
 ## Optional features
 
 `GET /api/v1/auth/session` returns `features`, the features the server has on:
-`sso`, `rbac`, and `rbac.roles`. Its `capabilities` leave out any capability a
+`sso`, `rbac`, `rbac.roles`, `secret_references` and `secret_editor`. Its `capabilities` leave out any capability a
 disabled feature takes away, for root too: `sso.manage` without `sso`,
 `groups.manage`, `grants.manage` and `roles.manage` without `rbac`, and
 `roles.manage` without `rbac.roles`.
@@ -96,12 +96,25 @@ The message names the setting that turns it on.
 | `rbac`       | Creating a person, changing someone else's email or role, group changes, and giving or removing access for a person or group. AI agents, setting a new password, and disabling, enabling or deleting accounts still work. |
 | `rbac.roles` | Creating, changing or deleting a custom role, and giving one to an account.                                                                                                                                               |
 
+`secret_references` refuses nothing. While it is on, the runtime routes fill
+in `${KEY}` references, and so do
+`POST /api/v1/environments/{id}/secrets/export?references=resolve` and
+`POST /api/v1/environments/{id}/secrets/{key}/reveal?references=resolve`. A
+filled-in reveal is logged as `secret.revealed` with `"references": "resolve"`.
+Without `references=resolve`, export and reveal return values as stored, and
+so do the version routes. See [secret references](/guide/secret-references).
+
+`secret_editor` refuses nothing either. It tells the web app to offer the
+**Editor** view on an environment's secrets. The import and layout routes that
+view uses also serve the CLI, so they answer the same with it on or off.
+
 ## Import authentication
 
 `POST /api/v1/environments/{id}/secrets/import` requires a human project
-account. Browser sessions must include `X-Dopbase-CSRF` and have confirmed
-their password within the last ten minutes. This applies to merge and replace,
-for both previews (`dryRun: true`) and actual imports.
+account. Browser sessions must include `X-Dopbase-CSRF`. When the server sets
+`reauth_interval_minutes`, they must also have confirmed their password within
+that many minutes. This applies to merge and replace, for both previews
+(`dryRun: true`) and actual imports.
 
 An expired password confirmation returns `403` with
 `RECENT_AUTHENTICATION_REQUIRED` before any stored values are compared. Confirm
@@ -153,6 +166,83 @@ exists by the time the write runs, the request is refused with `409`
 `SECRET_VERSION_CONFLICT` and nothing changes, so a value someone else just
 set is kept. The Compare tab sends it when you type a value for a missing key.
 Without `createOnly`, `PUT` creates the key or stores a new version as before.
+
+## Exporting some keys
+
+`POST /api/v1/environments/{id}/secrets/export?keys=API_KEY,DATABASE_URL`
+returns only those keys. A key that isn't stored is left out without an error.
+With `references=resolve`, references still read the other keys, so a
+`DATABASE_URL` that refers to `DB_USER` comes back filled in. The response has
+no `envLayout`, and `secret.exported` records `count` and `keys` for those keys
+only. A list that names nothing, such as `keys=,`, returns
+`400 EXPORT_KEYS_INVALID`.
+
+## Generating a value
+
+`PUT /api/v1/environments/{id}/secrets/{key}` can send `generate` instead of
+`value`, and the server makes a random value:
+
+```json
+{ "generate": { "format": "base62", "bytes": 32 } }
+```
+
+| Format      | Characters              | 32 bytes gives | 16 bytes gives |
+| ----------- | ----------------------- | -------------- | -------------- |
+| `base62`    | `A-Z`, `a-z`, `0-9`     | 43 characters  | 22 characters  |
+| `hex`       | `0-9`, `a-f`            | 64 characters  | 32 characters  |
+| `base64`    | Base64 with `=` padding | 44 characters  | 24 characters  |
+| `base64url` | URL-safe, no padding    | 43 characters  | 22 characters  |
+
+`bytes` is the entropy, from 16 to 1024, and defaults to 32. A 32-byte
+`base64` value decodes to an AES-256 key, and a 16-byte one to an AES-128 key.
+The response is the secret's metadata, as for any `PUT`, and never holds the
+value: reveal the secret to read it. The audit event records
+`"generated": { "format", "bytes" }`. `createOnly` works the same way.
+
+The server answers `422` `SECRET_GENERATE_INVALID` when `bytes` is a whole
+number outside 16 to 1024, when the request sends both `value` and `generate`
+or neither, or when it sends `generate` with `file`. An unknown `format`, an
+unknown field inside `generate`, or a `bytes` that isn't a whole number is
+refused as a malformed body.
+
+## File secrets
+
+A secret's value is always text. A value can carry a file tag that says which
+file it came from.
+
+`PUT /api/v1/environments/{id}/secrets/{key}` takes an optional
+`file: { "name": "release.jks", "encoding": "base64" }`. `encoding` is `text`
+when the value is the file's text, or `base64` when the value is the file's
+bytes in standard base64. The server keeps only the file's own name, in lower
+case with anything but letters, digits, `.` and `_` turned into `-`, works out
+its size, and answers `422` `SECRET_FILE_INVALID` for an empty file, a name it
+cannot use, or base64 that does not decode. A `PUT` without `file` stores a
+plain value and removes the tag from a secret that had one.
+
+Wherever a secret or a version is returned, a file adds
+`file: { "name", "encoding", "size" }`: the list, a single secret, both
+reveal routes, the versions list and the answer to `PUT`. `size` is the file's
+size in bytes before any base64. A plain secret has no `file` field. Copying a
+secret to another environment and rolling back to a file version carry the
+tag along.
+
+The export answer adds `files`, a map from key to file tag for the entries
+that are files. `POST …/secrets/export?files=exclude` leaves file secrets out
+of `entries`, without decrypting them, so the rest can be edited as `.env`
+text.
+
+The import request takes two optional fields:
+
+| Field       | Effect                                                                                                                                                              |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `keepFiles` | A `replace` import keeps the file secrets its entries do not name, and an entry that names one is refused with `422` `SECRET_IS_FILE`. The `.env` editors send it.  |
+| `files`     | A map from key to `{ "name", "encoding" }` for entries of this import. A tag is stored when its entry is added or updated. A key that is not in `entries` is `422`. |
+
+The import answer adds `fileKeys`: the updated or deleted keys that held a
+file before the import. Both runtime routes add the same `files` map as the
+export, so a client can tell which values to decode.
+
+Older clients can ignore every added field.
 
 ## Secret versions
 
@@ -275,8 +365,11 @@ is refused with `422` `TOKEN_REPLACE_INVALID`.
 - `POST /api/v1/auth/login` answers a wrong email or password with `401`
   `AUTHENTICATION_INVALID`, worded the same either way. When 1 to 3 tries are
   left before a pause, the message says so, for example
-  `Email or password is wrong. 2 more tries, then a 15-minute pause.` During
-  the pause it answers `429` `RATE_LIMITED` with how many minutes to wait.
+  `Email or password is wrong. 2 more tries, then a 5-minute pause.` During
+  the pause it answers `429` `RATE_LIMITED` with how many minutes to wait, and
+  a `Retry-After` header with the same wait in seconds. Tries are counted per
+  email and client address, so the pause holds for the address that made
+  them. See [Failed attempt limits](security.md#failed-attempt-limits).
 - A personal token acts for its account within its own scope and level. It
   never holds the account's capabilities, so it can't manage people, grants,
   projects, or tokens.
@@ -289,6 +382,10 @@ is refused with `422` `TOKEN_REPLACE_INVALID`.
   `entries`, `revision`, and `envLayout` response fields and records the runner
   token ID in the audit log. Browser exports still require recent password
   authentication and a valid CSRF header.
+- `GET /api/v1/environments/{id}/secrets/runtime` asks a browser session for
+  the same recent password confirmation as reveal and export, and answers
+  `403` `RECENT_AUTHENTICATION_REQUIRED` without it. CLI sessions, personal
+  tokens and runner tokens are not asked, so `dopbase run` works as before.
 
 Runner exports require server support for runner access to the export endpoint.
 Update the server before or alongside the CLI; older servers reject the request.
@@ -309,7 +406,7 @@ the server URL and the token:
 
 ```bash
 curl -H "Authorization: Bearer $DOPBASE_TOKEN" \
-  https://dopbase.example.com/api/v1/runtime/secrets
+  https://example.dopbase.dev/api/v1/runtime/secrets
 ```
 
 `data` holds `projectId`, `project`, `environment`, `environmentId`, `revision`,
@@ -402,7 +499,8 @@ passwords, shows the password form, and offers single sign-on.
 `dopbase 0.2.0 on macOS`, next to `hostname`. The server keeps printable text
 only, up to 80 characters. `POST /api/v1/auth/cli/inspect` returns it as
 `client` (or `null`), with `sessionDays`, the most days the approved CLI
-session lasts.
+session lasts, and `reauthIntervalMinutes`, how long a confirmation lasts
+(`0` when the server doesn't ask for one).
 
 ## Single sign-on
 
@@ -415,7 +513,8 @@ lists, and `PUT` refuses a `preset` that is not one of them with
 `SSO_PRESET_INVALID`.
 
 The browser signs in with `GET /api/v1/auth/sso/start`, which redirects to the
-provider. The provider returns to `GET /api/v1/auth/sso/callback`, which sends
+provider. Called on a hostname other than the public URL's, it first sends the
+browser to the same path on the public URL. The provider returns to `GET /api/v1/auth/sso/callback`, which sends
 the browser to the Admin UI with a one-time code in the URL fragment, and
 `POST /api/v1/auth/sso/exchange` trades that code for a session. Signed-in
 users link with `POST /api/v1/auth/sso/link`, read or remove their identity
@@ -426,7 +525,7 @@ user's link with `DELETE /api/v1/users/{id}/sso`.
 ## Compatibility
 
 `GET /api/v1/health` identifies the product, binary version, and API version.
-`dopbase client connect` validates this response before changing local client
+`dopbase connect` validates this response before changing local client
 configuration.
 
 Every API response also carries `X-Dopbase-Version` with the server's version.

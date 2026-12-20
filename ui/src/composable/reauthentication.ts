@@ -1,15 +1,19 @@
 import { ref } from "vue";
+import { errorMessage } from "~/services/api-errors";
 import { startSsoReauth } from "~/services/auth.api";
 import { onReauthenticationRequired } from "~/services/http.client";
 import { useAuthStore } from "~/stores/auth.store";
+import { ssoErrorMessage } from "~/utils/sso";
 
 const isOpen = ref(false);
 const error = ref<string | null>(null);
 const submitting = ref(false);
-/** True while a single sign-on popup is waiting for the user. */
+/** True while a single sign-on tab is waiting for the user. */
 const confirmingWithSso = ref(false);
 /** Why the dialog is asking, when the caller says; otherwise a default. */
 const reason = ref<string | null>(null);
+/** Aborts an in-flight SSO wait when the user clicks Cancel. */
+let cancelSsoWait: (() => void) | null = null;
 
 interface PendingOperation {
   action: () => Promise<void>;
@@ -21,10 +25,26 @@ interface PendingOperation {
 
 const pending: PendingOperation[] = [];
 
-/** How often the page checks whether the popup confirmed the session. */
+/** Same-origin channel used by `/sso/confirmed` to report back immediately. */
+export const SSO_REAUTH_CHANNEL = "dopbase-sso-reauth";
+/** How often the page checks whether the tab confirmed the session. */
 export const SSO_POLL_MS = 1000;
-/** Give up after this long, in case the popup was left open. */
+/** Give up after this long, in case the tab was left open. */
 const SSO_TIMEOUT_MS = 5 * 60 * 1000;
+
+interface SsoReauthMessage {
+  ok: boolean;
+  reason: string | null;
+}
+
+function parseSsoReauthMessage(data: unknown): SsoReauthMessage | null {
+  if (!data || typeof data !== "object" || !("ok" in data)) return null;
+  const record = data as Record<string, unknown>;
+  return {
+    ok: Boolean(record.ok),
+    reason: typeof record.reason === "string" ? record.reason : null,
+  };
+}
 
 /** Open the dialog. Requests that opt out of auth events call this. */
 export function requestConfirmation(why: string | null = null): void {
@@ -74,10 +94,6 @@ function cancellation(): DOMException {
   );
 }
 
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 export function useReauthentication() {
   const auth = useAuthStore();
 
@@ -116,17 +132,36 @@ export function useReauthentication() {
     }
   }
 
+  /**
+   * The server answers 401 both for a wrong password and for a session that
+   * ended, so ask it which. Quiet, like the confirmation itself: an ended
+   * session goes to the waiting actions, whose pages send people to sign in.
+   */
+  async function sessionEnded(): Promise<boolean> {
+    try {
+      await auth.fetchSession({ quiet: true });
+      return false;
+    } catch (check) {
+      return isSignedOut(check);
+    }
+  }
+
   async function submit(password: string): Promise<boolean> {
     submitting.value = true;
     error.value = null;
     try {
       await auth.reauthenticate(password);
     } catch (cause) {
+      const ended = isSignedOut(cause) && (await sessionEnded());
       submitting.value = false;
       // A session that ended meanwhile is not a wrong password: hand the
       // 401 to the waiting actions so their page can send people to sign in.
-      if (isSignedOut(cause)) rejectPending(() => cause);
-      else error.value = "The password is incorrect.";
+      if (ended) rejectPending(() => cause);
+      else
+        error.value = errorMessage(
+          cause,
+          "Could not confirm your password. Try again.",
+        );
       return false;
     }
     submitting.value = false;
@@ -135,56 +170,114 @@ export function useReauthentication() {
   }
 
   /**
-   * Confirm at the identity provider in a popup, for accounts without a
-   * password. Call it straight from a click: the popup opens before any
-   * request so browsers do not block it. The provider's redirect lands on a
-   * page that closes the popup, and the session is polled meanwhile.
+   * Confirm at the identity provider in a new tab so in-memory edits (such as
+   * the `.env` editor buffer) stay intact in this tab. Call straight from a
+   * click so browsers allow opening the tab.
    */
   async function confirmWithSso(): Promise<boolean> {
     error.value = null;
-    const popup = window.open(
-      "about:blank",
-      "dopbase-sso",
-      "popup,width=520,height=700",
-    );
-    if (!popup) {
-      error.value = "Allow pop-ups for this site, then try again.";
+    const tab = window.open("about:blank", "_blank");
+    if (!tab) {
+      error.value = "Allow new tabs for this site, then try again.";
       return false;
     }
     confirmingWithSso.value = true;
+    const waitScope = new AbortController();
+    let wake: (() => void) | null = null;
+    const broadcast: { result: SsoReauthMessage | null } = { result: null };
+    const channel =
+      typeof BroadcastChannel === "undefined"
+        ? null
+        : new BroadcastChannel(SSO_REAUTH_CHANNEL);
+    if (channel) {
+      channel.onmessage = (event: MessageEvent<unknown>) => {
+        const parsed = parseSsoReauthMessage(event.data);
+        if (parsed) {
+          broadcast.result = parsed;
+          wake?.();
+        }
+      };
+    }
+    cancelSsoWait = () => {
+      waitScope.abort();
+      wake?.();
+      if (!tab.closed) tab.close();
+    };
+    const sleep = (ms: number): Promise<void> =>
+      new Promise((resolve) => {
+        if (waitScope.signal.aborted || broadcast.result) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          wake = null;
+          resolve();
+        }, ms);
+        wake = () => {
+          clearTimeout(timer);
+          wake = null;
+          resolve();
+        };
+      });
     try {
-      popup.location.href = await startSsoReauth();
+      const authorizeUrl = await startSsoReauth();
+      if (waitScope.signal.aborted) {
+        if (!tab.closed) tab.close();
+        return false;
+      }
+      tab.location.href = authorizeUrl;
       const deadline = Date.now() + SSO_TIMEOUT_MS;
       while (Date.now() < deadline) {
-        await wait(SSO_POLL_MS);
-        const closed = popup.closed;
-        await auth.fetchSession();
+        await sleep(SSO_POLL_MS);
+        if (waitScope.signal.aborted) return false;
+        // Consume the message so later sleeps wait again: an `ok` whose
+        // session check fails must not turn the loop into a request storm.
+        const message = broadcast.result;
+        broadcast.result = null;
+        if (message && !message.ok) {
+          error.value =
+            ssoErrorMessage(message.reason) ??
+            "Single sign-on didn't work. Try again.";
+          return false;
+        }
+        try {
+          await auth.fetchSession();
+        } catch (cause) {
+          // Only a session that ended stops the wait. A dropped connection
+          // or a 502 on one check says nothing about the sign-in tab.
+          if (isSignedOut(cause)) throw cause;
+          continue;
+        }
+        if (waitScope.signal.aborted) return false;
         if (auth.session?.recentAuthentication) {
-          if (!popup.closed) popup.close();
+          if (!tab.closed) tab.close();
           await resumePending();
           return true;
         }
-        if (closed) {
-          error.value =
-            "The sign-in window closed before confirming. Try again.";
-          return false;
-        }
+        // `tab.closed` is not a stop signal: providers that send
+        // `Cross-Origin-Opener-Policy: same-origin` (Google does) sever the
+        // opener, and the tab then reads as closed while the user signs in.
+        // Cancel and the timeout end the wait instead.
       }
-      if (!popup.closed) popup.close();
+      if (!tab.closed) tab.close();
       error.value = "Confirmation timed out. Try again.";
       return false;
     } catch (cause) {
-      if (!popup.closed) popup.close();
+      if (!tab.closed) tab.close();
+      if (waitScope.signal.aborted) return false;
       if (isSignedOut(cause)) rejectPending(() => cause);
       else error.value = "Could not start single sign-on. Try again.";
       return false;
     } finally {
+      channel?.close();
+      cancelSsoWait = null;
       confirmingWithSso.value = false;
     }
   }
 
   function dismiss(): void {
-    if (submitting.value || confirmingWithSso.value) return;
+    if (submitting.value) return;
+    cancelSsoWait?.();
     rejectPending(cancellation);
   }
 
@@ -201,6 +294,9 @@ export function useReauthentication() {
       if (!isChallenge(cause)) throw cause;
       if (signal?.aborted) throw cancellation();
       onPark?.();
+      // A request that opted out of auth events never opened the dialog, and
+      // a parked action with no dialog would wait forever.
+      if (!isOpen.value) requestConfirmation();
       await new Promise<void>((resolve, reject) => {
         const operation: PendingOperation = { action, resolve, reject, signal };
         if (signal) {

@@ -1,3 +1,5 @@
+import { mkdir, rmdir } from "node:fs/promises";
+import { join } from "node:path";
 import { ApiClient } from "../harness/api.ts";
 import {
   about,
@@ -121,6 +123,31 @@ test(
         expectOk(await app.api.get(`/environments/${env.id}`)).secretCount,
       ).toBe(1);
     });
+    await step(
+      "A reset that can't write to the data directory leaves the server working",
+      async () => {
+        // A directory where the marker file goes fails the write, the way a
+        // full or read-only disk would.
+        const marker = join(app.dataDir, ".factory-reset.pending");
+        await mkdir(marker);
+        try {
+          expect(
+            (
+              await app.api.post("/instance/factory-reset", {
+                confirmation: "FACTORY RESET",
+                acknowledged: true,
+                currentPassword: ROOT_PASSWORD,
+              })
+            ).status,
+          ).toBe(500);
+          expect(
+            expectOk(await app.api.get(`/environments/${env.id}`)).secretCount,
+          ).toBe(1);
+        } finally {
+          await rmdir(marker);
+        }
+      },
+    );
     await step(
       "POST /instance/factory-reset with confirmation and password",
       async () => {

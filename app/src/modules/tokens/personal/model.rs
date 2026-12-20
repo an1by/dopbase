@@ -30,8 +30,10 @@ pub struct PersonalTokenResponse {
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePersonalTokenRequest {
-  /// Unique among the account's tokens, at most 64 characters.
-  pub name: String,
+  /// At most 64 characters, and no live token of the account may have it.
+  /// Leave it out or empty for a random name such as `token-7kq2mx`.
+  #[serde(default)]
+  pub name: Option<String>,
   /// `all`, `project`, or `environment` for a data token, or `audit` for
   /// an audit token, as the role allows. Defaults to `all`, or to `audit`
   /// for roles whose tokens read the audit log.
@@ -49,8 +51,9 @@ pub struct CreatePersonalTokenRequest {
   #[serde(default)]
   pub expires_in: Option<String>,
   /// Revoke the account's other tokens that are still valid, in the same
-  /// step, so the new token replaces them. Each one is audited like a manual
-  /// revoke. For AI agents only. Defaults to `false`.
+  /// step, so the new token replaces them and may reuse one of their names.
+  /// Each one is audited like a manual revoke. For AI agents only. Defaults
+  /// to `false`.
   #[serde(default)]
   pub replace_existing: bool,
 }

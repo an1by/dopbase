@@ -1,8 +1,9 @@
 use regex::Regex;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 pub fn is_valid(value: &str) -> bool {
-  static SLUG: OnceLock<Regex> = OnceLock::new();
-  let valid = SLUG.get_or_init(|| Regex::new(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$").unwrap());
-  value.len() <= 63 && valid.is_match(value)
+  static SLUG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$").expect("the pattern is a literal that compiles")
+  });
+  value.len() <= 63 && SLUG.is_match(value)
 }

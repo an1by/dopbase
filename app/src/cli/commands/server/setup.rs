@@ -61,7 +61,7 @@ pub(super) async fn execute(
       );
     }
   }
-  let config = load_server_config(args.launch, data_dir, false, false)?;
+  let config = load_server_config(args.launch, data_dir)?;
   if args.web {
     crate::server::serve_setup(config, email.as_deref()).await?;
     return Ok(0);
@@ -78,15 +78,15 @@ pub(super) async fn execute(
       prompt::email("Root email:", CliCancelled::Setup)?
     }
   };
-  let password = Zeroizing::new(if generated {
-    token::generate("")?
+  let password = if generated {
+    Zeroizing::new(token::generate("")?)
   } else {
     prompt::new_password(
       "Root password:",
       "Confirm root password:",
       CliCancelled::Setup,
     )?
-  });
+  };
   let credentials = service::prepare_root(&email, password.to_string())
     .await
     .map_err(cli_error)?;

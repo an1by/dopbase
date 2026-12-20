@@ -375,7 +375,9 @@ export function useGiveAccessController() {
    * loads first, so the levels never offer what the server would refuse.
    */
   async function choosePrincipal(key: string): Promise<void> {
-    if (chosenKey.value === key) return;
+    // A repeat pick keeps the chosen principal. With none set, as after a
+    // role that failed to load, picking again loads it again.
+    if (chosenKey.value === key && principal.value) return;
     chosenKey.value = key;
     principalFilter.value = "";
     principal.value = null;
@@ -603,7 +605,7 @@ export function useGiveAccessController() {
       .filter((choice) => choice.environment.protected)
       .map((choice) => choice.environment.name);
     if (names.length === 0) return "";
-    return `${formatList(names)} ${names.length === 1 ? "is" : "are"} protected, so this grant doesn't reach ${names.length === 1 ? "it" : "them"}. Give access to ${names.length === 1 ? "it" : "them"} on its own.`;
+    return `${formatList(names)} ${names.length === 1 ? "is" : "are"} protected, so this grant doesn't reach ${names.length === 1 ? "it" : "them"}. Give access to ${names.length === 1 ? "it on its own" : "each one on its own"}.`;
   });
 
   const backTo = computed<RouteLocationRaw>(() => {

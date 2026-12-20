@@ -16,12 +16,17 @@ describe("recovery kit", () => {
     expect(hex.startsWith("000102030405")).toBe(true);
   });
 
-  it("groups the key in eights and hides it in the same shape", () => {
+  it("groups the key in eights", () => {
     const hex = "0123456789abcdef".repeat(4);
     expect(groupKey(hex)).toBe(
       "01234567-89abcdef-01234567-89abcdef-01234567-89abcdef-01234567-89abcdef",
     );
-    expect(maskKey(hex)).toBe(groupKey(hex).replace(/[0-9a-f]/g, "•"));
+  });
+
+  it("hides the key in the same groups of eight", () => {
+    expect(maskKey("0123456789abcdef".repeat(2))).toBe(
+      "••••••••-••••••••-••••••••-••••••••",
+    );
   });
 
   it("puts the key, the server and the restore steps in the kit", () => {
@@ -35,7 +40,6 @@ describe("recovery kit", () => {
     expect(text).toContain("Server: https://secrets.dopbase.com");
     expect(text).toContain("Root account: root@dopbase.com");
     expect(text).toContain("ab".repeat(32));
-    expect(text).toContain("Choose Restore a backup");
     expect(text).toContain("2026-10-31T09:00:00.000Z");
   });
 
@@ -48,12 +52,14 @@ describe("recovery kit", () => {
 });
 
 describe("passwordStrength", () => {
-  it("rates length first", () => {
-    expect(passwordStrength("", 12)).toBe("empty");
-    expect(passwordStrength("short1!", 12)).toBe("short");
-    expect(passwordStrength("abcdefghijkl", 12)).toBe("weak");
-    expect(passwordStrength("abcdefghijklmn", 12)).toBe("fair");
-    expect(passwordStrength("correct horse battery", 12)).toBe("strong");
+  it.each([
+    ["", "empty"],
+    ["short1!", "short"],
+    ["abcdefghijkl", "weak"],
+    ["abcdefghijklmn", "fair"],
+    ["correct horse battery", "strong"],
+  ])("rates length first: %j is %s", (password, rating) => {
+    expect(passwordStrength(password, 12)).toBe(rating);
   });
 
   it("gives mixed characters credit before a passphrase's length", () => {

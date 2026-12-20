@@ -1,5 +1,5 @@
 import { createApp, h, nextTick } from "vue";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import DbInfoTip from "./DbInfoTip.vue";
 
 let app: ReturnType<typeof createApp> | null = null;
@@ -25,6 +25,7 @@ afterEach(() => {
   app?.unmount();
   app = null;
   document.body.innerHTML = "";
+  vi.restoreAllMocks();
 });
 
 describe("DbInfoTip", () => {
@@ -52,7 +53,7 @@ describe("DbInfoTip", () => {
     expect(tip()).toBeNull();
   });
 
-  it("opens on a tap and hides on Escape or a tap elsewhere", async () => {
+  it("opens on a tap and hides on Escape", async () => {
     const button = mount();
 
     button.click();
@@ -62,11 +63,60 @@ describe("DbInfoTip", () => {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await nextTick();
     expect(tip()).toBeNull();
+  });
 
+  it("hides on a tap elsewhere", async () => {
+    const button = mount();
     button.click();
     await nextTick();
+
     document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     await nextTick();
     expect(tip()).toBeNull();
+  });
+
+  it("stays open for a tap on itself", async () => {
+    const button = mount();
+    button.click();
+    await nextTick();
+
+    button.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    await nextTick();
+    expect(tip()).not.toBeNull();
+  });
+
+  it("stays open for a key other than Escape", async () => {
+    const button = mount();
+    button.click();
+    await nextTick();
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await nextTick();
+    expect(tip()).not.toBeNull();
+  });
+
+  it("flips above the button near the bottom of the screen", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      top: window.innerHeight - 20,
+      bottom: window.innerHeight - 4,
+      left: 100,
+      width: 16,
+    } as DOMRect);
+    const button = mount();
+    button.click();
+    await nextTick();
+    expect(tip()!.style.top).toBe(`${window.innerHeight - 26}px`);
+  });
+
+  it("places nothing once it is gone before the tip renders", async () => {
+    const button = mount();
+    const onError = vi.fn();
+    app!.config.errorHandler = onError;
+    button.click();
+    await nextTick();
+    app!.unmount();
+    app = null;
+    await nextTick();
+    expect(onError).not.toHaveBeenCalled();
   });
 });

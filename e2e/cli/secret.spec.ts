@@ -6,6 +6,9 @@ import {
   test,
   useServer,
 } from "../harness/index.ts";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tempDir } from "../harness/helpers.ts";
 import { pty } from "../harness/terminal.ts";
 import { injected, signedInEnv } from "./support.ts";
 
@@ -62,7 +65,7 @@ test(
     );
     await step("It asks for --stdin and saves nothing", async () => {
       expect(refused.stderr).toContain(
-        "use --stdin when setting a secret non-interactively",
+        "use --stdin, --file or --generate when setting a secret non-interactively",
       );
       const keys = await app
         .cli(["--json", "secret", "list", env.ref])
@@ -193,11 +196,15 @@ test(
       async () =>
         app.cli(["secret", "get", env.ref, "API_KEY", "--reveal"]).fails(1),
     );
-    await step("It needs an interactive password confirmation", async () => {
-      expect(piped.stderr).toContain(
-        "interactive password confirmation is required for plaintext secret access",
-      );
-    });
+    await step(
+      "It needs an interactive password confirmation, or a personal token",
+      async () => {
+        expect(piped.stderr).toContain(
+          "interactive password confirmation is required for plaintext secret access",
+        );
+        expect(piped.stderr).toContain("set DOPBASE_TOKEN to a personal token");
+      },
+    );
     const clientEnv = await signedInEnv(app);
     const revealed = await step(
       `dopbase secret get ${env.ref} API_KEY --reveal, typing the password`,
@@ -445,5 +452,215 @@ test(
     await step("Deleting it again fails the same way", async () => {
       expect(again.stderr).toContain("SECRET_NOT_FOUND");
     });
+  },
+);
+
+test(
+  "a file goes in with --file and comes back with --output",
+  {
+    tag: "@secrets",
+    annotation: about(
+      "`secret set --file` stores a text file as it is and a binary file as base64, and remembers the name. `secret list` and `secret get` show the file. `secret get --reveal --output` writes the original bytes to a private file and keeps an existing file unless --force is passed. Files that can't be stored are refused with the reason.",
+    ),
+  },
+  async () => {
+    const env = await app.make.environment();
+    const dir = await tempDir(app, "files");
+    // Windows line endings and the final newline have to survive.
+    const pem = `-----BEGIN CERTIFICATE-----\r\n${app.value()}\r\n-----END CERTIFICATE-----\n`;
+    const keystore = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    const pemPath = join(dir, "server.pem");
+    const keystorePath = join(dir, "release.jks");
+    await writeFile(pemPath, pem);
+    await writeFile(keystorePath, new Uint8Array(keystore));
+
+    const text = await step(
+      `dopbase secret set ${env.ref} TLS_CERT --file server.pem`,
+      async () =>
+        app
+          .cli(["secret", "set", env.ref, "TLS_CERT", "--file", pemPath])
+          .stdout(),
+    );
+    await step("It says the file was stored as text", async () => {
+      expect(text).toContain(`Saved TLS_CERT in ${env.ref}.`);
+      expect(text).toMatch(/File:\s+server\.pem \(\d+ B, stored as text\)/);
+      expect(text).not.toContain("BEGIN CERTIFICATE");
+    });
+    const binary = await step(
+      `dopbase --json secret set ${env.ref} ANDROID_KEYSTORE --file release.jks`,
+      async () =>
+        app
+          .cli([
+            "--json",
+            "secret",
+            "set",
+            env.ref,
+            "ANDROID_KEYSTORE",
+            "--file",
+            keystorePath,
+          ])
+          .json(),
+    );
+    await step(
+      "A binary file is stored as base64 with its real size",
+      async () => {
+        expect(binary.file).toEqual({
+          name: "release.jks",
+          encoding: "base64",
+          size: 256,
+        });
+      },
+    );
+    const listed = await step(`dopbase secret list ${env.ref}`, async () =>
+      app.cli(["secret", "list", env.ref]).stdout(),
+    );
+    await step("The FILE column names both files", async () => {
+      expect(listed).toMatch(/KEY\s+VERSION\s+UPDATED\s+FILE/);
+      expect(listed).toContain("release.jks (256 B, base64)");
+      expect(listed).toMatch(/server\.pem \(\d+ B, text\)/);
+    });
+    const meta = await step(
+      `dopbase secret get ${env.ref} ANDROID_KEYSTORE`,
+      async () =>
+        app.cli(["secret", "get", env.ref, "ANDROID_KEYSTORE"]).stdout(),
+    );
+    await step("It shows the file and no value", async () => {
+      expect(meta).toMatch(/File:\s+release\.jks \(256 B, base64\)/);
+    });
+    await step("dopbase run still passes the stored text", async () => {
+      expect(await injected(app, env.ref, "TLS_CERT")).toBe(pem);
+      expect(await injected(app, env.ref, "ANDROID_KEYSTORE")).toBe(
+        keystore.toString("base64"),
+      );
+    });
+
+    const outKeystore = join(dir, "out.jks");
+    const piped = await step(
+      `dopbase secret get ${env.ref} ANDROID_KEYSTORE --reveal --output out.jks with piped input`,
+      async () =>
+        app
+          .cli([
+            "secret",
+            "get",
+            env.ref,
+            "ANDROID_KEYSTORE",
+            "--reveal",
+            "--output",
+            outKeystore,
+          ])
+          .fails(1),
+    );
+    await step("It needs an interactive password confirmation", async () => {
+      expect(piped.stderr).toContain(
+        "interactive password confirmation is required",
+      );
+    });
+    const clientEnv = await signedInEnv(app);
+    const password = [{ wait: "Password:", send: `${ROOT_PASSWORD}\r` }];
+    const wrote = await step(
+      "The same command, typing the password",
+      async () =>
+        pty(
+          [
+            "secret",
+            "get",
+            env.ref,
+            "ANDROID_KEYSTORE",
+            "--reveal",
+            "--output",
+            outKeystore,
+          ],
+          { env: clientEnv, steps: password },
+        ),
+    );
+    await step("out.jks is the original keystore, private to you", async () => {
+      expect(wrote.code).toBe(0);
+      expect(wrote.output).toContain("(256 B)");
+      expect((await readFile(outKeystore)).toString("hex")).toBe(
+        keystore.toString("hex"),
+      );
+      expect((await stat(outKeystore)).mode & 0o777).toBe(0o600);
+    });
+    const outPem = join(dir, "out.pem");
+    await writeFile(outPem, "mine");
+    const kept = await step(
+      "--output onto a file that exists is refused",
+      async () =>
+        pty(
+          [
+            "secret",
+            "get",
+            env.ref,
+            "TLS_CERT",
+            "--reveal",
+            "--output",
+            outPem,
+          ],
+          { env: clientEnv },
+        ),
+    );
+    await step(
+      "The existing file is untouched, refused before the password prompt",
+      async () => {
+        expect(kept.code).not.toBe(0);
+        expect(kept.output).toContain("Pass --force to overwrite it");
+        expect(kept.output).not.toContain("Password:");
+        expect(await readFile(outPem, "utf8")).toBe("mine");
+      },
+    );
+    const forced = await step("With --force it is replaced", async () =>
+      pty(
+        [
+          "secret",
+          "get",
+          env.ref,
+          "TLS_CERT",
+          "--reveal",
+          "--output",
+          outPem,
+          "--force",
+        ],
+        { env: clientEnv, steps: password },
+      ),
+    );
+    await step("out.pem matches the certificate byte for byte", async () => {
+      expect(forced.code).toBe(0);
+      expect(await readFile(outPem, "utf8")).toBe(pem);
+    });
+
+    const emptyPath = join(dir, "empty.pem");
+    const bigPath = join(dir, "cacerts.jks");
+    await writeFile(emptyPath, "");
+    await writeFile(bigPath, new Uint8Array(60 * 1024).fill(0xff));
+    const empty = await step(
+      `dopbase secret set ${env.ref} REFUSED --file empty.pem`,
+      async () =>
+        app
+          .cli(["secret", "set", env.ref, "REFUSED", "--file", emptyPath])
+          .fails(1),
+    );
+    const big = await step(
+      `dopbase secret set ${env.ref} REFUSED --file cacerts.jks (60 KB)`,
+      async () =>
+        app
+          .cli(["secret", "set", env.ref, "REFUSED", "--file", bigPath])
+          .fails(1),
+    );
+    await step(
+      "Both are refused with the reason, and nothing is stored",
+      async () => {
+        expect(empty.stderr).toContain("empty.pem is empty.");
+        expect(big.stderr).toContain(
+          "cacerts.jks is 60 KB. Binary files can be up to 48 KB because encoding makes them larger.",
+        );
+        const keys = await app
+          .cli(["--json", "secret", "list", env.ref])
+          .json<any[]>();
+        expect(keys.map((s) => s.key)).toEqual([
+          "ANDROID_KEYSTORE",
+          "TLS_CERT",
+        ]);
+      },
+    );
   },
 );

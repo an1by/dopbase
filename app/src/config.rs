@@ -11,11 +11,13 @@ use url::{Host, Url};
 
 use crate::constants::config::{
   AUDIT_ARCHIVE_DIRECTORY_NAME, CLIENT_CONFIG_FILENAME, DATA_DIRECTORY_NAME, DATABASE_FILENAME,
-  DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_PORT, DEFAULT_SECRET_HISTORY_VERSIONS,
-  ENV_AUDIT_RETENTION_DAYS, ENV_DATA_DIR, ENV_DOCS, ENV_HOST, ENV_MASTER_KEY_PATH, ENV_PORT,
-  ENV_PUBLIC_URL, ENV_RBAC, ENV_RBAC_MAX_USERS, ENV_RBAC_ROLES, ENV_SECRET_HISTORY_VERSIONS,
-  ENV_SHUTDOWN_GRACE_SECONDS, ENV_SSO, ENV_TRUSTED_PROXIES, ENV_UPDATE_CHECK, ENV_WEB_UI,
-  MASTER_KEY_FILENAME, MAX_SECRET_HISTORY_VERSIONS, MIN_SECRET_HISTORY_VERSIONS,
+  DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_PORT, DEFAULT_REAUTH_INTERVAL_MINUTES,
+  DEFAULT_SECRET_HISTORY_VERSIONS, ENV_AUDIT_RETENTION_DAYS, ENV_DATA_DIR, ENV_DOCS,
+  ENV_ERROR_REPORTING, ENV_HOST, ENV_MASTER_KEY_PATH, ENV_PORT, ENV_PUBLIC_URL, ENV_RBAC,
+  ENV_RBAC_MAX_USERS, ENV_RBAC_ROLES, ENV_REAUTH_INTERVAL_MINUTES, ENV_SECRET_EDITOR,
+  ENV_SECRET_HISTORY_VERSIONS, ENV_SECRET_REFERENCES, ENV_SHUTDOWN_GRACE_SECONDS, ENV_SSO,
+  ENV_TRUSTED_PROXIES, ENV_UPDATE_CHECK, ENV_WEB_UI, MASTER_KEY_FILENAME,
+  MAX_REAUTH_INTERVAL_MINUTES, MAX_SECRET_HISTORY_VERSIONS, MIN_SECRET_HISTORY_VERSIONS,
   SERVER_CONFIG_FILENAME, SERVER_HOST_PLACEHOLDER,
 };
 pub use crate::constants::config::{DEFAULT_BIND_ADDRESS, DEFAULT_PUBLIC_URL};
@@ -52,6 +54,10 @@ pub struct ServerConfig {
   /// back to. Older versions keep their metadata only.
   #[serde(skip)]
   pub secret_history_versions: u32,
+  /// Minutes a password or single sign-on confirmation stays valid before
+  /// sensitive operations ask to confirm again. 0 turns the check off.
+  #[serde(skip)]
+  pub reauth_interval_minutes: u32,
   /// Reverse proxies allowed to report the client address through
   /// `X-Forwarded-For`. Empty trusts no one, so audit records store the
   /// connection's peer address.
@@ -62,20 +68,18 @@ pub struct ServerConfig {
   #[serde(skip)]
   pub web_ui_enabled: bool,
   /// Ask GitHub whether a newer Dopbase release is out when the Status page
-  /// is open, at most once a day. Off by default: the server makes no outbound calls unless
+  /// is open, at most once a day. Off by default, so the server contacts GitHub only when
   /// asked to.
   #[serde(skip)]
   pub update_check: bool,
+  /// Where server and web UI errors go. `None` when the binary has no
+  /// Sentry projects or `DOPBASE_ERROR_REPORTING` turns reporting off.
+  #[serde(skip)]
+  pub error_reporting: Option<crate::services::error_reporting::Projects>,
   /// Single sign-on, people and group management, custom roles, and how
   /// many people RBAC allows. All off by default.
   #[serde(skip)]
   pub features: crate::services::features::Features,
-  /// True when this process runs as a supervised background server and must
-  /// manage the PID file.
-  #[serde(skip)]
-  pub daemonized: bool,
-  #[serde(skip)]
-  pub daemon_launch: Option<crate::daemon::LaunchDescriptor>,
   pub master_key: MasterKeyConfig,
   /// Records whether the public URL was configured or derived at startup.
   #[serde(skip)]
@@ -99,8 +103,6 @@ pub struct ServerOverrides {
   pub shutdown_grace_seconds: Option<u64>,
   pub docs: Option<bool>,
   pub web_ui: Option<bool>,
-  pub background: bool,
-  pub supervised: bool,
   pub master_key_path: Option<PathBuf>,
 }
 
@@ -113,6 +115,7 @@ struct ServerConfigFile {
   shutdown_grace_seconds: Option<u64>,
   audit_retention_days: Option<u64>,
   secret_history_versions: Option<u32>,
+  reauth_interval_minutes: Option<u32>,
   trusted_proxies: Option<Vec<String>>,
   docs: Option<bool>,
   web_ui: Option<bool>,
@@ -121,6 +124,8 @@ struct ServerConfigFile {
   rbac: Option<bool>,
   rbac_roles: Option<bool>,
   rbac_max_users: Option<u32>,
+  secret_references: Option<bool>,
+  secret_editor: Option<bool>,
   master_key: Option<MasterKeyConfigFile>,
 }
 
@@ -141,14 +146,18 @@ pub struct EnvironmentOverrides {
   pub shutdown_grace_seconds: Option<String>,
   pub audit_retention_days: Option<String>,
   pub secret_history_versions: Option<String>,
+  pub reauth_interval_minutes: Option<String>,
   pub trusted_proxies: Option<String>,
   pub docs: Option<String>,
   pub web_ui: Option<String>,
   pub update_check: Option<String>,
+  pub error_reporting: Option<String>,
   pub sso: Option<String>,
   pub rbac: Option<String>,
   pub rbac_roles: Option<String>,
   pub rbac_max_users: Option<String>,
+  pub secret_references: Option<String>,
+  pub secret_editor: Option<String>,
   pub master_key_path: Option<PathBuf>,
 }
 
@@ -162,14 +171,18 @@ impl EnvironmentOverrides {
       shutdown_grace_seconds: env::var(ENV_SHUTDOWN_GRACE_SECONDS).ok(),
       audit_retention_days: env::var(ENV_AUDIT_RETENTION_DAYS).ok(),
       secret_history_versions: env::var(ENV_SECRET_HISTORY_VERSIONS).ok(),
+      reauth_interval_minutes: env::var(ENV_REAUTH_INTERVAL_MINUTES).ok(),
       trusted_proxies: env::var(ENV_TRUSTED_PROXIES).ok(),
       docs: env::var(ENV_DOCS).ok(),
       web_ui: env::var(ENV_WEB_UI).ok(),
       update_check: env::var(ENV_UPDATE_CHECK).ok(),
+      error_reporting: env::var(ENV_ERROR_REPORTING).ok(),
       sso: env::var(ENV_SSO).ok(),
       rbac: env::var(ENV_RBAC).ok(),
       rbac_roles: env::var(ENV_RBAC_ROLES).ok(),
       rbac_max_users: env::var(ENV_RBAC_MAX_USERS).ok(),
+      secret_references: env::var(ENV_SECRET_REFERENCES).ok(),
+      secret_editor: env::var(ENV_SECRET_EDITOR).ok(),
       master_key_path: env::var_os(ENV_MASTER_KEY_PATH).map(PathBuf::from),
     }
   }
@@ -206,13 +219,13 @@ impl ServerConfig {
       shutdown_grace_seconds: 10,
       audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
       secret_history_versions: DEFAULT_SECRET_HISTORY_VERSIONS,
+      reauth_interval_minutes: DEFAULT_REAUTH_INTERVAL_MINUTES,
       trusted_proxies: Vec::new(),
       docs_enabled: false,
       web_ui_enabled: true,
       update_check: false,
+      error_reporting: crate::services::error_reporting::BUILT_IN,
       features: crate::services::features::Features::default(),
-      daemonized: false,
-      daemon_launch: None,
       public_url_source: PublicUrlSource::LoopbackDefault,
     }
   }
@@ -277,7 +290,11 @@ impl ServerConfig {
     // listener address.
     config.select_bind_address(
       overrides.port.or(environment_port).or(file_port),
-      overrides.host.clone().or(environment_host).or(file_host),
+      overrides
+        .host
+        .as_deref()
+        .or(environment_host.as_deref())
+        .or(file_host.as_deref()),
     )?;
     config.derive_public_url()?;
     config.master_key.path = resolve_path_from(&config.master_key.path, working_directory)?;
@@ -304,6 +321,9 @@ impl ServerConfig {
     }
     if let Some(value) = file.secret_history_versions {
       self.secret_history_versions = value;
+    }
+    if let Some(value) = file.reauth_interval_minutes {
+      self.reauth_interval_minutes = value;
     }
     if let Some(values) = file.trusted_proxies {
       self.trusted_proxies = values
@@ -332,6 +352,12 @@ impl ServerConfig {
     }
     if let Some(value) = file.rbac_max_users {
       self.features.max_users = value;
+    }
+    if let Some(value) = file.secret_references {
+      self.features.secret_references = value;
+    }
+    if let Some(value) = file.secret_editor {
+      self.features.secret_editor = value;
     }
     if let Some(master_key) = file.master_key {
       if let Some(value) = master_key.provider {
@@ -367,6 +393,11 @@ impl ServerConfig {
         .parse()
         .context("invalid DOPBASE_SECRET_HISTORY_VERSIONS")?;
     }
+    if let Some(value) = environment.reauth_interval_minutes {
+      self.reauth_interval_minutes = value
+        .parse()
+        .context("invalid DOPBASE_REAUTH_INTERVAL_MINUTES")?;
+    }
     if let Some(value) = environment.trusted_proxies {
       self.trusted_proxies = crate::services::client_ip::parse_list(&value)
         .context("invalid DOPBASE_TRUSTED_PROXIES")?;
@@ -380,6 +411,11 @@ impl ServerConfig {
     if let Some(value) = environment.update_check {
       self.update_check = value.parse().context("invalid DOPBASE_UPDATE_CHECK")?;
     }
+    self.error_reporting = crate::services::error_reporting::choose(
+      self.error_reporting,
+      environment.error_reporting.as_deref(),
+    )
+    .context("invalid DOPBASE_ERROR_REPORTING")?;
     if let Some(value) = environment.sso {
       self.features.sso = value.parse().context("invalid DOPBASE_SSO")?;
     }
@@ -393,6 +429,13 @@ impl ServerConfig {
       self.features.max_users = value
         .parse()
         .context("invalid DOPBASE_RBAC_MAX_USERS, use 0 for no limit")?;
+    }
+    if let Some(value) = environment.secret_references {
+      self.features.secret_references =
+        value.parse().context("invalid DOPBASE_SECRET_REFERENCES")?;
+    }
+    if let Some(value) = environment.secret_editor {
+      self.features.secret_editor = value.parse().context("invalid DOPBASE_SECRET_EDITOR")?;
     }
     if let Some(value) = environment.master_key_path {
       self.master_key.path = value;
@@ -417,7 +460,6 @@ impl ServerConfig {
     if let Some(value) = overrides.docs {
       self.docs_enabled = value;
     }
-    self.daemonized = overrides.background || overrides.supervised;
     if let Some(value) = &overrides.master_key_path {
       self.master_key.path.clone_from(value);
     }
@@ -437,7 +479,12 @@ impl ServerConfig {
       reference.push('\n');
     }
     crate::utils::private_file::write_if_missing(&self.config_path, reference.as_bytes())?;
-    crate::cli::local_config::ensure_reference_file(&self.data_dir.join(CLIENT_CONFIG_FILENAME))?;
+    let client_config = self.data_dir.join(CLIENT_CONFIG_FILENAME);
+    // The client file belongs to the CLI and the server runs without it, so
+    // failing to write it never keeps the server from starting.
+    if let Err(error) = crate::cli::local_config::ensure_reference_file(&client_config) {
+      tracing::warn!("{error:#}");
+    }
     Ok(())
   }
 
@@ -449,12 +496,12 @@ impl ServerConfig {
   fn select_bind_address(
     &mut self,
     port: Option<u16>,
-    host: Option<String>,
+    host: Option<&str>,
   ) -> Result<()> {
     if port.is_none() && host.is_none() {
       return Ok(());
     }
-    let host = host.as_deref().unwrap_or("127.0.0.1");
+    let host = host.unwrap_or("127.0.0.1");
     let ip = match host {
       "localhost" => IpAddr::from([127, 0, 0, 1]),
       other => other.parse::<IpAddr>().with_context(|| {
@@ -518,6 +565,13 @@ impl ServerConfig {
     })
   }
 
+  /// How long a password or single sign-on confirmation stays valid, or
+  /// `None` when `reauth_interval_minutes` is 0 (re-authentication disabled).
+  pub fn reauth_interval(&self) -> Option<chrono::Duration> {
+    (self.reauth_interval_minutes > 0)
+      .then(|| chrono::Duration::minutes(i64::from(self.reauth_interval_minutes)))
+  }
+
   /// The audit retention policy, or `None` when `audit_retention_days` is 0
   /// and records are kept forever.
   pub fn audit_retention(&self) -> Option<crate::services::audit_chain::Retention> {
@@ -538,6 +592,11 @@ impl ServerConfig {
     {
       bail!(
         "secret_history_versions must be between {MIN_SECRET_HISTORY_VERSIONS} and {MAX_SECRET_HISTORY_VERSIONS}"
+      );
+    }
+    if self.reauth_interval_minutes > MAX_REAUTH_INTERVAL_MINUTES {
+      bail!(
+        "reauth_interval_minutes must be 0 (disabled) or between 1 and {MAX_REAUTH_INTERVAL_MINUTES}"
       );
     }
     let bind = SocketAddr::from_str(&self.bind_address).context("invalid bind_address")?;
@@ -622,22 +681,50 @@ pub fn dopbase_home() -> PathBuf {
     .unwrap_or_else(|| PathBuf::from(DATA_DIRECTORY_NAME))
 }
 
+/// Creates the data directory when it is missing, readable only by you. A
+/// folder that already exists keeps its permissions, so one an operator
+/// shares with a service account on purpose stays shared.
 pub fn ensure_data_dir(path: &Path) -> Result<()> {
   #[cfg(unix)]
   let existed = path.exists();
-  fs::create_dir_all(path)
-    .with_context(|| format!("failed to create data directory {}", path.display()))?;
   #[cfg(unix)]
+  {
+    fs::create_dir_all(path)
+      .with_context(|| format!("failed to create data directory {}", path.display()))?;
+    if !existed {
+      use std::os::unix::fs::PermissionsExt;
+      fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("failed to secure data directory {}", path.display()))?;
+    }
+  }
+  #[cfg(windows)]
   if !existed {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-      .with_context(|| format!("failed to secure data directory {}", path.display()))?;
+    if let Some(parent) = path.parent() {
+      fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create data directory {}", path.display()))?;
+    }
+    match crate::utils::private_file::create_dir(path) {
+      Ok(()) => {}
+      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+      Err(error) => {
+        return Err(error)
+          .with_context(|| format!("failed to create data directory {}", path.display()));
+      }
+    }
   }
   Ok(())
 }
 
 pub fn sqlite_url(path: &Path) -> String {
-  format!("sqlite://{}", path.to_string_lossy().replace('\\', "/"))
+  // sqlx decodes `%XX` in the path and reads `?` as the start of options,
+  // so those characters are escaped. `%` goes first.
+  let path = path
+    .to_string_lossy()
+    .replace('\\', "/")
+    .replace('%', "%25")
+    .replace('?', "%3F")
+    .replace('#', "%23");
+  format!("sqlite://{path}")
 }
 
 pub fn database_path(url: &str) -> Result<PathBuf> {
@@ -645,7 +732,36 @@ pub fn database_path(url: &str) -> Result<PathBuf> {
     .strip_prefix("sqlite://")
     .or_else(|| url.strip_prefix("sqlite:"))
     .context("database URL is not SQLite")?;
-  Ok(PathBuf::from(path.split('?').next().unwrap_or(path)))
+  let path = path.split('?').next().unwrap_or(path);
+  // The same decoding sqlx applies, so both read one file.
+  Ok(PathBuf::from(percent_decode(path)?))
+}
+
+/// Turns each `%XX` into its byte, as sqlx does when it opens the URL. A
+/// `%` that is not followed by two hex digits stays as it is.
+fn percent_decode(path: &str) -> Result<String> {
+  let bytes = path.as_bytes();
+  let mut decoded = Vec::with_capacity(bytes.len());
+  let mut index = 0;
+  while let Some(&byte) = bytes.get(index) {
+    let escaped = (byte == b'%')
+      .then(|| bytes.get(index + 1..index + 3))
+      .flatten()
+      .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+      .and_then(|hex| std::str::from_utf8(hex).ok())
+      .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+    match escaped {
+      Some(value) => {
+        decoded.push(value);
+        index += 3;
+      }
+      None => {
+        decoded.push(byte);
+        index += 1;
+      }
+    }
+  }
+  String::from_utf8(decoded).context("the database URL path is not valid UTF-8")
 }
 
 fn resolve_path(path: &Path) -> Result<PathBuf> {

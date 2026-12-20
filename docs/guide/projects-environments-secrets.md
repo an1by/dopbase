@@ -89,8 +89,88 @@ dopbase secret get payment-service/staging DATABASE_URL --reveal
 ```
 
 Reading metadata does not reveal a value. Reveal operations are explicit,
-permission-controlled, and audited. The official CLI requires interactive
-password confirmation every time `--reveal` is used.
+permission-controlled, and audited. With a saved login, the official CLI asks
+you to confirm your password every time you use `--reveal`. A
+[personal token](/reference/identity#personal-tokens) with read on the
+environment reveals without a prompt.
+
+### Generated values
+
+Dopbase can make a random value for a secret your app makes up itself: a
+session or JWT secret, an API token, a database password, a webhook signing
+secret or an encryption key. The value is made on the server and never shown
+when you save it. Reveal the secret to copy it.
+
+In the Admin UI, choose **Text**, then **Generate** in **Add secret** or
+**Edit value**, and pick a kind:
+
+| Kind           | Value                              | CLI            |
+| -------------- | ---------------------------------- | -------------- |
+| Token          | 43 letters and digits              | `base62:32`    |
+| URL-safe token | 43 characters, Base64URL           | `base64url:32` |
+| Hex            | 64 characters, `0-9` and `a-f`     | `hex:32`       |
+| AES-256 key    | 44 characters, decodes to 32 bytes | `base64:32`    |
+| AES-128 key    | 24 characters, decodes to 16 bytes | `base64:16`    |
+
+```bash
+dopbase secret set payment-service/production SESSION_SECRET --generate
+dopbase secret set payment-service/production PAYLOAD_KEY --generate=base64:32
+```
+
+To rotate a generated secret, generate it again. The new value is stored as a
+new version. Running apps keep the old value until they start again. The
+secret doesn't keep which kind made it (only the audit log records it), so
+pick the kind again when you rotate.
+
+A key another service gives you, such as a Stripe or AWS key, has to be pasted
+in as text.
+
+### Files
+
+Some secrets are files: a TLS certificate, an SSH or Apple `.p8` key, an
+Android keystore, a service account `.json`. A file is stored in a secret like
+any other value, with its own key, versions and audit trail:
+
+```bash
+dopbase secret set payment-service/production TLS_CERT --file ./server.pem
+dopbase secret set mobile/production ANDROID_KEYSTORE --file ./release.jks
+```
+
+In the Admin UI, choose **File** in **Add secret** or **Edit value**, then drop
+the file on the upload box or pick it with **Choose file**.
+
+A value is always text, so Dopbase stores a file one of two ways:
+
+| File                                                    | Stored as                                |
+| ------------------------------------------------------- | ---------------------------------------- |
+| Text, such as `.pem`, `.key`, `.p8` or `.json`          | The text as it is, line endings included |
+| Anything else, such as `.p12`, `.pfx`, `.jks` or `.der` | Standard base64 text, encoded by Dopbase |
+
+Dopbase also remembers the file's name and size. The name is saved in lower
+case, with spaces and other characters a URL would escape turned into `-`, so
+`My JSON secrets file.json` becomes `my-json-secrets-file.json`. Listings show
+the name and size in place of the masked value, and people with Names only access see them too. Any file
+type is accepted. A text file can be up to 64 KB, and a binary file up to
+48 KB because encoding makes it about a third larger.
+
+To get the file back, use **Download file** in the secret's menu, or:
+
+```bash
+dopbase secret get payment-service/production TLS_CERT --reveal --output ./server.pem
+```
+
+Either way you get the bytes you uploaded. A binary file is decoded first.
+`--output` writes a file only you can read and keeps an existing file unless
+you pass `--force`.
+
+A running app gets a file secret the same way as any other: `dopbase run` puts
+the stored text in the variable, which is base64 for a binary file. When a
+tool needs a path instead, [mount the secret as a
+file](./run-an-application#give-a-command-a-file).
+
+Typing or pasting a new value over a file secret makes it a plain secret
+again. Rolling back to a version that was a file brings the file back. A
+keystore's password is a separate secret: store it under its own key.
 
 ### Versions and rollback
 

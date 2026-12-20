@@ -9,6 +9,7 @@ import {
   DbAlert,
   DbButton,
   DbCheckbox,
+  DbExpand,
   DbLevelBadge,
   DbRadioCard,
   DbSearchField,
@@ -190,95 +191,99 @@ const heading = "text-[15px] font-semibold text-ink-strong";
               <span :class="step" aria-hidden="true">2</span>
               <h2 id="where-heading" :class="heading">Where</h2>
             </div>
-            <p v-if="!project" class="text-sm text-ink-muted">
-              Choose a project first.
-            </p>
-            <div v-else class="flex flex-col gap-3">
-              <div
-                class="grid gap-2 sm:grid-cols-2"
-                role="radiogroup"
-                aria-labelledby="where-heading">
-                <DbRadioCard
-                  name="grant-where"
-                  value="project"
-                  :checked="where === 'project'"
-                  label="Whole project"
-                  description="Every environment, including new ones."
-                  @select="where = 'project'" />
-                <DbRadioCard
-                  name="grant-where"
-                  value="environment"
-                  :checked="where === 'environment'"
-                  label="Some environments"
-                  :description="
-                    environmentChoices.length === 0
-                      ? 'This project has no environments yet.'
-                      : 'Each one gets its own grant.'
-                  "
-                  :disabled="environmentChoices.length === 0"
-                  @select="where = 'environment'" />
-              </div>
-
-              <div
-                v-if="where === 'environment'"
-                class="overflow-hidden rounded-control border border-line"
-                data-testid="environment-choices">
+            <DbExpand>
+              <p v-if="!project" class="text-sm text-ink-muted">
+                Choose a project first.
+              </p>
+              <div v-else class="flex flex-col gap-3">
                 <div
-                  class="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line-soft bg-raised/50 px-3.5 py-2 text-[13px]">
-                  <DbSearchField
-                    v-if="environmentChoices.length > 6"
-                    v-model="environmentFilter"
-                    class="w-full sm:w-56"
-                    placeholder="Filter environments" />
-                  <span class="text-ink-muted sm:ml-auto">
-                    {{ environmentIds.length }} of
-                    {{ environmentChoices.length }} chosen
-                  </span>
-                  <button
-                    type="button"
-                    class="cursor-pointer text-accent-strong hover:underline"
-                    @click="chooseAll">
-                    {{ allChosen ? "Clear" : "Choose all" }}
-                  </button>
+                  class="grid gap-2 sm:grid-cols-2"
+                  role="radiogroup"
+                  aria-labelledby="where-heading">
+                  <DbRadioCard
+                    name="grant-where"
+                    value="project"
+                    :checked="where === 'project'"
+                    label="Whole project"
+                    description="Every environment, including new ones."
+                    @select="where = 'project'" />
+                  <DbRadioCard
+                    name="grant-where"
+                    value="environment"
+                    :checked="where === 'environment'"
+                    label="Some environments"
+                    :description="
+                      environmentChoices.length === 0
+                        ? 'This project has no environments yet.'
+                        : 'Each one gets its own grant.'
+                    "
+                    :disabled="environmentChoices.length === 0"
+                    @select="where = 'environment'" />
                 </div>
-                <ul class="max-h-[22rem] overflow-y-auto">
-                  <li
-                    v-for="choice in visibleEnvironments"
-                    :key="choice.environment.id"
-                    class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line-soft px-3.5 py-2.5 last:border-b-0">
-                    <DbCheckbox
-                      :model-value="
-                        environmentIds.includes(choice.environment.id)
-                      "
-                      :label="choice.environment.name"
-                      class="font-mono"
-                      @update:model-value="
-                        controller.toggleEnvironment(
-                          choice.environment.id,
-                          $event,
-                        )
-                      " />
-                    <span
-                      v-if="choice.environment.protected"
-                      class="inline-flex items-center gap-1 text-[13px] text-ink-muted">
-                      <LockIcon class="h-3.5 w-3.5" />
-                      protected
-                    </span>
-                    <span
-                      v-if="choice.current"
-                      class="ml-auto flex items-center gap-2 text-[13px] text-ink-muted">
-                      has
-                      <DbLevelBadge v-bind="levelMeter(choice.current)" />
-                    </span>
-                  </li>
-                </ul>
-                <p
-                  v-if="visibleEnvironments.length === 0"
-                  class="px-3.5 py-4 text-center text-sm text-ink-muted">
-                  No environments match "{{ environmentFilter.trim() }}".
-                </p>
+
+                <DbExpand gap="0.75rem">
+                  <div
+                    v-if="where === 'environment'"
+                    class="overflow-hidden rounded-control border border-line"
+                    data-testid="environment-choices">
+                    <div
+                      class="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line-soft bg-raised/50 px-3.5 py-2 text-[13px]">
+                      <DbSearchField
+                        v-if="environmentChoices.length > 6"
+                        v-model="environmentFilter"
+                        class="w-full sm:w-56"
+                        placeholder="Filter environments" />
+                      <span class="text-ink-muted sm:ml-auto">
+                        {{ environmentIds.length }} of
+                        {{ environmentChoices.length }} chosen
+                      </span>
+                      <button
+                        type="button"
+                        class="cursor-pointer text-accent-strong hover:underline"
+                        @click="chooseAll">
+                        {{ allChosen ? "Clear" : "Choose all" }}
+                      </button>
+                    </div>
+                    <ul class="max-h-[22rem] overflow-y-auto">
+                      <li
+                        v-for="choice in visibleEnvironments"
+                        :key="choice.environment.id"
+                        class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line-soft px-3.5 py-2.5 last:border-b-0">
+                        <DbCheckbox
+                          :model-value="
+                            environmentIds.includes(choice.environment.id)
+                          "
+                          :label="choice.environment.name"
+                          class="font-mono"
+                          @update:model-value="
+                            controller.toggleEnvironment(
+                              choice.environment.id,
+                              $event,
+                            )
+                          " />
+                        <span
+                          v-if="choice.environment.protected"
+                          class="inline-flex items-center gap-1 text-[13px] text-ink-muted">
+                          <LockIcon class="h-3.5 w-3.5" />
+                          protected
+                        </span>
+                        <span
+                          v-if="choice.current"
+                          class="ml-auto flex items-center gap-2 text-[13px] text-ink-muted">
+                          has
+                          <DbLevelBadge v-bind="levelMeter(choice.current)" />
+                        </span>
+                      </li>
+                    </ul>
+                    <p
+                      v-if="visibleEnvironments.length === 0"
+                      class="px-3.5 py-4 text-center text-sm text-ink-muted">
+                      No environments match "{{ environmentFilter.trim() }}".
+                    </p>
+                  </div>
+                </DbExpand>
               </div>
-            </div>
+            </DbExpand>
           </section>
 
           <!-- Level -->
@@ -316,50 +321,64 @@ const heading = "text-[15px] font-semibold text-ink-strong";
             aria-labelledby="review-heading"
             data-testid="give-access-review">
             <h2 id="review-heading" :class="heading">Review</h2>
-            <p
-              v-if="planned.length === 0 || !principal"
-              class="text-sm text-ink-muted">
-              {{
-                !principal
-                  ? "Choose who gets access to see what changes."
-                  : project
-                    ? "Choose at least one environment."
-                    : "Choose a project to see what changes."
-              }}
-            </p>
-            <template v-else>
-              <ul
-                class="overflow-hidden rounded-control border border-line text-sm">
-                <li
-                  v-for="grant in planned"
-                  :key="grant.scopeId"
-                  class="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-b border-line-soft px-3.5 py-2.5 last:border-b-0"
-                  data-testid="planned-grant">
-                  <span class="min-w-0 truncate font-mono text-ink-strong">
-                    {{ grant.label }}
-                  </span>
-                  <span class="ml-auto flex items-center gap-2">
-                    <template v-if="grant.replaces === level">
-                      <span class="text-[13px] text-ink-faint">no change</span>
-                    </template>
-                    <template v-else-if="grant.replaces">
-                      <DbLevelBadge v-bind="levelMeter(grant.replaces)" />
-                      <span class="text-ink-faint" aria-label="becomes">→</span>
-                    </template>
-                    <span v-else class="text-[13px] text-ink-faint">new</span>
-                    <DbLevelBadge v-bind="levelMeter(level)" />
-                  </span>
-                </li>
-              </ul>
-              <DbAlert
-                tone="info"
-                title="What changes"
-                data-testid="give-access-summary">
-                {{ summary }}
-                <template v-if="protectedNote"> {{ protectedNote }}</template>
-              </DbAlert>
-            </template>
-            <DbAlert v-if="error">{{ error }}</DbAlert>
+            <DbExpand gap="1rem">
+              <div class="flex flex-col gap-4">
+                <p
+                  v-if="planned.length === 0 || !principal"
+                  class="text-sm text-ink-muted">
+                  {{
+                    !principal
+                      ? "Choose who gets access to see what changes."
+                      : project
+                        ? "Choose at least one environment."
+                        : "Choose a project to see what changes."
+                  }}
+                </p>
+                <template v-else>
+                  <ul
+                    class="overflow-hidden rounded-control border border-line text-sm">
+                    <li
+                      v-for="grant in planned"
+                      :key="grant.scopeId"
+                      class="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-b border-line-soft px-3.5 py-2.5 last:border-b-0"
+                      data-testid="planned-grant">
+                      <span class="min-w-0 truncate font-mono text-ink-strong">
+                        {{ grant.label }}
+                      </span>
+                      <span class="ml-auto flex items-center gap-2">
+                        <template v-if="grant.replaces === level">
+                          <span class="text-[13px] text-ink-faint"
+                            >no change</span
+                          >
+                        </template>
+                        <template v-else-if="grant.replaces">
+                          <DbLevelBadge v-bind="levelMeter(grant.replaces)" />
+                          <span class="text-ink-faint" aria-label="becomes"
+                            >→</span
+                          >
+                        </template>
+                        <span v-else class="text-[13px] text-ink-faint"
+                          >new</span
+                        >
+                        <DbLevelBadge v-bind="levelMeter(level)" />
+                      </span>
+                    </li>
+                  </ul>
+                  <DbAlert
+                    tone="info"
+                    title="What changes"
+                    data-testid="give-access-summary">
+                    {{ summary }}
+                    <template v-if="protectedNote">
+                      {{ protectedNote }}</template
+                    >
+                  </DbAlert>
+                </template>
+              </div>
+            </DbExpand>
+            <DbExpand gap="1rem">
+              <DbAlert v-if="error">{{ error }}</DbAlert>
+            </DbExpand>
             <div
               class="flex items-center justify-end gap-2 border-t border-line-soft pt-4">
               <DbButton

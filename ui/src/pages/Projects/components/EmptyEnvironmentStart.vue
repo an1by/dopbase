@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { LayersIcon } from "~/assets/icons";
-import { DbButton, DbSegment, DbSelect } from "~/components/ui";
+import { DbButton, DbExpand, DbSegment, DbSelect } from "~/components/ui";
 import CliCommands from "./CliCommands.vue";
 import EnvDropZone from "./EnvDropZone.vue";
 import type { CopySource } from "./EmptyEnvironment.controller";
@@ -104,12 +104,14 @@ function keysLabel(count: number): string {
         missing. You fill in the values that should differ.
       </p>
       <DbSelect v-model="sourceId" label="From" :options="sourceOptions" />
-      <DbSegment
-        v-if="source.canCopyValues"
-        v-model="copyWhat"
-        class="self-start"
-        :options="copyOptions"
-        label="What to copy" />
+      <DbExpand gap="0.875rem">
+        <DbSegment
+          v-if="source.canCopyValues"
+          v-model="copyWhat"
+          class="self-start"
+          :options="copyOptions"
+          label="What to copy" />
+      </DbExpand>
       <p class="text-sm leading-[22px] text-ink-faint">
         <template v-if="!source.canCopyValues">
           You can see the keys in

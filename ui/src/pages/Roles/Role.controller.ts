@@ -8,13 +8,14 @@ import type {
   SignIn,
   TokenScope,
 } from "~/services/roles.api";
+import { reaches } from "~/services/access.api";
 import type { Capability, Level } from "~/services/access.api";
 import { errorMessage } from "~/services/api-errors";
 import { useReauthentication } from "~/composable/reauthentication";
 import { loadFailure, shownData } from "~/queries/helpers";
 import { useInvalidate } from "~/queries/invalidate";
 import { rolesQuery } from "~/queries/users";
-import { formatLevel } from "~/utils/format";
+import { formatDays, formatLevel } from "~/utils/format";
 import { PROJECT_LEVELS } from "~/utils/level";
 import { HIDDEN_CAPABILITIES, ROLE_CAPABILITIES } from "./Roles.controller";
 import { roleSummary } from "./role-summary";
@@ -22,8 +23,8 @@ import { roleSummary } from "./role-summary";
 /** What a role keeps through the editor: what it lists, and what it hides. */
 const KEPT_CAPABILITIES = [...ROLE_CAPABILITIES, ...HIDDEN_CAPABILITIES];
 
-/** Levels a personal token may be given. */
-export const TOKEN_LEVELS: Level[] = ["metadata", "read"];
+/** Levels a personal token may be given, never above the role's own. */
+export const TOKEN_LEVELS: Level[] = ["metadata", "read", "write"];
 /** Longest-lifetime choices, in days. */
 export const TOKEN_LIFETIMES = [30, 90, 365] as const;
 
@@ -31,20 +32,6 @@ export const MAX_LEVEL_OPTIONS = PROJECT_LEVELS.map((level) => ({
   value: level,
   label: formatLevel(level),
 }));
-export const TOKEN_LEVEL_OPTIONS = TOKEN_LEVELS.map((level) => ({
-  value: level,
-  label: formatLevel(level),
-}));
-export const LIFETIME_OPTIONS = TOKEN_LIFETIMES.map((days) => ({
-  value: String(days),
-  label: `${days} days`,
-}));
-
-/** The closest lifetime choice at or under `days`. */
-function lifetimeFor(days: number): string {
-  const fits = TOKEN_LIFETIMES.filter((choice) => choice <= days);
-  return String(fits.at(-1) ?? TOKEN_LIFETIMES[0]);
-}
 
 /**
  * Role editor at /roles/new and /roles/:roleId. `?from=<id>` starts a new
@@ -88,6 +75,8 @@ export function useRoleController() {
   const tokenMaxLevel = ref<Level>("read");
   const tokenLifetime = ref("365");
   const tokenDefaultTtlDays = ref(30);
+  /** The lifetime the role was loaded with, set by the API or CLI too. */
+  const loadedLifetime = ref<number | null>(null);
 
   const saving = ref(false);
   const nameError = ref<string | null>(null);
@@ -128,7 +117,8 @@ export function useRoleController() {
     tokenMaxLevel.value = TOKEN_LEVELS.includes(from?.tokenMaxLevel ?? "read")
       ? (from?.tokenMaxLevel ?? "read")
       : "read";
-    tokenLifetime.value = lifetimeFor(from?.tokenMaxTtlDays ?? 365);
+    loadedLifetime.value = from?.tokenMaxTtlDays ?? null;
+    tokenLifetime.value = String(from?.tokenMaxTtlDays ?? 365);
     tokenDefaultTtlDays.value = from?.tokenDefaultTtlDays ?? 30;
     nameError.value = null;
     saveError.value = null;
@@ -162,6 +152,30 @@ export function useRoleController() {
 
   const holdsTokens = computed(() =>
     capabilities.value.includes("tokens.personal"),
+  );
+
+  // The server refuses a token level above the role's own.
+  const tokenLevelOptions = computed(() =>
+    TOKEN_LEVELS.filter((level) => reaches(maxLevel.value, level)).map(
+      (level) => ({ value: level, label: formatLevel(level) }),
+    ),
+  );
+  watch(maxLevel, (cap) => {
+    if (reaches(cap, tokenMaxLevel.value)) return;
+    tokenMaxLevel.value = tokenLevelOptions.value.at(-1)?.value ?? "metadata";
+  });
+
+  // A lifetime set outside the editor stays a choice, so saving another
+  // change never moves it.
+  const lifetimeOptions = computed(() =>
+    [
+      ...new Set([
+        ...TOKEN_LIFETIMES,
+        ...(loadedLifetime.value ? [loadedLifetime.value] : []),
+      ]),
+    ]
+      .sort((a, b) => a - b)
+      .map((days) => ({ value: String(days), label: formatDays(days) })),
   );
 
   function has(capability: Capability): boolean {
@@ -253,7 +267,9 @@ export function useRoleController() {
     signIn,
     tokenScope,
     tokenMaxLevel,
+    tokenLevelOptions,
     tokenLifetime,
+    lifetimeOptions,
     holdsTokens,
     has,
     toggle,

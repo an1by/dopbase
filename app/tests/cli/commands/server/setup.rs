@@ -44,62 +44,29 @@ async fn count(
 #[test]
 fn disabled_web_ui_start_shows_setup_guidance_without_provisioning() {
   let directory = TempDir::new().unwrap();
-  for flags in [vec![], vec!["--background"], vec!["--supervised"]] {
-    let data = directory.path().join("missing");
-    let output = command(&data)
-      .args(["server", "start", "--no-web-ui"])
-      .args(&flags)
-      .output()
-      .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    let info = String::from_utf8(output.stderr).unwrap();
-    assert!(info.starts_with("Info:"), "{info}");
-    assert!(info.contains("dopbase server setup\n"), "{info}");
-    assert!(
-      info.contains("dopbase server setup --email admin@dopbase.com"),
-      "{info}"
-    );
-    assert!(info.contains("dopbase server setup --web"), "{info}");
-    assert!(info.contains("https://docs.dopbase.com"), "{info}");
-    assert!(
-      info.contains("same --data-dir and --config options"),
-      "{info}"
-    );
-    assert!(info.contains("host, port, public URL"), "{info}");
-    assert!(info.contains("server start --help"), "{info}");
-    assert!(!info.contains("Error:"), "{info}");
-    assert!(!data.exists());
-  }
-
-  let data = directory.path().join("json-missing");
-  let config = directory.path().join("custom-server.toml");
+  let data = directory.path().join("missing");
   let output = command(&data)
-    .args([
-      "--json",
-      "server",
-      "start",
-      "--background",
-      "--no-web-ui",
-      "--config",
-    ])
-    .arg(&config)
+    .args(["server", "start", "--no-web-ui"])
     .output()
     .unwrap();
   assert_eq!(output.status.code(), Some(1));
-  assert!(output.stderr.is_empty());
-  let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-  assert_eq!(value["success"], false);
-  assert_eq!(value["info"]["code"], "SETUP_REQUIRED");
+  assert!(output.stdout.is_empty());
+  let info = String::from_utf8(output.stderr).unwrap();
+  assert!(info.starts_with("Info:"), "{info}");
+  assert!(info.contains("dopbase server setup\n"), "{info}");
   assert!(
-    value["info"]["message"]
-      .as_str()
-      .unwrap()
-      .contains("https://docs.dopbase.com")
+    info.contains("dopbase server setup --email admin@dopbase.com"),
+    "{info}"
   );
-  assert_eq!(value["info"]["data_dir"], data.to_str().unwrap());
-  assert_eq!(value["info"]["config_file"], config.to_str().unwrap());
-  assert!(value.get("error").is_none());
+  assert!(info.contains("dopbase server setup --web"), "{info}");
+  assert!(info.contains("https://docs.dopbase.com"), "{info}");
+  assert!(
+    info.contains("same --data-dir and --config options"),
+    "{info}"
+  );
+  assert!(info.contains("host, port, public URL"), "{info}");
+  assert!(info.contains("server start --help"), "{info}");
+  assert!(!info.contains("Error:"), "{info}");
   assert!(!data.exists());
 }
 
@@ -215,7 +182,7 @@ async fn generated_setup_creates_one_root_and_audit_without_sessions_or_login() 
     runtime.db.close().await;
     assert!(!data.join("serve.log").exists());
     assert!(!data.join("dopbase.pid").exists());
-    for name in ["server.toml", "config.toml"] {
+    for name in ["server.toml", "dopbase.toml"] {
       let contents = fs::read_to_string(data.join(name)).unwrap();
       assert!(!contents.contains(password));
       assert!(!contents.contains("root@dopbase.com"));
@@ -451,16 +418,11 @@ fn setup_respects_the_existing_instance_lock() {
       .unwrap(),
     "instance is in use",
   );
-  for background in [false, true] {
-    let mut cmd = command(directory.path());
-    cmd
-      .env("DOPBASE_ROOT_EMAIL", "root@dopbase.com")
-      .args(["server", "start"]);
-    if background {
-      cmd.arg("--background");
-    }
-    failure(cmd.output().unwrap(), "already running");
-  }
+  let mut cmd = command(directory.path());
+  cmd
+    .env("DOPBASE_ROOT_EMAIL", "root@dopbase.com")
+    .args(["server", "start"]);
+  failure(cmd.output().unwrap(), "already running");
   assert!(!directory.path().join("dopbase.db").exists());
   assert!(!directory.path().join("master.key").exists());
 }
@@ -472,7 +434,6 @@ fn corrupt_storage_is_not_treated_as_a_fresh_instance() {
   fs::write(&database, "corrupt database fixture").unwrap();
   for args in [
     vec!["server", "start"],
-    vec!["server", "start", "--background"],
     vec!["server", "setup", "--email", "root@dopbase.com"],
   ] {
     failure(
@@ -515,20 +476,15 @@ async fn incorrect_key_during_setup_preserves_uninitialized_storage() {
       .unwrap(),
     "configured master key does not match",
   );
-  for background in [false, true] {
-    let mut cmd = command(directory.path());
-    cmd
-      .env("DOPBASE_ROOT_EMAIL", "root@dopbase.com")
-      .args(["server", "start", "--port", "0", "--master-key-file"])
-      .arg(&wrong_key);
-    if background {
-      cmd.arg("--background");
-    }
-    failure(
-      cmd.output().unwrap(),
-      "configured master key does not match",
-    );
-  }
+  let mut cmd = command(directory.path());
+  cmd
+    .env("DOPBASE_ROOT_EMAIL", "root@dopbase.com")
+    .args(["server", "start", "--port", "0", "--master-key-file"])
+    .arg(&wrong_key);
+  failure(
+    cmd.output().unwrap(),
+    "configured master key does not match",
+  );
   assert_eq!(fs::read(directory.path().join("master.key")).unwrap(), key);
   let db = DbClient::connect(&sqlite_url(&directory.path().join("dopbase.db")))
     .await
@@ -548,19 +504,14 @@ async fn only_explicit_setup_resumes_pending_factory_reset() {
   fs::create_dir(directory.path().join("backups")).unwrap();
   let backup = directory.path().join("backups/fixture.dop");
   fs::write(&backup, "old backup fixture").unwrap();
-  for background in [false, true] {
-    for email in ["", "replacement@dopbase.com"] {
-      let mut cmd = command(directory.path());
-      cmd
-        .env("DOPBASE_ROOT_EMAIL", email)
-        .args(["server", "start"]);
-      if background {
-        cmd.arg("--background");
-      }
-      failure(cmd.output().unwrap(), "factory reset was interrupted");
-      assert!(marker.exists());
-      assert!(backup.exists());
-    }
+  for email in ["", "replacement@dopbase.com"] {
+    let mut cmd = command(directory.path());
+    cmd
+      .env("DOPBASE_ROOT_EMAIL", email)
+      .args(["server", "start"]);
+    failure(cmd.output().unwrap(), "factory reset was interrupted");
+    assert!(marker.exists());
+    assert!(backup.exists());
   }
   assert!(marker.exists());
   assert!(backup.exists());

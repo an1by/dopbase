@@ -41,11 +41,14 @@ function presets(): SetupRow[] {
     environmentId: null,
   });
   return [
-    row("development", "Laptops and feature branches."),
-    row("staging", "A last check before release, set up like production."),
+    row("local", "Development, on laptops and feature branches."),
     row(
-      "production",
-      "Live traffic. While protected, only people granted on it and project managers can open it.",
+      "stag",
+      "Staging, a last check before release, set up like production.",
+    ),
+    row(
+      "prod",
+      "Production, live traffic. While protected, only people granted on it and project managers can open it.",
       true,
     ),
   ];
@@ -53,9 +56,8 @@ function presets(): SetupRow[] {
 
 /**
  * Project setup controller: the environments a project manager creates in
- * a project that has none. It starts from development, staging and
- * production (production protected), and Add another takes any name the
- * server accepts.
+ * a project that has none. It starts from local, stag and prod (prod
+ * protected), and Add another takes any name the server accepts.
  *
  * Create makes the ticked ones in list order, one request each, and a
  * protected one is protected by that same request, so it is never open to
@@ -92,7 +94,7 @@ export function useProjectSetupController(
     () =>
       rows.value.find((row) => row.selected)?.name ??
       rows.value[0]?.name ??
-      "development",
+      "local",
   );
 
   const submitLabel = computed(() => {

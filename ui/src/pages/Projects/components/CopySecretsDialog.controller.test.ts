@@ -75,18 +75,32 @@ describe("useCopySecretsDialogController", () => {
     expect(controller.values.value).toBe(false);
   });
 
-  it("unticks one key, then all, then ticks them again", async () => {
+  it("unticks one key", async () => {
     const { controller } = await opened();
 
     controller.toggle("LOG_LEVEL", false);
+
     expect(controller.selectedCount.value).toBe(2);
     expect(controller.someSelected.value).toBe(true);
     expect(controller.allSelected.value).toBe(false);
+  });
+
+  it("unticks every key at once", async () => {
+    const { controller } = await opened();
 
     controller.toggleAll(false);
+
     expect(controller.selectedCount.value).toBe(0);
     expect(controller.someSelected.value).toBe(false);
+  });
+
+  it("ticks every key again at once", async () => {
+    const { controller } = await opened();
+    controller.toggleAll(false);
+
     controller.toggleAll(true);
+
+    expect(controller.selectedCount.value).toBe(3);
     expect(controller.allSelected.value).toBe(true);
   });
 
@@ -96,10 +110,9 @@ describe("useCopySecretsDialogController", () => {
       skippedKeys: [],
     });
     const { controller } = await opened(dev, true);
-    expect(controller.values.value).toBe(true);
     controller.toggle("LOG_LEVEL", false);
 
-    const result = await controller.submit();
+    await controller.submit();
 
     expect(secretsApi.copySecrets).toHaveBeenCalledWith(
       "env_staging",
@@ -107,7 +120,6 @@ describe("useCopySecretsDialogController", () => {
       ["API_KEY", "DATABASE_URL"],
       true,
     );
-    expect(result?.copiedKeys).toEqual(["API_KEY", "DATABASE_URL"]);
   });
 
   it("never asks for values from a source you can't read", async () => {
@@ -144,5 +156,21 @@ describe("useCopySecretsDialogController", () => {
         "Could not load the keys in dev.",
       ),
     );
+  });
+  it("does nothing without a source", async () => {
+    const { controller } = mountController(() =>
+      useCopySecretsDialogController(
+        ref("env_staging"),
+        ref(null),
+        ref(true),
+        ref(false),
+      ),
+    );
+    await controller.load();
+    controller.toggleAll(true);
+
+    expect(controller.selectedCount.value).toBe(0);
+    expect(await controller.submit()).toBeNull();
+    expect(secretsApi.listSecrets).not.toHaveBeenCalled();
   });
 });

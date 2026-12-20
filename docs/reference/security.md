@@ -58,7 +58,7 @@ Authorized users may need to reveal or export a value. These operations should b
 
 ## Failed attempt limits
 
-Password sign-in allows 5 failed attempts per email in 15 minutes. The window starts at the first failure, and a correct password clears the count. Confirming your password for a sensitive action, changing it, and factory reset share one budget per account. The setup wizard allows 5 wrong setup tokens per client address in 15 minutes, and 50 from all addresses together, so one caller can't keep setup closed for everyone. Behind a reverse proxy, list the proxy in [trusted proxies](../self-hosting/operations.md#network-and-tls); otherwise every client arrives as the proxy and they share one budget. CLI login codes and single sign-on callbacks have budgets of their own.
+Password sign-in allows 5 failed attempts per email and client address in 5 minutes, and 50 for the email from all addresses together. Five wrong passwords from one address pause that address only, so someone who knows an email can't keep its owner from signing in somewhere else. IPv6 clients share a budget across their /64. The window starts at the first failure, and a correct password clears the count. A paused sign-in answers `429` with a `Retry-After` header. Confirming your password for a sensitive action, changing it, and factory reset share one budget per account. The setup wizard allows 5 wrong setup tokens per client address in 5 minutes, and 50 from all addresses together, so one caller can't keep setup closed for everyone. Behind a reverse proxy, list the proxy in [trusted proxies](../self-hosting/operations.md#network-and-tls); otherwise every client arrives as the proxy and they share one budget. CLI login codes and single sign-on callbacks have budgets of their own.
 
 Each attempt holds its place in the budget before the password is checked, so sending many attempts at once doesn't get more than 5 through. Launch passcodes from `dopbase admin passcode` have their own budget per email and client address, and tries with no live passcode count against the address. IPv6 clients share that budget across their /64.
 
@@ -82,10 +82,13 @@ Existing sessions require confirmation on every invocation, a login
 completed during the command counts as confirmation. Plaintext export follows
 that confirmation.
 
-The server also holds CLI sessions to a recent sign-in for the actions that
-hand out or replace everything: downloading the master key and restoring a
-backup. A CLI token on its own isn't enough; `dopbase restore` asks you to
-confirm your password first.
+`dopbase restore` asks you to confirm your password on every run too. With a
+[re-authentication interval](/self-hosting/operations#re-authentication-interval)
+set, the server also holds CLI sessions to a recent sign-in for the actions
+that hand out or replace everything: downloading the master key and restoring
+a backup, so a CLI token on its own isn't enough to call them through the API.
+The interval is off by default, so set it on any server where a stolen CLI
+token is a concern.
 
 Its protected editor profiles disable user and project configuration, plugins,
 language servers, persistent history, backups, and swap files where applicable.

@@ -5,14 +5,14 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<ProjectResponse>, sqlx::Error
     .fetch_all(pool)
     .await
 }
-pub async fn find(
-  pool: &SqlitePool,
+pub async fn find<'e>(
+  executor: impl sqlx::SqliteExecutor<'e>,
   reference: &str,
 ) -> Result<Option<ProjectResponse>, sqlx::Error> {
   sqlx::query_as("SELECT id,name,created_at,updated_at FROM projects WHERE id=$1 OR name=$2")
     .bind(reference)
     .bind(reference)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
 }
 pub async fn insert(

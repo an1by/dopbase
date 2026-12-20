@@ -80,6 +80,21 @@
   --text-xs--line-height: 1.55;
   --text-sm: 0.875rem;
   --text-sm--line-height: 1.55;
+
+  /* A loading switch's dots: each grows and brightens in turn. */
+  --animate-dot-wave: dot-wave 1s ease-in-out infinite;
+  @keyframes dot-wave {
+    0%,
+    60%,
+    100% {
+      opacity: 0.3;
+      transform: scale(0.85);
+    }
+    30% {
+      opacity: 1;
+      transform: scale(1.1);
+    }
+  }
 }
 
 /*

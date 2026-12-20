@@ -32,9 +32,13 @@ pub(crate) async fn execute(
     bail!("Invalid backup file: must have a .dop extension");
   }
 
+  // Setup mode takes the backup, its master key and the setup token with
+  // no login, so this path never reaches the trust check that signing in
+  // runs.
+  crate::cli::trust::ensure(server)?;
   command_client::ensure_server_is_connected(server, "restore").await?;
 
-  let master_key_bytes = if let Some(k) = key_input {
+  let master_key = if let Some(k) = key_input {
     let p = Path::new(&k);
     let raw = if p.exists() {
       std::fs::read(p)
@@ -92,7 +96,7 @@ pub(crate) async fn execute(
         api::bootstrap::RESTORE,
         file_name,
         bytes,
-        master_key_bytes,
+        master_key.as_ref().map(|key| key.as_bytes().to_vec()),
         setup_token,
       )
       .await?;
@@ -125,7 +129,7 @@ pub(crate) async fn execute(
         api::backups::UPLOAD,
         file_name,
         bytes,
-        master_key_bytes.clone(),
+        master_key.as_ref().map(|key| key.as_bytes().to_vec()),
       )
       .await?;
     let key = upload_res
@@ -137,11 +141,11 @@ pub(crate) async fn execute(
       output::print_progress(3, 3, "Restoring database tables and running migrations...");
     }
     let restore_url = api::backups::restore(key);
-    let restore_body = master_key_bytes
+    let restore_body = master_key
       .as_ref()
-      .map(|k| serde_json::json!({ "master_key": hex::encode(k) }));
+      .map(|k| serde_json::json!({ "master_key": hex::encode(k.as_bytes()) }));
     let restore_res = auth_client
-      .request(Method::POST, &restore_url, restore_body)
+      .request_transfer(Method::POST, &restore_url, restore_body)
       .await?;
 
     if json_output {

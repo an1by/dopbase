@@ -260,6 +260,11 @@ async fn retention_archives_expired_records_and_the_chain_still_verifies() {
   assert_eq!(lines[4]["seq"], 5);
   assert!(lines[0]["recordHash"].is_string(), "{:?}", lines[0]);
   assert!(lines[0]["metadata"].is_object());
+  // Compact JSON with sorted keys, as earlier releases wrote it, so the
+  // text is the same byte for byte.
+  for (text, value) in archived.lines().zip(&lines) {
+    assert_eq!(text, value.to_string());
+  }
 
   // The surviving records verify from the anchor the pruning left behind.
   let report = verify(&db).await;
@@ -272,7 +277,9 @@ async fn retention_archives_expired_records_and_the_chain_still_verifies() {
       .fetch_one(db.pool())
       .await
       .unwrap();
-  let pruned: serde_json::Value = serde_json::from_str(&pruned).unwrap();
+  let stored = pruned;
+  let pruned: serde_json::Value = serde_json::from_str(&stored).unwrap();
+  assert_eq!(stored, pruned.to_string());
   assert_eq!(pruned["fromSeq"], 1);
   assert_eq!(pruned["throughSeq"], 5);
   assert_eq!(pruned["records"], 5);
@@ -401,6 +408,111 @@ async fn a_forged_pruning_anchor_fails_verification() {
     "{}",
     chain_break.reason
   );
+}
+
+#[tokio::test]
+async fn retention_removes_a_large_backlog_in_bounded_passes() {
+  let (directory, db) = database().await;
+  for index in 0..5 {
+    record_at(
+      &db,
+      &format!("aud_old_{index}"),
+      "secret.updated",
+      "2000-01-01T00:00:00+00:00",
+    )
+    .await;
+  }
+  let archive = directory.path().join("archive");
+  let retention = Retention::new(archive.clone(), 30).with_batch(2);
+  assert_eq!(
+    audit_chain::apply_retention(db.pool(), &retention)
+      .await
+      .unwrap(),
+    5
+  );
+
+  // Passes of 2, 2 and 1, each with its own file and record.
+  let mut files: Vec<String> = std::fs::read_dir(&archive)
+    .unwrap()
+    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+    .collect();
+  files.sort();
+  assert_eq!(files.len(), 3, "{files:?}");
+  let passes: i64 =
+    sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'audit.pruned'")
+      .fetch_one(db.pool())
+      .await
+      .unwrap();
+  assert_eq!(passes, 3);
+  let old: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE id LIKE 'aud_old_%'")
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+  assert_eq!(old, 0);
+  let report = verify(&db).await;
+  assert!(report.ok, "chain broke: {:?}", report.broken);
+}
+
+#[tokio::test]
+async fn pruning_records_from_earlier_releases_still_vouch_for_the_anchor() {
+  let (_directory, db) = database().await;
+  for index in 0..4 {
+    record(&db, &format!("aud_{index}"), "secret.updated").await;
+  }
+  let hash: String = sqlx::query_scalar("SELECT record_hash FROM audit_events WHERE seq=2")
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+  sqlx::query("DELETE FROM audit_events WHERE seq <= 2")
+    .execute(db.pool())
+    .await
+    .unwrap();
+  sqlx::query(
+    "INSERT INTO audit_chain_anchor(id,pruned_seq,pruned_hash,pruned_at) VALUES('chain',2,?,?)",
+  )
+  .bind(&hash)
+  .bind(chrono::Utc::now().to_rfc3339())
+  .execute(db.pool())
+  .await
+  .unwrap();
+  let pruned = |id: &'static str, metadata: String| {
+    let db = &db;
+    async move {
+      let mut transaction = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+      audit_chain::append(
+        &mut transaction,
+        &AuditEntry {
+          action: "audit.pruned",
+          actor_type: "system",
+          metadata: &metadata,
+          ..entry(id, &chrono::Utc::now().to_rfc3339())
+        },
+      )
+      .await
+      .unwrap();
+      transaction.commit().await.unwrap();
+    }
+  };
+
+  // Only the two fields the check reads, with none of today's others.
+  pruned(
+    "aud_pruned_old",
+    json!({"throughSeq": 2, "throughHash": hash}).to_string(),
+  )
+  .await;
+  let report = verify(&db).await;
+  assert!(report.ok, "chain broke: {:?}", report.broken);
+
+  // A 0.1.x pass that removed only unchained records wrote nulls. Placed
+  // after a good record, it is skipped and the good one still vouches.
+  pruned(
+    "aud_pruned_null",
+    json!({"archive": null, "fromSeq": null, "records": 0, "throughHash": null, "throughSeq": null})
+      .to_string(),
+  )
+  .await;
+  let report = verify(&db).await;
+  assert!(report.ok, "chain broke: {:?}", report.broken);
 }
 
 #[tokio::test]
@@ -604,4 +716,23 @@ async fn spawned_retention_prunes_on_its_timer_and_not_before() {
   let report = verify(&db).await;
   assert!(report.ok, "chain broke: {:?}", report.broken);
   assert_eq!(report.pruned_seq, Some(1));
+}
+
+#[tokio::test]
+async fn a_retention_run_with_no_window_ends_after_the_records_it_found() {
+  let (directory, db) = database().await;
+  for index in 0..3 {
+    record(&db, &format!("aud_{index}"), "secret.updated").await;
+  }
+  // Single-record passes and a zero-day window: each pass appends an
+  // `audit.pruned` record that is already as old as the window allows.
+  let retention = Retention::new(directory.path().join("archive"), 0).with_batch(1);
+  let run = audit_chain::apply_retention(db.pool(), &retention);
+  let removed = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+    .await
+    .expect("the run ends")
+    .unwrap();
+  assert!(removed >= 3, "{removed}");
+  let report = verify(&db).await;
+  assert!(report.ok, "chain broke: {:?}", report.broken);
 }

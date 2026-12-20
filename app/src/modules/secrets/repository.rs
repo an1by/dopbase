@@ -1,50 +1,88 @@
-use super::model::SecretMetadata;
+use super::model::{FileEncoding, SecretFile, SecretMetadata};
 use crate::services::crypto::EncryptedValue;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 /// A secret's current value lives in its newest version row; `secrets`
 /// only points at it.
-const CURRENT: &str = "SELECT s.key, s.current_version AS version, v.ciphertext, v.value_nonce, v.wrapped_key, v.key_nonce, s.created_at, s.updated_at \
+const CURRENT: &str = "SELECT s.key, s.current_version AS version, v.ciphertext, v.value_nonce, v.wrapped_key, v.key_nonce, s.created_at, s.updated_at, v.file_name, v.file_encoding, v.file_size \
   FROM secrets s JOIN secret_versions v ON v.environment_id = s.environment_id AND v.key = s.key AND v.version = s.current_version";
+/// The file columns of a version row. A version is a file when all three
+/// are set.
+#[derive(sqlx::FromRow)]
+pub struct FileColumns {
+  pub file_name: Option<String>,
+  pub file_encoding: Option<String>,
+  pub file_size: Option<i64>,
+}
+impl FileColumns {
+  pub fn is_file(&self) -> bool {
+    self.file_name.is_some() && self.file_encoding.is_some() && self.file_size.is_some()
+  }
+  pub fn file(&self) -> Option<SecretFile> {
+    Some(SecretFile {
+      name: self.file_name.clone()?,
+      encoding: FileEncoding::parse(self.file_encoding.as_deref()?)?,
+      size: self.file_size?,
+    })
+  }
+}
 #[derive(sqlx::FromRow)]
 pub struct SecretRow {
   pub key: String,
   pub version: i64,
-  pub ciphertext: Vec<u8>,
-  pub value_nonce: Vec<u8>,
-  pub wrapped_key: Vec<u8>,
-  pub key_nonce: Vec<u8>,
+  /// The four value columns, kept together so `decrypt` can borrow them.
+  #[sqlx(flatten)]
+  pub encrypted: EncryptedValue,
   pub created_at: String,
   pub updated_at: String,
+  #[sqlx(flatten)]
+  pub file: FileColumns,
 }
 impl SecretRow {
-  pub fn encrypted(&self) -> EncryptedValue {
-    EncryptedValue {
-      ciphertext: self.ciphertext.clone(),
-      value_nonce: self.value_nonce.clone(),
-      wrapped_key: self.wrapped_key.clone(),
-      key_nonce: self.key_nonce.clone(),
-    }
-  }
   pub fn metadata(&self) -> SecretMetadata {
     SecretMetadata {
       key: self.key.clone(),
       version: self.version,
       created_at: self.created_at.clone(),
       updated_at: self.updated_at.clone(),
+      file: self.file.file(),
     }
   }
+}
+/// A listing row: metadata and the file tag, with no ciphertext.
+#[derive(sqlx::FromRow)]
+struct MetadataRow {
+  key: String,
+  version: i64,
+  created_at: String,
+  updated_at: String,
+  #[sqlx(flatten)]
+  file: FileColumns,
 }
 pub async fn list(
   pool: &SqlitePool,
   environment_id: &str,
 ) -> Result<Vec<SecretMetadata>, sqlx::Error> {
-  sqlx::query_as(
-    "SELECT key, current_version AS version, created_at, updated_at FROM secrets WHERE environment_id = $1 ORDER BY key",
+  let rows: Vec<MetadataRow> = sqlx::query_as(
+    "SELECT s.key, s.current_version AS version, s.created_at, s.updated_at, v.file_name, v.file_encoding, v.file_size \
+     FROM secrets s JOIN secret_versions v ON v.environment_id = s.environment_id AND v.key = s.key AND v.version = s.current_version \
+     WHERE s.environment_id = $1 ORDER BY s.key",
   )
   .bind(environment_id)
   .fetch_all(pool)
-  .await
+  .await?;
+  Ok(
+    rows
+      .into_iter()
+      .map(|row| SecretMetadata {
+        file: row.file.file(),
+        key: row.key,
+        version: row.version,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+      })
+      .collect(),
+  )
 }
 pub async fn rows<'e>(
   executor: impl sqlx::SqliteExecutor<'e>,
@@ -189,6 +227,8 @@ pub struct NewVersion<'a> {
   pub now: &'a str,
   pub change: ChangeType,
   pub source_version: Option<i64>,
+  /// The file this version was stored from, if any.
+  pub file: Option<&'a SecretFile>,
   pub actor: VersionActor<'a>,
   /// How many of the newest versions keep their ciphertext.
   pub keep: u32,
@@ -221,7 +261,7 @@ pub async fn write_version(
     .bind(new.now)
     .execute(&mut *tx)
     .await?;
-  sqlx::query("INSERT INTO secret_versions(environment_id,key,version,ciphertext,value_nonce,wrapped_key,key_nonce,change_type,source_version,actor_type,actor_id,actor_label,created_at)VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
+  sqlx::query("INSERT INTO secret_versions(environment_id,key,version,ciphertext,value_nonce,wrapped_key,key_nonce,change_type,source_version,actor_type,actor_id,actor_label,created_at,file_name,file_encoding,file_size)VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)")
     .bind(new.environment_id)
     .bind(new.key)
     .bind(new.version)
@@ -235,6 +275,9 @@ pub async fn write_version(
     .bind(new.actor.actor_id)
     .bind(new.actor.actor_label)
     .bind(new.now)
+    .bind(new.file.map(|file| file.name.as_str()))
+    .bind(new.file.map(|file| file.encoding.as_str()))
+    .bind(new.file.map(|file| file.size))
     .execute(&mut *tx)
     .await?;
   sqlx::query("UPDATE secret_versions SET ciphertext=NULL,value_nonce=NULL,wrapped_key=NULL,key_nonce=NULL,expired_at=$1 WHERE environment_id=$2 AND key=$3 AND expired_at IS NULL AND version NOT IN (SELECT version FROM secret_versions WHERE environment_id=$4 AND key=$5 ORDER BY version DESC LIMIT $6)")
@@ -258,6 +301,8 @@ pub struct VersionRow {
   pub actor_label: Option<String>,
   pub created_at: String,
   pub expired_at: Option<String>,
+  #[sqlx(flatten)]
+  pub file: FileColumns,
 }
 /// Version metadata, newest first, strictly older than `before` when set.
 pub async fn list_versions(
@@ -267,7 +312,7 @@ pub async fn list_versions(
   before: Option<i64>,
   limit: u32,
 ) -> Result<Vec<VersionRow>, sqlx::Error> {
-  sqlx::query_as("SELECT version,change_type,source_version,actor_type,actor_label,created_at,expired_at FROM secret_versions WHERE environment_id=$1 AND key=$2 AND ($3 IS NULL OR version<$4) ORDER BY version DESC LIMIT $5")
+  sqlx::query_as("SELECT version,change_type,source_version,actor_type,actor_label,created_at,expired_at,file_name,file_encoding,file_size FROM secret_versions WHERE environment_id=$1 AND key=$2 AND ($3 IS NULL OR version<$4) ORDER BY version DESC LIMIT $5")
     .bind(environment_id)
     .bind(key)
     .bind(before)
@@ -276,23 +321,49 @@ pub async fn list_versions(
     .fetch_all(pool)
     .await
 }
-#[derive(sqlx::FromRow)]
 pub struct StoredVersion {
   pub version: i64,
-  pub ciphertext: Option<Vec<u8>>,
-  pub value_nonce: Option<Vec<u8>>,
-  pub wrapped_key: Option<Vec<u8>>,
-  pub key_nonce: Option<Vec<u8>>,
+  /// `None` once retention expired the value.
+  pub encrypted: Option<EncryptedValue>,
+  pub file: FileColumns,
 }
-impl StoredVersion {
-  /// The encrypted value, or `None` once retention expired it.
-  pub fn encrypted(&self) -> Option<EncryptedValue> {
-    Some(EncryptedValue {
-      ciphertext: self.ciphertext.clone()?,
-      value_nonce: self.value_nonce.clone()?,
-      wrapped_key: self.wrapped_key.clone()?,
-      key_nonce: self.key_nonce.clone()?,
-    })
+/// A version row as stored. Retention sets the four value columns to NULL
+/// together.
+#[derive(sqlx::FromRow)]
+struct StoredVersionRow {
+  version: i64,
+  ciphertext: Option<Vec<u8>>,
+  value_nonce: Option<Vec<u8>>,
+  wrapped_key: Option<Vec<u8>>,
+  key_nonce: Option<Vec<u8>>,
+  #[sqlx(flatten)]
+  file: FileColumns,
+}
+impl From<StoredVersionRow> for StoredVersion {
+  fn from(row: StoredVersionRow) -> Self {
+    let encrypted = match (
+      row.ciphertext,
+      row.value_nonce,
+      row.wrapped_key,
+      row.key_nonce,
+    ) {
+      (Some(ciphertext), Some(value_nonce), Some(wrapped_key), Some(key_nonce)) => {
+        Some(EncryptedValue {
+          ciphertext,
+          value_nonce,
+          wrapped_key,
+          key_nonce,
+        })
+      }
+      // A row missing any of the four cannot be decrypted, so it reads as
+      // expired.
+      _ => None,
+    };
+    Self {
+      version: row.version,
+      encrypted,
+      file: row.file,
+    }
   }
 }
 pub async fn find_version(
@@ -301,10 +372,11 @@ pub async fn find_version(
   key: &str,
   version: i64,
 ) -> Result<Option<StoredVersion>, sqlx::Error> {
-  sqlx::query_as("SELECT version,ciphertext,value_nonce,wrapped_key,key_nonce FROM secret_versions WHERE environment_id=$1 AND key=$2 AND version=$3")
+  let row: Option<StoredVersionRow> = sqlx::query_as("SELECT version,ciphertext,value_nonce,wrapped_key,key_nonce,file_name,file_encoding,file_size FROM secret_versions WHERE environment_id=$1 AND key=$2 AND version=$3")
     .bind(environment_id)
     .bind(key)
     .bind(version)
     .fetch_optional(conn)
-    .await
+    .await?;
+  Ok(row.map(StoredVersion::from))
 }

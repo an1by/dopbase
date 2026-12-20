@@ -41,13 +41,13 @@ pub async fn provider_by_id(
 
 /// The enabled provider's button label, `require_sso`, and
 /// `hide_password_form`.
-pub async fn enabled_policy(
-  pool: &SqlitePool
+pub async fn enabled_policy<'e>(
+  executor: impl sqlx::SqliteExecutor<'e>
 ) -> Result<Option<(String, bool, bool)>, sqlx::Error> {
   sqlx::query_as(
     "SELECT display_name,require_sso,hide_password_form FROM sso_providers WHERE enabled=1 LIMIT 1",
   )
-  .fetch_optional(pool)
+  .fetch_optional(executor)
   .await
 }
 
@@ -374,14 +374,13 @@ pub async fn delete_expired_flows(
   Ok(())
 }
 
-/// Sign-ins in progress overall and from `client_ip`.
-pub async fn pending_flows(
-  conn: &mut SqliteConnection,
-  client_ip: Option<&str>,
-) -> Result<(i64, i64), sqlx::Error> {
-  sqlx::query_as("SELECT COUNT(*), COALESCE(SUM(CASE WHEN client_ip = $1 OR (client_ip IS NULL AND $1 IS NULL) THEN 1 ELSE 0 END), 0) FROM sso_flows")
-    .bind(client_ip)
-    .fetch_one(conn)
+/// The client address of every sign-in in progress. The caller counts
+/// them by rate-limit bucket; the pending cap bounds how many there are.
+pub async fn pending_flow_clients(
+  conn: &mut SqliteConnection
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+  sqlx::query_scalar("SELECT client_ip FROM sso_flows")
+    .fetch_all(conn)
     .await
 }
 

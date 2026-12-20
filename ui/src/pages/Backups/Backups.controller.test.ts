@@ -52,28 +52,37 @@ describe("useBackupsController", () => {
     expect(c.loadError.value).toBe("Could not load the list of backups.");
   });
 
-  it("creates a backup and updates the list", async () => {
-    const created = {
-      key: "custom_name.dop",
-      size: 2048,
-      createdAt: "2026-09-05T10:05:00Z",
-    };
+  const created = {
+    key: "custom_name.dop",
+    size: 2048,
+    createdAt: "2026-09-05T10:05:00Z",
+  };
+
+  it("creates a backup and puts it above the others", async () => {
     vi.mocked(backupsApi.createBackup).mockResolvedValueOnce(created);
 
-    const c = await mounted();
+    const c = await mounted([sampleBackup]);
     c.openCreateModal();
     c.customName.value = "custom_name";
 
     await c.submitCreate();
 
     expect(backupsApi.createBackup).toHaveBeenCalledWith("custom_name");
-    expect(c.backups.value[0]).toEqual(created);
+    expect(c.backups.value).toEqual([created, sampleBackup]);
     expect(c.createModalOpen.value).toBe(false);
     expect(c.actionMessage.value?.tone).toBe("ok");
+  });
 
-    // Coming back shows it at once, with no new request.
+  it("shows a new backup on return without a request", async () => {
+    vi.mocked(backupsApi.createBackup).mockResolvedValueOnce(created);
+    const c = await mounted([sampleBackup]);
+    c.openCreateModal();
+    c.customName.value = "custom_name";
+    await c.submitCreate();
+
     const again = mountController(useBackupsController).controller;
-    expect(again.backups.value[0]).toEqual(created);
+
+    expect(again.backups.value).toEqual([created, sampleBackup]);
     expect(backupsApi.fetchBackups).toHaveBeenCalledTimes(1);
   });
 
@@ -113,7 +122,7 @@ describe("useBackupsController", () => {
       };
       vi.mocked(backupsApi.uploadBackup).mockResolvedValueOnce(uploaded);
 
-      const c = await mounted();
+      const c = await mounted([sampleBackup]);
       c.openUploadModal();
       const fakeFile = new File(["test"], "uploaded.dop");
       const fakeKey = new File(["key-data"], "master.key");
@@ -126,20 +135,13 @@ describe("useBackupsController", () => {
         fakeFile,
         ...(withKey ? [fakeKey] : []),
       );
-      expect(c.backups.value[0]).toEqual(uploaded);
+      expect(c.backups.value).toEqual([uploaded, sampleBackup]);
       expect(c.uploadModalOpen.value).toBe(false);
       expect(c.actionMessage.value?.tone).toBe("ok");
     },
   );
 
-  it.each([
-    { label: "without a master key", keyHex: undefined },
-    {
-      label: "with an explicit hex master key",
-      keyHex:
-        "  0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  ",
-    },
-  ])("restores a backup $label and triggers a refresh", async ({ keyHex }) => {
+  it("restores a backup and reads everything again", async () => {
     vi.mocked(backupsApi.restoreBackup).mockResolvedValueOnce();
     vi.mocked(backupsApi.fetchBackups).mockResolvedValueOnce([sampleBackup]);
     // Another screen's data, which the restore replaced too.
@@ -150,17 +152,13 @@ describe("useBackupsController", () => {
 
     const c = await mounted();
     c.openRestoreDialog(sampleBackup);
-    if (keyHex !== undefined) c.restoreKeyHex.value = keyHex;
 
     await c.submitRestore();
 
-    expect(backupsApi.restoreBackup).toHaveBeenCalledWith(
-      sampleBackup.key,
-      ...(keyHex === undefined ? [] : [keyHex.trim()]),
-    );
+    expect(backupsApi.restoreBackup).toHaveBeenCalledWith(sampleBackup.key);
     expect(c.restoreTarget.value).toBeNull();
     expect(c.actionMessage.value?.tone).toBe("ok");
-    expect(backupsApi.fetchBackups).toHaveBeenCalled();
+    expect(backupsApi.fetchBackups).toHaveBeenCalledTimes(2);
     expect(listProjects).toHaveBeenCalledTimes(2);
   });
 
@@ -245,5 +243,111 @@ describe("useBackupsController", () => {
       tone: "ok",
     });
     expect(c.downloadingMasterKey.value).toBe(false);
+  });
+
+  describe("guards", () => {
+    type Controller = Awaited<ReturnType<typeof mounted>>;
+    it.each<[string, (c: Controller) => boolean]>([
+      [
+        "Create backup",
+        (c) => {
+          c.openCreateModal();
+          c.creating.value = true;
+          c.closeCreateModal();
+          return c.createModalOpen.value;
+        },
+      ],
+      [
+        "Upload backup",
+        (c) => {
+          c.openUploadModal();
+          c.uploading.value = true;
+          c.closeUploadModal();
+          return c.uploadModalOpen.value;
+        },
+      ],
+      [
+        "the restore dialog",
+        (c) => {
+          c.openRestoreDialog(sampleBackup);
+          c.restoring.value = true;
+          c.closeRestoreDialog();
+          return c.restoreTarget.value?.key === sampleBackup.key;
+        },
+      ],
+      [
+        "the delete dialog",
+        (c) => {
+          c.openDeleteDialog(sampleBackup);
+          c.deleting.value = true;
+          c.closeDeleteDialog();
+          return c.deleteTarget.value?.key === sampleBackup.key;
+        },
+      ],
+    ])("keeps %s open while its request runs", async (_, closeWhileBusy) => {
+      const c = await mounted();
+      expect(closeWhileBusy(c)).toBe(true);
+    });
+
+    it("does nothing on restore without a target", async () => {
+      const c = await mounted();
+
+      await c.submitRestore();
+
+      expect(backupsApi.restoreBackup).not.toHaveBeenCalled();
+      expect(c.restoreError.value).toBeNull();
+    });
+
+    it("does nothing on delete without a target", async () => {
+      const c = await mounted();
+
+      await c.submitDelete();
+
+      expect(backupsApi.deleteBackup).not.toHaveBeenCalled();
+      expect(c.deleteError.value).toBeNull();
+    });
+
+    it("keeps the pasted key when the key file is cleared", async () => {
+      const c = await mounted();
+      c.keyHex.value = "abc";
+
+      c.onKeyFileSelected(null);
+
+      expect(c.selectedKeyFile.value).toBeNull();
+      expect(c.keyHex.value).toBe("abc");
+    });
+
+    it("says nothing when the master key confirmation is cancelled", async () => {
+      vi.mocked(backupsApi.downloadMasterKeyBlob).mockRejectedValueOnce(
+        new DOMException("cancelled", "AbortError"),
+      );
+
+      const c = await mounted();
+      await c.triggerDownloadMasterKey();
+
+      expect(c.actionMessage.value).toBeNull();
+      expect(c.downloadingMasterKey.value).toBe(false);
+    });
+
+    it("reports a failed master key download", async () => {
+      vi.mocked(backupsApi.downloadMasterKeyBlob).mockRejectedValueOnce("boom");
+
+      const c = await mounted();
+      await c.triggerDownloadMasterKey();
+
+      expect(c.actionMessage.value).toEqual({
+        text: "Could not download the master key.",
+        tone: "crit",
+      });
+    });
+
+    it("loads the list again on request", async () => {
+      const c = await mounted();
+      vi.mocked(backupsApi.fetchBackups).mockResolvedValueOnce([sampleBackup]);
+
+      await c.load();
+
+      expect(c.backups.value).toEqual([sampleBackup]);
+    });
   });
 });

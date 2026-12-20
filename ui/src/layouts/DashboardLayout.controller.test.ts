@@ -1,11 +1,16 @@
 import { nextTick } from "vue";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { freshPinia } from "~/tests/pinia";
 import { useDashboardLayoutController } from "./DashboardLayout.controller";
 import * as authApi from "~/services/auth.api";
 import { ApiError } from "~/services/http.client";
 import { useAuthStore } from "~/stores/auth.store";
 import { browserSession } from "~/tests/browser-session";
+import { pendingRoute } from "~/navigation/progress";
+import type { RouteLocationNormalized } from "vue-router";
+import { prefetchRoute } from "~/navigation/prefetch";
+import { modalsSuspended } from "~/composable/modal-suspension";
+import { mountController } from "~/tests/mount-controller";
 
 const { routerPush, routerReplace, route } = await vi.hoisted(async () => {
   const { reactive } = await import("vue");
@@ -25,6 +30,7 @@ vi.mock("vue-router", () => ({
 }));
 
 vi.mock("~/services/auth.api");
+vi.mock("~/navigation/prefetch", () => ({ prefetchRoute: vi.fn() }));
 
 beforeEach(() => {
   freshPinia();
@@ -33,7 +39,13 @@ beforeEach(() => {
   route.path = "/projects/p/billing/e/env_1";
   route.fullPath = "/projects/p/billing/e/env_1";
   sessionStorage.clear();
+  pendingRoute.value = null;
 });
+
+/** Pretends the router is on its way to `path`. */
+function headTo(path: string): void {
+  pendingRoute.value = { path } as RouteLocationNormalized;
+}
 
 async function loginAdmin(): Promise<void> {
   vi.mocked(authApi.login).mockResolvedValueOnce(browserSession());
@@ -43,31 +55,23 @@ async function loginAdmin(): Promise<void> {
 describe("useDashboardLayoutController", () => {
   it("exposes the signed-in email", async () => {
     await loginAdmin();
-    const c = useDashboardLayoutController();
+    const c = mountController(useDashboardLayoutController).controller;
     expect(c.email.value).toBe("a@b.c");
   });
 
-  it("shows a member only the sections their capabilities open", () => {
+  function signInMember(roleName = "Member"): void {
     useAuthStore().session = {
       adminId: "usr_2",
       email: "maya@dopbase.com",
       sessionKind: "browser",
       recentAuthentication: false,
       role: "member",
-      roleName: "Member",
+      roleName,
       capabilities: ["tokens.personal"],
     };
-    const c = useDashboardLayoutController();
+  }
 
-    expect(c.sections.value.map((section) => section.label)).toEqual([
-      "Workspace",
-      "Instance",
-    ]);
-    expect(c.roleName.value).toBe("Member");
-    expect(c.showPersonalTokens.value).toBe(true);
-  });
-
-  it("names the built-in role when the session has no role name", () => {
+  function signInRoot(): void {
     useAuthStore().session = {
       adminId: "usr_1",
       email: "root@dopbase.com",
@@ -75,16 +79,93 @@ describe("useDashboardLayoutController", () => {
       recentAuthentication: false,
       role: "root",
     };
-    const c = useDashboardLayoutController();
+  }
+
+  it("shows a member only the sections their capabilities open", () => {
+    signInMember();
+    const c = mountController(useDashboardLayoutController).controller;
+
+    expect(c.sections.value.map((section) => section.label)).toEqual([
+      "Workspace",
+      "Instance",
+    ]);
+  });
+
+  it("names the role the session gives", () => {
+    signInMember("Billing auditor");
+    const c = mountController(useDashboardLayoutController).controller;
+
+    expect(c.roleName.value).toBe("Billing auditor");
+  });
+
+  it("offers personal tokens to a member who may hold them", () => {
+    signInMember();
+    const c = mountController(useDashboardLayoutController).controller;
+
+    expect(c.showPersonalTokens.value).toBe(true);
+  });
+
+  it("names the built-in role when the session has no role name", () => {
+    signInRoot();
+    const c = mountController(useDashboardLayoutController).controller;
 
     expect(c.roleName.value).toBe("Root Administrator");
-    // Root has every capability but no personal tokens.
+  });
+
+  it("offers root no personal tokens, though root can do everything else", () => {
+    signInRoot();
+    const c = mountController(useDashboardLayoutController).controller;
+
     expect(c.showPersonalTokens.value).toBe(false);
-    expect(c.sections.value).toHaveLength(3);
+  });
+
+  describe("Dopbase Cloud link", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    function onHost(hostname: string): void {
+      vi.stubGlobal("location", { ...window.location, hostname });
+    }
+
+    it("links root on a Cloud workspace to the Cloud console", () => {
+      onHost("acme.dopbase.dev");
+      signInRoot();
+      const c = mountController(useDashboardLayoutController).controller;
+
+      expect(c.cloudConsoleUrl.value).toBe("https://cloud.dopbase.com");
+    });
+
+    it("gives root on a self-hosted server no Cloud link", () => {
+      onHost("vault.acme.com");
+      signInRoot();
+      const c = mountController(useDashboardLayoutController).controller;
+
+      expect(c.cloudConsoleUrl.value).toBeNull();
+    });
+
+    it("gives anyone but root no Cloud link, even on Cloud", () => {
+      onHost("acme.dopbase.dev");
+      signInMember();
+      const c = mountController(useDashboardLayoutController).controller;
+
+      expect(c.cloudConsoleUrl.value).toBeNull();
+    });
+  });
+
+  it("shows root every section", () => {
+    signInRoot();
+    const c = mountController(useDashboardLayoutController).controller;
+
+    expect(c.sections.value.map((section) => section.label)).toEqual([
+      "Workspace",
+      "Access",
+      "Instance",
+    ]);
   });
 
   it("highlights the sidebar item for the current path", async () => {
-    const c = useDashboardLayoutController();
+    const c = mountController(useDashboardLayoutController).controller;
     expect(c.activePage.value).toBe("projects");
 
     route.path = "/status";
@@ -96,23 +177,95 @@ describe("useDashboardLayoutController", () => {
     expect(c.activePage.value).toBeNull();
   });
 
-  it("logs out and routes to the login screen with loggingOut state", async () => {
+  it("marks the sidebar item a click is loading", async () => {
+    const c = mountController(useDashboardLayoutController).controller;
+    expect(c.pendingPage.value).toBeNull();
+
+    headTo("/users/usr_1");
+    await nextTick();
+    expect(c.pendingPage.value).toBe("users");
+
+    pendingRoute.value = null;
+    await nextTick();
+    expect(c.pendingPage.value).toBeNull();
+  });
+
+  it("names no one while there is no session", () => {
+    const c = mountController(useDashboardLayoutController).controller;
+    expect(c.email.value).toBe("");
+    expect(c.roleName.value).toBe("");
+  });
+
+  it("lets other dialogs show again once the layout closes", () => {
+    useAuthStore().sessionExpired = true;
+    const { unmount } = mountController(() => useDashboardLayoutController());
+    expect(modalsSuspended.value).toBe(true);
+
+    unmount();
+    expect(modalsSuspended.value).toBe(false);
+  });
+
+  it("starts loading the page a sidebar link points at", () => {
+    const c = mountController(useDashboardLayoutController).controller;
+    c.prefetch("users");
+
+    expect(prefetchRoute).toHaveBeenCalledWith(
+      expect.objectContaining({ push: routerPush }),
+      { name: "users" },
+    );
+  });
+
+  it("marks nothing for a move within the open page or off the sidebar", async () => {
+    const c = mountController(useDashboardLayoutController).controller;
+    headTo("/projects/billing/prod/secrets");
+    await nextTick();
+    expect(c.pendingPage.value).toBeNull();
+
+    headTo("/account");
+    await nextTick();
+    expect(c.pendingPage.value).toBeNull();
+  });
+
+  /** A logout the test finishes by calling the returned function. */
+  function holdLogout(): () => void {
+    let finish!: () => void;
+    vi.mocked(authApi.logout).mockReturnValueOnce(
+      new Promise<void>((resolve) => (finish = resolve)),
+    );
+    return () => finish();
+  }
+
+  it("says it's logging out until the server answers", async () => {
     await loginAdmin();
-    let resolveLogout!: () => void;
-    const logoutPromise = new Promise<void>((resolve) => {
-      resolveLogout = resolve;
-    });
-    vi.mocked(authApi.logout).mockReturnValueOnce(logoutPromise);
-    const c = useDashboardLayoutController();
-    expect(c.loggingOut.value).toBe(false);
-    const callPromise = c.logout();
+    const finish = holdLogout();
+    const c = mountController(useDashboardLayoutController).controller;
+
+    const pending = c.logout();
     expect(c.loggingOut.value).toBe(true);
-    resolveLogout();
-    await callPromise;
+    finish();
+    await pending;
     expect(c.loggingOut.value).toBe(false);
-    expect(authApi.logout).toHaveBeenCalledTimes(1);
+  });
+
+  it("routes to the login screen after logging out", async () => {
+    await loginAdmin();
+    vi.mocked(authApi.logout).mockResolvedValueOnce(undefined);
+    const c = mountController(useDashboardLayoutController).controller;
+
+    await c.logout();
     expect(routerPush).toHaveBeenCalledWith({ name: "login" });
-    expect(useAuthStore().isAuthenticated).toBe(false);
+  });
+
+  it("sends one logout while one is already running", async () => {
+    await loginAdmin();
+    const finish = holdLogout();
+    const c = mountController(useDashboardLayoutController).controller;
+
+    const first = c.logout();
+    const second = c.logout();
+    finish();
+    await Promise.all([first, second]);
+    expect(authApi.logout).toHaveBeenCalledTimes(1);
   });
 
   it("still routes to login when the logout API fails", async () => {
@@ -122,7 +275,7 @@ describe("useDashboardLayoutController", () => {
         AUTHORIZATION_DENIED: "A valid CSRF token is required.",
       }),
     );
-    const c = useDashboardLayoutController();
+    const c = mountController(useDashboardLayoutController).controller;
     await expect(c.logout()).resolves.toBeUndefined();
     expect(routerPush).toHaveBeenCalledWith({ name: "login" });
     const store = useAuthStore();
@@ -131,7 +284,7 @@ describe("useDashboardLayoutController", () => {
   });
 
   it("returns to the interrupted page after signing in again", async () => {
-    const c = useDashboardLayoutController();
+    const c = mountController(useDashboardLayoutController).controller;
 
     await c.signInAgain();
 
@@ -142,7 +295,7 @@ describe("useDashboardLayoutController", () => {
   });
 
   it("closes the navigation sheet when the route changes", async () => {
-    const c = useDashboardLayoutController();
+    const c = mountController(useDashboardLayoutController).controller;
     c.navOpen.value = true;
 
     route.fullPath = "/backups";

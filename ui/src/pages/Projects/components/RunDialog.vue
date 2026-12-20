@@ -2,7 +2,13 @@
 import { computed, toRef } from "vue";
 import { RUN_TARGETS, useRunDialogController } from "./RunDialog.controller";
 import { KeyIcon } from "~/assets/icons";
-import { DbButton, DbCopyButton, DbModal, DbSegment } from "~/components/ui";
+import {
+  DbButton,
+  DbCopyButton,
+  DbExpand,
+  DbModal,
+  DbSegment,
+} from "~/components/ui";
 import type { Environment } from "~/services";
 
 /**
@@ -63,15 +69,17 @@ const {
 
       <p class="text-[13px] leading-[22px] text-ink-muted">{{ hint }}</p>
 
-      <p
-        v-if="target === 'cli'"
-        class="text-[13px] leading-[22px] text-ink-muted">
-        Tip: run
-        <code class="font-mono text-ink">{{ defaultCommand }}</code>
-        once, and a plain
-        <code class="font-mono text-ink">dopbase run -- npm start</code>
-        picks this environment.
-      </p>
+      <DbExpand gap="0.875rem">
+        <p
+          v-if="target === 'cli'"
+          class="text-[13px] leading-[22px] text-ink-muted">
+          Tip: run
+          <code class="font-mono text-ink">{{ defaultCommand }}</code>
+          once, and a plain
+          <code class="font-mono text-ink">dopbase run -- npm start</code>
+          picks this environment.
+        </p>
+      </DbExpand>
 
       <template v-if="canManage && tokensLoaded">
         <div class="h-px bg-line-soft" />

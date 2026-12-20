@@ -8,9 +8,15 @@ import * as accessApi from "~/services/access.api";
 import { ApiError } from "~/services/http.client";
 import { mountController } from "~/tests/mount-controller";
 import { accessFixture } from "~/tests/people";
+import * as agentsApi from "~/services/agents.api";
 
 vi.mock("vue-router", () => ({
   useRoute: () => ({ params: { projectRef: "payments" } }),
+}));
+
+vi.mock("~/services/agents.api", async (original) => ({
+  ...(await original<typeof agentsApi>()),
+  fetchAgentAccess: vi.fn(),
 }));
 
 vi.mock("~/services/access.api", async (original) => ({
@@ -94,7 +100,7 @@ describe("useAccessPanelController", () => {
     ]);
   });
 
-  it("shows where each grant applies and filters by who", async () => {
+  it("shows where each grant applies and marks a protected environment", async () => {
     const { controller } = mountController(useAccessPanelController);
     await settle();
 
@@ -104,10 +110,41 @@ describe("useAccessPanelController", () => {
       ["Whole project", false],
       ["prod", true],
     ]);
-    expect(controller.canManage.value).toBe(true);
+  });
 
-    controller.filter.value = "nobody";
-    expect(controller.rows.value).toEqual([]);
+  it.each([
+    ["project_manager", true],
+    ["read", false],
+  ] as const)(
+    "lets only a project manager manage access (%s)",
+    async (level, manages) => {
+      vi.mocked(accessApi.fetchProjectAccess).mockResolvedValue({
+        ...access,
+        project: { ...access.project, level },
+      });
+      const { controller } = mountController(useAccessPanelController);
+      await settle();
+
+      expect(controller.canManage.value).toBe(manages);
+    },
+  );
+
+  it("filters grants by who holds them, ignoring case and spaces", async () => {
+    vi.mocked(accessApi.fetchProjectAccess).mockResolvedValue({
+      ...access,
+      grants: [
+        grant({ id: "grt_ana", principalLabel: "ana@dopbase.com" }),
+        grant({ id: "grt_bob", principalLabel: "bob@dopbase.com" }),
+      ],
+    });
+    const { controller } = mountController(useAccessPanelController);
+    await settle();
+
+    controller.filter.value = "  BOB ";
+
+    expect(controller.rows.value.map((row) => row.grant.id)).toEqual([
+      "grt_bob",
+    ]);
   });
 
   it("gives access on the shared page, with this project fixed", async () => {
@@ -119,12 +156,13 @@ describe("useAccessPanelController", () => {
     });
   });
 
-  it("opens Change level with the person's role cap, and reloads once saved", async () => {
+  it("opens Change level with the person's role cap", async () => {
     const { controller } = mountController(useAccessPanelController);
     await settle();
     const projectGrant = controller.rows.value[0]!.grant;
 
     await controller.openChange(projectGrant);
+
     expect(accessApi.fetchUserAccess).toHaveBeenCalledWith(
       "usr_member",
       expect.any(AbortSignal),
@@ -136,13 +174,20 @@ describe("useAccessPanelController", () => {
       maxLevel: "write",
     });
     expect(controller.changing.value).toBe(projectGrant);
+  });
+
+  it("closes Change level and reloads the grants once a level is saved", async () => {
+    const { controller } = mountController(useAccessPanelController);
+    await settle();
+    await controller.openChange(controller.rows.value[0]!.grant);
 
     await controller.changed();
+
     expect(controller.changing.value).toBeNull();
     expect(accessApi.fetchProjectAccess).toHaveBeenCalledTimes(2);
   });
 
-  it("opens Change level uncapped when their role can't be read, and for groups", async () => {
+  it("opens Change level uncapped when their role can't be read", async () => {
     vi.mocked(accessApi.fetchUserAccess).mockRejectedValueOnce(
       new ApiError(403, { FORBIDDEN: "No." }),
     );
@@ -150,18 +195,28 @@ describe("useAccessPanelController", () => {
     await settle();
 
     await controller.openChange(access.grants[1]!);
-    expect(controller.changePrincipal.value?.maxLevel).toBeUndefined();
-    expect(controller.changing.value).not.toBeNull();
 
-    vi.mocked(accessApi.fetchUserAccess).mockClear();
-    await controller.openChange(
-      grant({
-        principalType: "group",
-        principalId: "grp_backend",
-        principalLabel: "Backend",
-      }),
-    );
+    expect(controller.changing.value).toBe(access.grants[1]);
+    expect(controller.changePrincipal.value).toEqual({
+      type: "user",
+      id: "usr_member",
+      label: "member@dopbase.com",
+    });
+  });
+
+  it("opens Change level for a group without reading a role", async () => {
+    const { controller } = mountController(useAccessPanelController);
+    await settle();
+    const group = grant({
+      principalType: "group",
+      principalId: "grp_backend",
+      principalLabel: "Backend",
+    });
+
+    await controller.openChange(group);
+
     expect(accessApi.fetchUserAccess).not.toHaveBeenCalled();
+    expect(controller.changing.value).toBe(group);
     expect(controller.changePrincipal.value).toEqual({
       type: "group",
       id: "grp_backend",
@@ -234,5 +289,60 @@ describe("useAccessPanelController", () => {
       grt_group: false,
       grt_agent: true,
     });
+  });
+  it("opens Change level with an agent's role cap", async () => {
+    vi.mocked(agentsApi.fetchAgentAccess).mockResolvedValue(
+      accessFixture({ userId: "usr_bot", maxLevel: "read" }),
+    );
+    const { controller } = mountController(useAccessPanelController);
+    await settle();
+
+    await controller.openChange(
+      grant({ principalType: "agent", principalId: "usr_bot" }),
+    );
+
+    expect(agentsApi.fetchAgentAccess).toHaveBeenCalledWith(
+      "usr_bot",
+      expect.any(AbortSignal),
+    );
+    expect(accessApi.fetchUserAccess).not.toHaveBeenCalled();
+    expect(controller.changePrincipal.value?.maxLevel).toBe("read");
+  });
+
+  it("closes Change level without reloading the grants", async () => {
+    const { controller } = mountController(useAccessPanelController);
+    await settle();
+    await controller.openChange(controller.rows.value[0]!.grant);
+
+    controller.closeChange();
+
+    expect(controller.changing.value).toBeNull();
+    expect(accessApi.fetchProjectAccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads the grants again on demand", async () => {
+    const { controller } = mountController(useAccessPanelController);
+    await settle();
+
+    await controller.load();
+
+    expect(accessApi.fetchProjectAccess).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears the grants already shown when a reload fails", async () => {
+    const { controller } = mountController(useAccessPanelController);
+    await settle();
+    expect(controller.rows.value).not.toEqual([]);
+    vi.mocked(accessApi.fetchProjectAccess).mockRejectedValue(new Error(""));
+
+    await controller.load();
+    await settle();
+
+    expect(controller.access.value).toBeNull();
+    expect(controller.rows.value).toEqual([]);
+    expect(controller.loadError.value).toBe(
+      "Could not load who has access to this project.",
+    );
+    expect(controller.canManage.value).toBe(false);
   });
 });

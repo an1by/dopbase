@@ -140,6 +140,11 @@ describe("usePersonalTokenDialog", () => {
     expect(dialog.summary.value).toBe(
       "claude-laptop can list names in payments until Nov 26, 2026, and never more than you can.",
     );
+  });
+
+  it("leaves the date out of the summary while the custom days aren't valid", async () => {
+    const { dialog } = await openDialog();
+    dialog.name.value = "claude-laptop";
 
     dialog.level.value = "write";
     dialog.where.value = "all";
@@ -158,13 +163,20 @@ describe("usePersonalTokenDialog", () => {
     );
   });
 
-  it("refuses a name that isn't a slug", async () => {
+  it("leaves an empty name out so the server picks one", async () => {
     const { dialog } = await openDialog();
 
-    expect(await dialog.submit()).toBe(false);
-    expect(dialog.nameError.value).toBe(
-      "Name it after where it's used, like claude-laptop.",
-    );
+    expect(await dialog.submit()).toBe(true);
+    expect(dialog.nameError.value).toBeNull();
+    expect(tokensApi.createPersonalToken).toHaveBeenCalledWith("me", {
+      level: "metadata",
+      expiresIn: "30d",
+      scopeType: "all",
+    });
+  });
+
+  it("refuses a name that isn't a slug", async () => {
+    const { dialog } = await openDialog();
     dialog.name.value = "Claude Laptop";
     expect(await dialog.submit()).toBe(false);
     expect(dialog.nameError.value).toBe(
@@ -240,7 +252,7 @@ describe("usePersonalTokenDialog", () => {
 
     expect(await dialog.submit()).toBe(false);
     expect(dialog.nameError.value).toBe(
-      "You already have a token with that name.",
+      "One of your live tokens already has this name. Revoke it or pick another name.",
     );
     expect(dialog.saving.value).toBe(false);
   });
@@ -262,5 +274,79 @@ describe("usePersonalTokenDialog", () => {
     expect(dialog.level.value).toBe("metadata");
     expect(dialog.where.value).toBe("all");
     expect(dialog.nameError.value).toBeNull();
+  });
+});
+
+describe("usePersonalTokenDialog edges", () => {
+  it("falls back to Names only when you reach no level on offer", async () => {
+    const { dialog } = await openDialog({
+      limits: { level: "none", days: 365 },
+    });
+    expect(dialog.level.value).toBe("metadata");
+  });
+
+  it("leaves the level alone for the Custom preset", async () => {
+    const { dialog } = await openDialog();
+    dialog.choosePreset("custom");
+    expect(dialog.preset.value).toBe("custom");
+    expect(dialog.level.value).toBe("metadata");
+  });
+
+  it("offers only the environments of the projects listed", async () => {
+    const open = ref(true);
+    const staging = { ...prod, id: "env_other", projectId: "prj_other" };
+    const { controller: dialog } = mountController(() =>
+      usePersonalTokenDialog(
+        open,
+        ref(false),
+        ref([payments]),
+        ref([prod, staging]),
+        ref<TokenLimits>({ level: "write", days: 365 }),
+      ),
+    );
+
+    expect(dialog.scopeOptions.value.map((option) => option.label)).toEqual([
+      "Every project you reach",
+      "payments",
+      "payments/prod",
+    ]);
+  });
+
+  it("sums up a place that is no longer listed as every project you reach", async () => {
+    const { dialog } = await openDialog();
+
+    dialog.where.value = "project:gone";
+
+    expect(dialog.summary.value).toContain(
+      "can list names in every project you reach",
+    );
+  });
+
+  it("explains a lifetime that isn't a number", async () => {
+    const { dialog } = await openDialog();
+    dialog.expiry.value = "custom";
+    dialog.customDays.value = "soon";
+    expect(await dialog.submit()).toBe(false);
+    expect(dialog.expiryError.value).toBe(
+      "Enter a whole number of hours or days.",
+    );
+  });
+
+  it("stays quiet when making the token is cancelled", async () => {
+    const { dialog } = await openDialog();
+    vi.mocked(tokensApi.createPersonalToken).mockRejectedValueOnce(
+      new DOMException("stop", "AbortError"),
+    );
+    expect(await dialog.submit()).toBe(false);
+    expect(dialog.error.value).toBeNull();
+  });
+
+  it("reports any other failure to make the token", async () => {
+    const { dialog } = await openDialog();
+    vi.mocked(tokensApi.createPersonalToken).mockRejectedValueOnce(
+      new DOMException("late", "TimeoutError"),
+    );
+    expect(await dialog.submit()).toBe(false);
+    expect(dialog.error.value).toBe("late");
   });
 });

@@ -3,8 +3,10 @@ import { about, expect, step, test, useServer } from "../harness/index.ts";
 import {
   ALL_FEATURES,
   auditEvents,
+  dropStartingGrant,
   expectError,
   expectOk,
+  personalToken,
   QUIET,
   type AuditEvent,
 } from "./support.ts";
@@ -145,6 +147,63 @@ test(
         await auditEvents(app, { projectId: project.id }),
       );
       for (const value of app.secrets) expect(all).not.toContain(value);
+    });
+  },
+);
+
+test(
+  "a personal token's revoke shows only to readers of its project",
+  {
+    tag: "@audit",
+    annotation: about(
+      "A Member revokes their personal token for an environment. The personal_token.revoked event names the token's project and environment, an Admin with a grant on that project sees it, and an Admin with a grant on another project doesn't.",
+    ),
+  },
+  async () => {
+    const project = await app.make.project();
+    const env = await app.make.environment({ project });
+    const other = await app.make.project();
+    const holder = await app.make.user();
+    await grant(app, holder, "read", { project: project.id });
+    const holderApi = await app.apiAs(holder);
+    const token = await personalToken(app, holder, {
+      as: holderApi,
+      scopeType: "environment",
+      scope: env.id,
+    });
+
+    await step("POST /users/me/tokens/{id}/revoke", async () => {
+      await holderApi.must("POST", `/users/me/tokens/${token.id}/revoke`, {});
+    });
+    await step(
+      "The event names the token's project and environment",
+      async () => {
+        const event = await latest("personal_token.revoked", {
+          resourceId: token.id,
+        });
+        expect(event).toMatchObject({
+          projectId: project.id,
+          environmentId: env.id,
+        });
+      },
+    );
+    /** The token's revoke events an Admin with read on `projectId` sees. */
+    const seenBy = async (projectId: string): Promise<AuditEvent[]> => {
+      const reader = await app.make.user({ role: "Admin" });
+      await dropStartingGrant(app, reader.id);
+      await grant(app, reader, "read", { project: projectId });
+      const page = expectOk(
+        await (
+          await app.apiAs(reader)
+        ).get("/audit-events?action=personal_token.revoked&limit=200"),
+      );
+      return page.items.filter((e: AuditEvent) => e.resourceId === token.id);
+    };
+    await step("A reader of the token's project sees it", async () => {
+      expect(await seenBy(project.id)).toHaveLength(1);
+    });
+    await step("A reader of another project doesn't", async () => {
+      expect(await seenBy(other.id)).toEqual([]);
     });
   },
 );

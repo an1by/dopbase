@@ -29,19 +29,31 @@ On macOS or Linux, install to `~/.local/bin`:
 curl -fsSL https://dopbase.com/install.sh | sh
 ```
 
-On Windows, use PowerShell or Git Bash (MinGW):
+On Windows x64, in PowerShell:
 
 ```powershell
 irm https://dopbase.com/install.ps1 | iex
 ```
 
+The PowerShell installer downloads the zip from GitHub Releases, checks it
+against the release's `checksums.txt` and runs the binary's version check, the
+same way the shell installer does. It installs `dopbase.exe` in
+`%LOCALAPPDATA%\Programs\Dopbase` and adds that folder to your user `PATH`.
+Terminals that were already open need a restart to see it. Run the same line
+to update. Windows 11 on ARM runs the AMD64 build under emulation.
+
+If you already use Node.js, npm installs the same binary on macOS, Linux and
+Windows:
+
 ```bash
-curl -fsSL https://dopbase.com/install.sh | sh
+npm install --global dopbase
 ```
 
-The default install directory is `%LOCALAPPDATA%\Dopbase\bin` on Windows. You
-can also install from the repository scripts in `scripts/install.ps1` and
-`scripts/install.sh`; see the [README install section](https://github.com/dopbase/dopbase#install-from-this-repository).
+npm downloads only the build for your machine, from a `@dopbase/<os>-<arch>`
+package, and runs no install script, so pnpm, Bun and `--ignore-scripts` work
+too. Install it globally: the binary is also the server, so it doesn't belong
+in a project's dependencies. Run `npm install --global dopbase@latest` to
+update.
 
 Add the reported installation directory to `PATH` if the installer asks you
 to, then confirm the installation:
@@ -54,11 +66,6 @@ Set `DOPBASE_INSTALL_DIR` to choose another directory and
 `DOPBASE_VERSION` to install a specific release. Mirrors can set
 `DOPBASE_REPOSITORY_URL`. An explicit
 `DOPBASE_DOWNLOAD_BASE_URL` still overrides the complete release download path.
-
-On Windows, use `dopbase server start` in the foreground. Background commands
-(`server start --background`, `stop`, and `restart`) are available on macOS and
-Linux only. When Dopbase itself runs in Docker, start and stop the container
-with Docker Compose instead.
 
 ## 2. Start the server
 
@@ -88,7 +95,7 @@ bootstrap email. Guided terminal setup remains available through
 
 To restore a backup, use the web setup link without supplying a bootstrap email,
 or run `dopbase server setup --web`. See [server setup](/cli/setup) for disabled
-web UI settings, background credential output, and interrupted-reset recovery.
+web UI settings and interrupted-reset recovery.
 
 The default local server exposes:
 
@@ -114,7 +121,7 @@ Open another terminal. With no configured server, Dopbase uses the local
 default automatically:
 
 ```bash
-dopbase client status
+dopbase status
 ```
 
 ```text
@@ -128,7 +135,7 @@ Environment:     none (set with `dopbase env default <ENVIRONMENT_REF>`)
 ```
 
 No repository or global config file is required for the implicit local server.
-Use [`dopbase client connect <server-url>`](/cli/client-connect) when targeting
+Use [`dopbase connect <SERVER>`](/cli/connect) when targeting
 another local or self-hosted instance.
 
 ## 5. Sign in
@@ -138,7 +145,7 @@ dopbase login
 ```
 
 `login` authenticates with the resolved server and saves the token in the
-encrypted local session file.
+encrypted login file for that server.
 
 ## 6. Initialize a project
 

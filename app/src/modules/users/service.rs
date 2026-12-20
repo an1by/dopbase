@@ -523,7 +523,7 @@ pub(crate) async fn create_account(
   kind: Kind,
 ) -> Result<AccountDetails, HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   require_any_browser(identity, &[Capability::UsersManage, Capability::AgentsView])?;
   let chosen = choose_role(state, request.role, request.role_id.as_deref()).await?;
   let agent = chosen.token_only;
@@ -648,7 +648,7 @@ pub(crate) async fn create_account(
   match inserted {
     Ok(true) => {}
     Ok(false) => return Err(user_limit_reached(limit.unwrap_or_default())),
-    Err(error) if error.to_string().contains("UNIQUE") => return Err(taken(agent)),
+    Err(error) if crate::services::db::is_unique_violation(&error) => return Err(taken(agent)),
     Err(error) => return Err(error.into()),
   }
   if let Some(level) = starting_grant(identity, &chosen.id) {
@@ -702,7 +702,7 @@ pub(crate) async fn update_account(
   kind: Kind,
 ) -> Result<AccountDetails, HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   require_any_browser(identity, &ACCOUNT_CHANGERS)?;
   let account = changeable(state, identity, id, kind).await?;
   let Account {
@@ -725,12 +725,6 @@ pub(crate) async fn update_account(
     return Err(HttpError::forbidden(
       "SELF_ROLE_CHANGE",
       "You cannot change your own role.",
-    ));
-  }
-  if is_root && changes_role {
-    return Err(HttpError::forbidden(
-      "ROOT_PROTECTED",
-      "The root role cannot be changed.",
     ));
   }
   if is_root && request.password.is_some() {
@@ -810,7 +804,7 @@ pub(crate) async fn update_account(
   )
   .await;
   if let Err(error) = updated {
-    if error.to_string().contains("UNIQUE") {
+    if crate::services::db::is_unique_violation(&error) {
       return Err(taken(agent));
     }
     return Err(error.into());
@@ -860,18 +854,18 @@ pub(crate) async fn update_account(
   };
   repository::revoke_sessions(&mut tx, id, &now).await?;
   let (_, actor_email) = actor(identity);
-  for (token_id, name) in &revoked {
+  for token in &revoked {
     common::audit(
       &mut tx,
       identity.audit_actor_type(),
       Some(actor_id),
       Some(actor_email),
       crate::services::events::Action::PersonalTokenRevoked,
-      None,
-      None,
+      token.project_id.as_deref(),
+      token.environment_id.as_deref(),
       Some("personal_token"),
-      Some(token_id),
-      serde_json::json!({"userId": id, "user": email, "name": name, "reason": reason}),
+      Some(&token.id),
+      serde_json::json!({"userId": id, "user": email, "name": token.name, "reason": reason}),
     )
     .await?;
   }
@@ -910,7 +904,7 @@ pub(crate) async fn delete_account(
   kind: Kind,
 ) -> Result<(), HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   require_any_browser(identity, &ACCOUNT_CHANGERS)?;
   let (actor_id, actor_email) = actor(identity);
   if id == actor_id {
@@ -927,18 +921,14 @@ pub(crate) async fn delete_account(
     ));
   }
   require_account_change(state, identity, id, &account, false).await?;
-  if repository::owned_count(state.db.pool(), id).await? > 0 {
+  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // Counted under the write lock, so no agent can be handed to them between
+  // this count and the delete. The owner key (ON DELETE RESTRICT) stays as
+  // the backstop and would surface as a logged 500.
+  if repository::owned_count(&mut *tx, id).await? > 0 {
     return Err(owns_agents());
   }
-  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
-  // An agent handed to them since the count still holds them back: the
-  // owner key refuses the delete.
-  if let Err(error) = repository::delete(&mut tx, id).await {
-    if error.to_string().contains("FOREIGN KEY") {
-      return Err(owns_agents());
-    }
-    return Err(error.into());
-  }
+  repository::delete(&mut tx, id).await?;
   common::audit(
     &mut tx,
     identity.audit_actor_type(),
@@ -975,7 +965,7 @@ pub async fn unlink_sso(
   id: &str,
 ) -> Result<UserResponse, HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   require_capability_browser(identity, Capability::UsersManage)?;
   // AI agents never sign in, so only people have a link to remove.
   let target = person(fetch_account(state, id, Kind::User).await?)?;
@@ -1006,7 +996,7 @@ pub(crate) async fn set_account_status(
   kind: Kind,
 ) -> Result<AccountDetails, HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   require_any_browser(identity, &ACCOUNT_CHANGERS)?;
   let (actor_id, actor_email) = actor(identity);
   let disable = status == UserStatus::Disabled;

@@ -39,6 +39,7 @@ struct SessionRow {
   kind: String,
   csrf_hash: Option<Vec<u8>>,
   created_at: String,
+  last_used_at: String,
   idle_expires_at: String,
   absolute_expires_at: String,
   recent_auth_at: String,
@@ -115,6 +116,21 @@ fn recently(
     .is_some_and(|at| now.signed_duration_since(at) < Duration::seconds(RUNNER_LAST_USED_SECONDS))
 }
 
+/// A session timestamp as stored. One that does not parse means a damaged
+/// row: the log names the column and the session, and the caller gets 500.
+fn stored_time(
+  value: &str,
+  column: &'static str,
+  session_id: &str,
+) -> Result<chrono::DateTime<Utc>, HttpError> {
+  chrono::DateTime::parse_from_rfc3339(value)
+    .map(|at| at.with_timezone(&Utc))
+    .map_err(|error| {
+      tracing::error!(%error, column, session_id, "a session timestamp could not be read");
+      HttpError::internal()
+    })
+}
+
 /// The principal behind a raw credential. `cookie_auth` says it came from
 /// the session cookie, which only browser sessions may use.
 pub async fn resolve(
@@ -128,31 +144,35 @@ pub async fn resolve(
   let session: Option<SessionRow> = sqlx::query_as(concat!(
       "SELECT s.id AS session_id, a.id AS admin_id, u.email, ",
       crate::legacy_role_sql!("a"),
-      " AS role, s.kind, s.csrf_hash, s.created_at, s.idle_expires_at, s.absolute_expires_at, s.recent_auth_at FROM sessions s JOIN users u ON u.id = s.user_id JOIN accounts a ON a.id = u.id WHERE s.token_hash = $1 AND s.revoked_at IS NULL"
+      " AS role, s.kind, s.csrf_hash, s.created_at, s.last_used_at, s.idle_expires_at, s.absolute_expires_at, s.recent_auth_at FROM sessions s JOIN users u ON u.id = s.user_id JOIN accounts a ON a.id = u.id WHERE s.token_hash = $1 AND s.revoked_at IS NULL"
     ))
     .bind(&hash)
     .fetch_optional(state.db.pool())
     .await
     .map_err(HttpError::from)?;
   if let Some(session) = session {
-    let created_at = chrono::DateTime::parse_from_rfc3339(&session.created_at)
-      .map_err(|_| HttpError::internal())?
-      .with_timezone(&Utc);
-    let idle = chrono::DateTime::parse_from_rfc3339(&session.idle_expires_at)
-      .map_err(|_| HttpError::internal())?
-      .with_timezone(&Utc);
-    let absolute = chrono::DateTime::parse_from_rfc3339(&session.absolute_expires_at)
-      .map_err(|_| HttpError::internal())?
-      .with_timezone(&Utc);
+    let created_at = stored_time(&session.created_at, "created_at", &session.session_id)?;
+    let idle = stored_time(
+      &session.idle_expires_at,
+      "idle_expires_at",
+      &session.session_id,
+    )?;
+    let absolute = stored_time(
+      &session.absolute_expires_at,
+      "absolute_expires_at",
+      &session.session_id,
+    )?;
     if now >= idle || now >= absolute {
       return Err(HttpError::unauthorized(
         AUTHENTICATION_INVALID,
         "Your session has expired.",
       ));
     }
-    let recent_auth_at = chrono::DateTime::parse_from_rfc3339(&session.recent_auth_at)
-      .map_err(|_| HttpError::internal())?
-      .with_timezone(&Utc);
+    let recent_auth_at = stored_time(
+      &session.recent_auth_at,
+      "recent_auth_at",
+      &session.session_id,
+    )?;
     let session_kind = if session.kind == "browser" {
       SessionKind::Browser
     } else {
@@ -172,13 +192,19 @@ pub async fn resolve(
         Duration::days(CLI_SESSION_IDLE_DAYS)
       })
     .min(absolute);
-    sqlx::query("UPDATE sessions SET last_used_at = $1, idle_expires_at = $2 WHERE id = $3")
-      .bind(now.stamp())
-      .bind(next_idle.stamp())
-      .bind(&session.session_id)
-      .execute(state.db.pool())
-      .await
-      .map_err(HttpError::from)?;
+    // One page load sends several requests. Recording the use once a minute
+    // spares the write lock in between, as tokens do below. The stored idle
+    // deadline is then at most a minute short, so a session in use always
+    // has more than 7 h 59 m (or 30 days less a minute) left.
+    if !recently(Some(session.last_used_at.as_str()), now) {
+      sqlx::query("UPDATE sessions SET last_used_at = $1, idle_expires_at = $2 WHERE id = $3")
+        .bind(now.stamp())
+        .bind(next_idle.stamp())
+        .bind(&session.session_id)
+        .execute(state.db.pool())
+        .await
+        .map_err(HttpError::from)?;
+    }
     let mut conn = state.db.pool().acquire().await.map_err(HttpError::from)?;
     let access = authx::load_access(&mut conn, &session.admin_id, &state.config.features)
       .await
@@ -199,7 +225,7 @@ pub async fn resolve(
       kind: session_kind,
       recent_auth_at,
       created_at,
-      csrf_hash: session.csrf_hash,
+      csrf_hash: session.csrf_hash.map(crate::models::CsrfHash::new),
     });
   }
 

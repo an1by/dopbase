@@ -17,7 +17,6 @@ env:
   BUN_VERSION: "1.4.0"
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.98.0"
-  SMOKE_PORT: "18376"
 
 jobs:
   prepare:
@@ -33,13 +32,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Only for `cargo metadata` in validate-source.sh. The unit tests, lints
+      # and format checks ran in CI on the release pull request.
       - name: Install Rust
         shell: bash
         run: |
-          rustup toolchain install "${RUST_VERSION}" \
-            --profile minimal \
-            --component rustfmt \
-            --component clippy
+          rustup toolchain install "${RUST_VERSION}" --profile minimal
           rustup default "${RUST_VERSION}"
 
       - name: Validate release version
@@ -56,6 +54,19 @@ jobs:
           bash scripts/release/validate-source.sh "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # main only moves through pull requests that passed CI, so a tag on any
+      # other commit would publish code that was never tested.
+      - name: Check the tag is on main
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Tag $GITHUB_REF_NAME is not a commit on main" >&2
+            exit 1
+          fi
+
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -68,43 +79,20 @@ jobs:
           key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
           restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: app -> target
-          key: prepare
-          cache-workspace-crates: false
-
-      - name: Check release scripts
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes shellcheck
-          curl --fail --silent --show-error --location https://raw.githubusercontent.com/rhysd/actionlint/914e7df21a07ef503a81201c76d2b11c789d3fca/scripts/download-actionlint.bash -o "$RUNNER_TEMP/download-actionlint.bash"
-          bash "$RUNNER_TEMP/download-actionlint.bash" 1.7.12 "$RUNNER_TEMP"
-          "$RUNNER_TEMP/actionlint" .github/workflows/release.yml
-          shellcheck scripts/release/*.sh
-
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
-      - name: Test and build frontend
-        run: |
-          bun run test:github
-          bun run test:ui
-          bun run test:docs
-          bun run build:ui
-
-      - name: Verify Rust application
-        run: |
-          bun run format:app:check
-          bun run lint:app
-          bun run test:app
+      - name: Build Admin UI
+        env:
+          # Uploads the UI's source maps to Sentry; ui/vite.config.ts explains.
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: bun run build:ui
 
       - name: Upload Admin UI
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-ui
-          path: dist/
+          path: ui/dist/
           if-no-files-found: error
           retention-days: 1
 
@@ -114,10 +102,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          previous_version="$(node scripts/github-templates.mjs previous-version \
+          previous_version="$(bun scripts/github-templates.ts previous-version \
             --version "${RELEASE_VERSION}" \
             --commit "${GITHUB_SHA}")"
-          node scripts/github-templates.mjs render-release \
+          bun scripts/github-templates.ts render-release \
             --version "${RELEASE_VERSION}" \
             --previous-version "${previous_version}" \
             --repository "${GITHUB_REPOSITORY}" \
@@ -147,7 +135,9 @@ jobs:
             target: aarch64-unknown-linux-musl
             asset_os: linux
             asset_arch: arm64
-          - runner: macos-15-intel
+          # Cross-compiled on Apple Silicon, which builds about three times
+          # faster than the Intel runner. The binary then runs under Rosetta.
+          - runner: macos-15
             target: x86_64-apple-darwin
             asset_os: darwin
             asset_arch: amd64
@@ -159,11 +149,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             asset_os: windows
             asset_arch: amd64
-            binary_name: dopbase.exe
     runs-on: ${{ matrix.runner }}
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_BINARY: app/target/${{ matrix.target }}/release/dopbase${{ matrix.asset_os == 'windows' && '.exe' || '' }}
       ASSET_OS: ${{ matrix.asset_os }}
       ASSET_ARCH: ${{ matrix.asset_arch }}
     timeout-minutes: 45
@@ -179,13 +169,8 @@ jobs:
           rustup toolchain install "${RUST_VERSION}" --profile minimal --target "${{ matrix.target }}"
           rustup default "${RUST_VERSION}"
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: app -> target
-          key: release-${{ matrix.target }}
-          cache-workspace-crates: false
-
+      # No Cargo cache here: a tag run can only read caches saved on its own
+      # tag or on main, and nothing saves a release build there.
       - name: Install musl compiler
         if: matrix.asset_os == 'linux'
         run: |
@@ -196,121 +181,160 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: release-ui
-          path: dist/
+          path: ui/dist/
 
-      - name: Test Windows installer
-        if: matrix.asset_os == 'windows'
-        shell: pwsh
-        run: ./scripts/install.test.ps1
-
+      # The Sentry projects are compiled in here and nowhere else, so only
+      # this repository's release binaries report errors. A fork running
+      # this workflow builds them empty; app/src/services/error_reporting.rs
+      # treats an empty DSN as none.
       - name: Build release binary
         shell: bash
+        env:
+          DOPBASE_SENTRY_SERVER_DSN: ${{ github.repository == 'dophq/dopbase' && 'https://3ece3e23c9c4d63c58109e1b3e5c85f5@o4512546289876992.ingest.de.sentry.io/4512546352463952' || '' }}
+          DOPBASE_SENTRY_UI_DSN: ${{ github.repository == 'dophq/dopbase' && 'https://22a79d047de49e8de85202daa8015dbb@o4512546289876992.ingest.de.sentry.io/4512546352857168' || '' }}
         run: bash scripts/release/build-binary.sh "$RELEASE_TARGET"
 
-      - name: Smoke-test release binary
-        if: matrix.asset_os != 'windows'
+      # Only linux amd64 and windows amd64 run e2e suites, so check that
+      # every binary at least starts and reports the release version. darwin
+      # amd64 runs under Rosetta here; the others run on their own platform.
+      - name: Check the binary runs
         shell: bash
-        run: bash scripts/release/smoke-test.sh "app/target/$RELEASE_TARGET/release/dopbase" "$RELEASE_VERSION"
-
-      - name: Smoke-test Windows release binary
-        if: matrix.asset_os == 'windows'
-        shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          $binary = "app/target/${{ matrix.target }}/release/${{ matrix.binary_name }}"
-          $version = "${{ github.ref_name }}"
-          $actualVersion = (& $binary --version).Trim()
-          if ($actualVersion -ne "v$version") {
-            throw "unexpected Dopbase version: $actualVersion"
-          }
-
-          $runtimeRoot = Join-Path $env:RUNNER_TEMP ("dopbase-smoke-" + [guid]::NewGuid())
-          $dataDir = Join-Path $runtimeRoot "data"
-          $serverLog = Join-Path $runtimeRoot "server.log"
-          $serverError = Join-Path $runtimeRoot "server-error.log"
-          New-Item -ItemType Directory -Path $runtimeRoot | Out-Null
-          $bindAddress = "127.0.0.1:${{ env.SMOKE_PORT }}"
-          $publicUrl = "http://${bindAddress}"
-          $process = $null
-          try {
-            $process = Start-Process -FilePath $binary -ArgumentList @(
-              "--data-dir", $dataDir,
-              "server", "start",
-              "--docs",
-              "--host", "127.0.0.1",
-              "--port", "${{ env.SMOKE_PORT }}",
-              "--public-url", $publicUrl
-            ) -RedirectStandardOutput $serverLog -RedirectStandardError $serverError -PassThru
-
-            $ready = $false
-            for ($attempt = 0; $attempt -lt 60; $attempt++) {
-              try {
-                Invoke-RestMethod -Uri "$publicUrl/api/v1/health" | Out-Null
-                $ready = $true
-                break
-              } catch {
-                if ($process.HasExited) {
-                  Get-Content $serverLog, $serverError -ErrorAction SilentlyContinue
-                  throw "Dopbase exited before becoming ready"
-                }
-                Start-Sleep -Milliseconds 250
-              }
-            }
-            if (-not $ready) {
-              Get-Content $serverLog, $serverError -ErrorAction SilentlyContinue
-              throw "Dopbase did not become ready"
-            }
-
-            $health = Invoke-RestMethod -Uri "$publicUrl/api/v1/health"
-            if ($health.success -ne $true -or $health.data.version -ne $version) {
-              throw "unexpected health response"
-            }
-            $root = Invoke-WebRequest -UseBasicParsing -Uri "$publicUrl/"
-            if ($root.Content -notmatch '<div id="app"></div>') {
-              throw "embedded Admin UI is unavailable"
-            }
-            if (-not (Test-Path -LiteralPath (Join-Path $dataDir "dopbase.db"))) {
-              throw "database file was not created"
-            }
-          } finally {
-            if ($process -and -not $process.HasExited) {
-              Stop-Process -Id $process.Id
-              $process.WaitForExit()
-            }
-            Remove-Item -Recurse -Force -LiteralPath $runtimeRoot -ErrorAction SilentlyContinue
-          }
+          set -euo pipefail
+          actual=$("$RELEASE_BINARY" --version)
+          if [[ "$actual" != "v$RELEASE_VERSION" ]]; then
+            echo "Expected v$RELEASE_VERSION, got: $actual" >&2
+            exit 1
+          fi
 
       - name: Package release archive
-        if: matrix.asset_os != 'windows'
         shell: bash
-        run: bash scripts/release/package-archive.sh "app/target/$RELEASE_TARGET/release/dopbase" "$RELEASE_VERSION" "$ASSET_OS" "$ASSET_ARCH" "$GITHUB_WORKSPACE"
-
-      - name: Package Windows release archive
-        if: matrix.asset_os == 'windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:RELEASE_VERSION
-          $archive = "dopbase_${version}_${{ matrix.asset_os }}_${{ matrix.asset_arch }}.zip"
-          $packageDir = Join-Path $env:RUNNER_TEMP ("dopbase-package-" + [guid]::NewGuid())
-          New-Item -ItemType Directory -Path $packageDir | Out-Null
-          Copy-Item "app/target/${{ matrix.target }}/release/${{ matrix.binary_name }}" (Join-Path $packageDir "dopbase.exe")
-          Copy-Item CHANGELOG.md, LICENSE, NOTICE -Destination $packageDir
-          Compress-Archive -Path (Join-Path $packageDir "*") -DestinationPath $archive
-          (Get-ChildItem -LiteralPath $packageDir).Name | Sort-Object
+        run: bash scripts/release/package-archive.sh "$RELEASE_BINARY" "$RELEASE_VERSION" "$ASSET_OS" "$ASSET_ARCH" "$GITHUB_WORKSPACE"
 
       - name: Upload release archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-${{ matrix.asset_os }}-${{ matrix.asset_arch }}
-          path: dopbase_*.*
+          path: dopbase_*_${{ matrix.asset_os }}_${{ matrix.asset_arch }}.*
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
+  e2e:
+    name: E2E on the linux amd64 binary
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CI: "1"
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Download linux amd64 archive
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-linux-amd64
+          path: release/
+
+      - name: Extract release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -xzf release/dopbase_*_linux_amd64.tar.gz -C dist dopbase
+          dist/dopbase --version
+
+      - name: Install e2e dependencies
+        run: |
+          bun install --frozen-lockfile
+          bun run --cwd e2e install:browsers --with-deps
+
+      # The release binary under test, not a fresh build. Unit tests ran in CI
+      # on the release pull request.
+      - name: Run e2e suites
+        env:
+          GIT_BRANCH: ${{ github.ref_name }}
+          GIT_COMMIT: ${{ github.sha }}
+        run: DOPBASE_BIN="$PWD/dist/dopbase" bun run test:e2e --skip-build --agent
+
+      # The HTML report plus traces, screenshots and videos of failed tests.
+      - name: Upload e2e report
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: e2e-report
+          path: .e2e/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The CLI and API suites only: the UI and journey suites don't run on
+  # Windows yet.
+  e2e-windows:
+    name: E2E CLI and API on the windows amd64 binary
+    needs: [prepare, build]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CI: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Download windows amd64 archive
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-windows-amd64
+          path: release/
+
+      - name: Extract release binary
+        run: |
+          set -euo pipefail
+          7z x -bso0 -bsp0 -odist release/dopbase_*_windows_amd64.zip dopbase.exe
+          dist/dopbase.exe --version
+
+      - name: Install e2e dependencies
+        run: bun install --frozen-lockfile
+
+      # cygpath gives the Windows path: Node can't start /d/a/... from Git Bash.
+      - name: Run e2e suites
+        env:
+          GIT_BRANCH: ${{ github.ref_name }}
+          GIT_COMMIT: ${{ github.sha }}
+        run: DOPBASE_BIN="$(cygpath -w "$PWD/dist/dopbase.exe")" bun run test:e2e --skip-build --agent --project cli --project api
+
+      # The HTML report plus traces of failed tests.
+      - name: Upload e2e report
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: e2e-report-windows
+          path: .e2e/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
+
   verify:
     name: Verify release assets
-    needs: [prepare, build]
+    needs: [prepare, build, e2e, e2e-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -366,3 +390,134 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: bash scripts/release/publish.sh "$RELEASE_VERSION" release
+
+  # The verified bundle, the same bytes the GitHub release has, goes to npm as
+  # one package per build plus the dopbase package. Each package's trusted
+  # publisher on npmjs.com names this workflow, so there is no npm token, and
+  # npm attaches provenance by itself. publish:npm skips packages npm already
+  # has, so re-running the job finishes a publish that stopped halfway.
+  npm:
+    name: Publish npm packages
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      # No registry-url: setup-node would write an .npmrc with a token
+      # placeholder, and npm prefers a token over trusted publishing.
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: verified-release
+          path: release/
+
+      - name: Publish to npm
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bun run publish:npm -- --version "$RELEASE_VERSION" --assets release
+
+  # The image installs the binary from the GitHub release, so it waits for
+  # that release. publish:docker refuses a tag Docker Hub already has or a
+  # version older than its newest tag, and pushes <version> and latest.
+  # Then it copies docker/DOCKERHUB.md to the Docker Hub page, which a push
+  # never changes.
+  docker:
+    name: Publish Docker image
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # An image pushed by hand, while Actions was off, is kept as it is, so
+      # the job ends green instead of failing on publish:docker's refusal.
+      # Only a clear 404 means "not there yet"; any other answer stops the
+      # job, so an unreadable reply never leads to a push.
+      - name: Check Docker Hub for this version
+        id: hub
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://hub.docker.com/v2/namespaces/dopbase/repositories/dopbase/tags/${RELEASE_VERSION}"
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "$url")
+          case "$status" in
+            200)
+              echo "::notice::dopbase/dopbase:${RELEASE_VERSION} is already on Docker Hub, so this run doesn't build or push it."
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Docker Hub answered ${status} for dopbase/dopbase:${RELEASE_VERSION}."
+              exit 1
+              ;;
+          esac
+
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Bun
+        if: steps.hub.outputs.published == 'false'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      # The runner is amd64, so the arm64 image builds under emulation.
+      - name: Set up QEMU
+        if: steps.hub.outputs.published == 'false'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        if: steps.hub.outputs.published == 'false'
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Sign in to Docker Hub
+        if: steps.hub.outputs.published == 'false'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push the image
+        if: steps.hub.outputs.published == 'false'
+        env:
+          DOPBASE_DOCKER_BUILDER: ${{ steps.buildx.outputs.name }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bun run publish:docker -- --version "$RELEASE_VERSION"
+
+      # Runs even when the image was already there, so re-running the job
+      # fixes a page an earlier run couldn't update. Docker Hub's description
+      # API needs a token with Read, Write, Delete scope; Read & Write is
+      # enough to push but not for this step.
+      - name: Update the Docker Hub description
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: dopbase/dopbase
+          readme-filepath: docker/DOCKERHUB.md

@@ -2,8 +2,10 @@ use super::AccessArgs;
 use crate::cli::{client, local_config, output};
 use crate::constants::api as api_paths;
 use crate::constants::tokens::AGENT_ID_PREFIX;
-use anyhow::{Result, bail};
+use crate::modules::grants::model::TokenLimit;
+use anyhow::{Context, Result, bail};
 use reqwest::{Method, StatusCode};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// `Write`, `Names only`, and so on, as the Admin UI says them.
@@ -161,16 +163,15 @@ pub(crate) async fn execute(
     },
   ));
   if let Some(token) = data.get("token").filter(|token| !token.is_null()) {
-    let scope = match token["scopeLabel"].as_str() {
-      Some("") | None => "all projects".into(),
-      Some(label) => label.to_owned(),
-    };
+    let limit =
+      TokenLimit::deserialize(token).context("the server sent a token limit the CLI can't read")?;
     fields.push((
       "Token:",
       format!(
-        "{}, up to {} on {scope}",
-        output::string(token, "name"),
-        level(&token["level"])
+        "{}, up to {} on {}",
+        limit.name,
+        level(&token["level"]),
+        output::token_scope(Some(limit.scope_type), &limit.scope_label)
       ),
     ));
   }

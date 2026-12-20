@@ -9,16 +9,22 @@ import {
   UsersIcon,
   XIcon,
 } from "~/assets/icons";
-import { DbButton, DbCheckbox, DbInput, DbSwitch } from "~/components/ui";
+import {
+  DbButton,
+  DbCheckbox,
+  DbExpand,
+  DbInput,
+  DbSwitch,
+} from "~/components/ui";
 import { useProjectSetupController } from "./ProjectSetup.controller";
 import CliCommands from "./CliCommands.vue";
 
 /**
  * ProjectSetup — what a project manager sees in a project with no
  * environments: the setup timeline from the first-run checklist, with
- * creating environments as the current step. It starts from development,
- * staging and production, and Access and Settings sit beside it, since
- * they're the only tabs until an environment exists.
+ * creating environments as the current step. It starts from local, stag
+ * and prod, and Access and Settings sit beside it, since they're the
+ * only tabs until an environment exists.
  */
 const props = defineProps<{
   projectName: string;
@@ -170,13 +176,17 @@ const runCommands = computed(() => [
                     class="text-[13px] leading-5 text-ink-muted">
                     {{ row.description }}
                   </p>
-                  <p
-                    v-if="row.error"
-                    class="text-[13px] leading-5"
-                    :class="row.status === 'failed' ? 'text-crit' : 'text-warn'"
-                    role="alert">
-                    {{ row.error }}
-                  </p>
+                  <DbExpand>
+                    <p
+                      v-if="row.error"
+                      class="text-[13px] leading-5"
+                      :class="
+                        row.status === 'failed' ? 'text-crit' : 'text-warn'
+                      "
+                      role="alert">
+                      {{ row.error }}
+                    </p>
+                  </DbExpand>
                 </div>
                 <DbSwitch
                   v-model="row.protected"

@@ -2,7 +2,7 @@ use std::fs;
 use std::net::SocketAddr;
 
 use app::config::{
-  EnvironmentOverrides, PublicUrlSource, ServerConfig, ServerOverrides, ensure_data_dir,
+  EnvironmentOverrides, PublicUrlSource, ServerConfig, ServerOverrides,
   resolve_implicit_public_url, sqlite_url,
 };
 use app::constants::config::{
@@ -186,6 +186,42 @@ fn update_check_is_off_unless_the_file_or_environment_turns_it_on() {
   );
 }
 
+fn load_error_reporting(environment: Option<&str>) -> anyhow::Result<ServerConfig> {
+  let directory = tempfile::TempDir::new().unwrap();
+  let data_dir = directory.path().join("data");
+  fs::create_dir_all(&data_dir).unwrap();
+  ServerConfig::load_with_environment(
+    &ServerOverrides {
+      data_dir: Some(data_dir),
+      ..Default::default()
+    },
+    EnvironmentOverrides {
+      error_reporting: environment.map(Into::into),
+      ..Default::default()
+    },
+  )
+}
+
+// The test build has no Sentry projects compiled in, like any build from
+// source. `tests/services/error_reporting.rs` covers an official binary.
+#[test]
+fn a_build_from_source_never_reports_even_when_asked() {
+  assert_eq!(load_error_reporting(None).unwrap().error_reporting, None);
+  assert_eq!(
+    load_error_reporting(Some("true")).unwrap().error_reporting,
+    None
+  );
+}
+
+#[test]
+fn an_empty_error_reporting_value_stops_startup() {
+  let error = load_error_reporting(Some("")).unwrap_err();
+  assert!(
+    format!("{error:#}").contains("invalid DOPBASE_ERROR_REPORTING"),
+    "{error:#}"
+  );
+}
+
 #[test]
 fn port_override_derives_loopback_public_url() {
   let directory = tempfile::TempDir::new().unwrap();
@@ -214,14 +250,14 @@ fn host_and_port_compose_bind_address() {
       data_dir: Some(data_dir),
       host: Some("0.0.0.0".into()),
       port: Some(9000),
-      public_url: Some("https://dopbase.example.com".into()),
+      public_url: Some("https://example.dopbase.dev".into()),
       ..Default::default()
     },
     EnvironmentOverrides::default(),
   )
   .unwrap();
   assert_eq!(config.bind_address, "0.0.0.0:9000");
-  assert_eq!(config.public_url, "https://dopbase.example.com");
+  assert_eq!(config.public_url, "https://example.dopbase.dev");
 }
 
 #[test]
@@ -280,9 +316,9 @@ fn wildcard_host_loads_without_network_detection() {
 #[test]
 fn explicit_public_urls_accept_http_and_https() {
   for public_url in [
-    "https://dopbase.example.com",
+    "https://example.dopbase.dev",
     "https://203.0.113.10:8840",
-    "http://dopbase.example.com",
+    "http://example.dopbase.dev",
     "http://203.0.113.10:8840",
     "http://localhost:8840",
     "http://127.0.0.9:8840",
@@ -303,7 +339,7 @@ fn explicit_public_urls_accept_http_and_https() {
 
 #[test]
 fn remote_http_public_urls_have_a_security_warning() {
-  for public_url in ["http://dopbase.example.com", "http://10.0.0.8:8840"] {
+  for public_url in ["http://example.dopbase.dev", "http://10.0.0.8:8840"] {
     let directory = tempfile::TempDir::new().unwrap();
     let config = ServerConfig::load_with_environment(
       &ServerOverrides {
@@ -322,7 +358,7 @@ fn remote_http_public_urls_have_a_security_warning() {
   let https = ServerConfig::load_with_environment(
     &ServerOverrides {
       data_dir: Some(tempfile::TempDir::new().unwrap().path().join("data")),
-      public_url: Some("https://dopbase.example.com".into()),
+      public_url: Some("https://example.dopbase.dev".into()),
       ..Default::default()
     },
     EnvironmentOverrides::default(),
@@ -330,16 +366,18 @@ fn remote_http_public_urls_have_a_security_warning() {
   .unwrap();
   assert!(https.public_url_warning().is_none());
 
-  let loopback = ServerConfig::load_with_environment(
-    &ServerOverrides {
-      data_dir: Some(tempfile::TempDir::new().unwrap().path().join("data")),
-      public_url: Some("http://localhost:8840".into()),
-      ..Default::default()
-    },
-    EnvironmentOverrides::default(),
-  )
-  .unwrap();
-  assert!(loopback.public_url_warning().is_none());
+  for public_url in ["http://localhost:8840", "http://[::1]:8840"] {
+    let loopback = ServerConfig::load_with_environment(
+      &ServerOverrides {
+        data_dir: Some(tempfile::TempDir::new().unwrap().path().join("data")),
+        public_url: Some(public_url.into()),
+        ..Default::default()
+      },
+      EnvironmentOverrides::default(),
+    )
+    .unwrap();
+    assert!(loopback.public_url_warning().is_none(), "{public_url}");
+  }
 }
 
 #[test]
@@ -431,6 +469,25 @@ fn invalid_environment_port_is_rejected() {
 }
 
 #[test]
+fn a_host_that_is_not_an_ip_address_is_rejected() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let result = ServerConfig::load_with_environment(
+    &ServerOverrides {
+      data_dir: Some(directory.path().join("data")),
+      host: Some("dopbase.internal".into()),
+      ..Default::default()
+    },
+    EnvironmentOverrides::default(),
+  );
+
+  let error = result.unwrap_err().to_string();
+  assert!(
+    error.contains("invalid host \"dopbase.internal\""),
+    "{error}"
+  );
+}
+
+#[test]
 fn rejects_a_placeholder_source_with_a_loopback_bind() {
   let config = ServerConfig {
     public_url: "http://SERVER_HOST:8840".into(),
@@ -447,11 +504,36 @@ fn creates_owner_only_data_directory() {
   use std::os::unix::fs::PermissionsExt;
   let directory = tempfile::TempDir::new().unwrap();
   let data_dir = directory.path().join("private");
-  ensure_data_dir(&data_dir).unwrap();
+  app::config::ensure_data_dir(&data_dir).unwrap();
   assert_eq!(
     fs::metadata(data_dir).unwrap().permissions().mode() & 0o777,
     0o700
   );
+}
+
+// sqlx decodes `%XX` in a database URL and reads `?` as the start of
+// options, so a data directory holding either used to open another file.
+#[tokio::test]
+async fn database_url_round_trips_a_path_with_url_characters() {
+  let directory = tempfile::TempDir::new().unwrap();
+  // Windows file names can't hold `?`.
+  let unix_only: &[&str] = if cfg!(windows) { &[] } else { &["what?"] };
+  for &name in unix_only
+    .iter()
+    .chain(&["tag#1", "a%20b", "50% off", "plain"])
+  {
+    let data_dir = directory.path().join(name);
+    let database = data_dir.join(DATABASE_FILENAME);
+    let url = sqlite_url(&database);
+    assert_eq!(
+      app::config::database_path(&url).unwrap(),
+      database,
+      "{name}"
+    );
+    let db = app::services::db::DbClient::connect(&url).await.unwrap();
+    db.close().await;
+    assert!(database.is_file(), "{name}: the database opened elsewhere");
+  }
 }
 
 fn uncomment_server_examples(reference: &str) -> String {
@@ -472,6 +554,7 @@ fn uncomment_server_examples(reference: &str) -> String {
           "shutdown_grace_seconds",
           "audit_retention_days",
           "secret_history_versions",
+          "reauth_interval_minutes",
           "trusted_proxies",
           "docs",
           "web_ui",
@@ -489,7 +572,13 @@ fn uncomment_server_examples(reference: &str) -> String {
 #[test]
 fn generated_references_load_defaults_and_uncommented_server_examples() {
   let directory = tempfile::TempDir::new().unwrap();
-  let data_dir = directory.path().join("data with 'quotes' and \\\"slashes");
+  // Windows file names can't hold `"`, and its paths already hold `\`.
+  let name = if cfg!(windows) {
+    "data with 'quotes'"
+  } else {
+    "data with 'quotes' and \\\"slashes"
+  };
+  let data_dir = directory.path().join(name);
   let overrides = ServerOverrides {
     data_dir: Some(data_dir.clone()),
     port: Some(9000),
@@ -515,10 +604,8 @@ fn generated_references_load_defaults_and_uncommented_server_examples() {
     let active = toml::from_str::<toml::Table>(&contents).unwrap();
     assert!(active.is_empty(), "{filename}: {active:?}");
   }
-  let client = app::cli::local_config::read(&data_dir.join("config.toml")).unwrap();
-  assert_eq!(client.version, 1);
-  assert!(client.server_url.is_none());
-  assert!(client.default_environment.is_none());
+  let client = app::cli::local_config::read(&data_dir.join("dopbase.toml")).unwrap();
+  assert_eq!(client, app::cli::local_config::ClientConfig::default());
 
   let reference = fs::read_to_string(&config.config_path).unwrap();
   assert!(!reference.contains("temporary.key"));
@@ -539,6 +626,7 @@ fn generated_references_load_defaults_and_uncommented_server_examples() {
   assert_eq!(reloaded.shutdown_grace_seconds, 10);
   assert_eq!(reloaded.audit_retention_days, 365);
   assert_eq!(reloaded.secret_history_versions, 20);
+  assert_eq!(reloaded.reauth_interval_minutes, 0);
   assert_eq!(
     reloaded
       .trusted_proxies
@@ -569,8 +657,8 @@ fn reference_creation_preserves_existing_files_and_custom_config_paths() {
   )
   .unwrap();
   fs::create_dir_all(&data_dir).unwrap();
-  let client_path = data_dir.join("config.toml");
-  let saved_client = "# My connection\nversion = 1\nserver_url = 'https://example.com'\n";
+  let client_path = data_dir.join("dopbase.toml");
+  let saved_client = "# My connection\nversion = 2\nserver = 'https://example.com'\n";
   fs::write(&client_path, saved_client).unwrap();
   config.ensure_reference_files().unwrap();
   assert!(config_path.exists());
@@ -598,7 +686,7 @@ fn generated_reference_files_are_private() {
   )
   .unwrap();
   config.ensure_reference_files().unwrap();
-  for path in [&config.config_path, &config.data_dir.join("config.toml")] {
+  for path in [&config.config_path, &config.data_dir.join("dopbase.toml")] {
     assert_eq!(
       fs::metadata(path).unwrap().permissions().mode() & 0o777,
       0o600
@@ -802,6 +890,99 @@ fn secret_history_versions_reads_from_file_and_environment() {
 }
 
 #[test]
+fn reauth_interval_minutes_defaults_to_off() {
+  assert_eq!(ServerConfig::default().reauth_interval_minutes, 0);
+  assert_eq!(ServerConfig::default().reauth_interval(), None);
+}
+
+#[test]
+fn reauth_interval_minutes_reads_from_file() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let data_dir = directory.path().join("data");
+  fs::create_dir_all(&data_dir).unwrap();
+  fs::write(
+    data_dir.join(SERVER_CONFIG_FILENAME),
+    "reauth_interval_minutes = 120\n",
+  )
+  .unwrap();
+  let config = ServerConfig::load_with_environment(
+    &ServerOverrides {
+      data_dir: Some(data_dir),
+      ..Default::default()
+    },
+    EnvironmentOverrides::default(),
+  )
+  .unwrap();
+  assert_eq!(config.reauth_interval_minutes, 120);
+}
+
+#[test]
+fn reauth_interval_minutes_environment_overrides_file() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let data_dir = directory.path().join("data");
+  fs::create_dir_all(&data_dir).unwrap();
+  fs::write(
+    data_dir.join(SERVER_CONFIG_FILENAME),
+    "reauth_interval_minutes = 120\n",
+  )
+  .unwrap();
+  let config = ServerConfig::load_with_environment(
+    &ServerOverrides {
+      data_dir: Some(data_dir),
+      ..Default::default()
+    },
+    EnvironmentOverrides {
+      reauth_interval_minutes: Some("30".into()),
+      ..Default::default()
+    },
+  )
+  .unwrap();
+  assert_eq!(config.reauth_interval_minutes, 30);
+}
+
+#[test]
+fn reauth_interval_minutes_rejects_out_of_range_values() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let overrides = ServerOverrides {
+    data_dir: Some(directory.path().join("data")),
+    ..Default::default()
+  };
+  let error = ServerConfig::load_with_environment(
+    &overrides,
+    EnvironmentOverrides {
+      reauth_interval_minutes: Some("1441".into()),
+      ..Default::default()
+    },
+  )
+  .unwrap_err();
+  assert!(
+    format!("{error:#}")
+      .contains("reauth_interval_minutes must be 0 (disabled) or between 1 and 1440"),
+    "{error:#}"
+  );
+}
+
+#[test]
+fn reauth_interval_minutes_rejects_non_numeric_environment_value() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let error = ServerConfig::load_with_environment(
+    &ServerOverrides {
+      data_dir: Some(directory.path().join("data")),
+      ..Default::default()
+    },
+    EnvironmentOverrides {
+      reauth_interval_minutes: Some("an-hour".into()),
+      ..Default::default()
+    },
+  )
+  .unwrap_err();
+  assert!(
+    format!("{error:#}").contains("invalid DOPBASE_REAUTH_INTERVAL_MINUTES"),
+    "{error:#}"
+  );
+}
+
+#[test]
 fn trusted_proxies_read_from_file_and_environment() {
   let directory = tempfile::TempDir::new().unwrap();
   let data_dir = directory.path().join("data");
@@ -886,22 +1067,31 @@ fn features_are_off_unless_the_file_or_environment_turns_them_on() {
   assert!(off.features.list().is_empty());
 
   let file = load(
-    Some("sso = true\nrbac = true\nrbac_roles = true\n"),
+    Some(
+      "sso = true\nrbac = true\nrbac_roles = true\nsecret_references = true\nsecret_editor = true\n",
+    ),
     EnvironmentOverrides::default(),
   )
   .unwrap();
   assert_eq!(file.features, Features::all());
   assert_eq!(
     file.features.list(),
-    [Feature::Sso, Feature::Rbac, Feature::RbacRoles]
+    [
+      Feature::Sso,
+      Feature::Rbac,
+      Feature::RbacRoles,
+      Feature::SecretReferences,
+      Feature::SecretEditor
+    ]
   );
 
   // The environment wins over the file.
   let environment = load(
-    Some("sso = true\nrbac = true\n"),
+    Some("sso = true\nrbac = true\nsecret_references = true\n"),
     EnvironmentOverrides {
       sso: Some("false".into()),
       rbac_roles: Some("true".into()),
+      secret_references: Some("false".into()),
       ..Default::default()
     },
   )
@@ -910,6 +1100,24 @@ fn features_are_off_unless_the_file_or_environment_turns_them_on() {
     environment.features.list(),
     [Feature::Rbac, Feature::RbacRoles]
   );
+  let references = load(
+    None,
+    EnvironmentOverrides {
+      secret_references: Some("true".into()),
+      ..Default::default()
+    },
+  )
+  .unwrap();
+  assert_eq!(references.features.list(), [Feature::SecretReferences]);
+  let editor = load(
+    Some("secret_editor = false\n"),
+    EnvironmentOverrides {
+      secret_editor: Some("true".into()),
+      ..Default::default()
+    },
+  )
+  .unwrap();
+  assert_eq!(editor.features.list(), [Feature::SecretEditor]);
 
   for (name, environment) in [
     (
@@ -930,6 +1138,20 @@ fn features_are_off_unless_the_file_or_environment_turns_them_on() {
       "invalid DOPBASE_RBAC_ROLES",
       EnvironmentOverrides {
         rbac_roles: Some("on".into()),
+        ..Default::default()
+      },
+    ),
+    (
+      "invalid DOPBASE_SECRET_REFERENCES",
+      EnvironmentOverrides {
+        secret_references: Some("yes".into()),
+        ..Default::default()
+      },
+    ),
+    (
+      "invalid DOPBASE_SECRET_EDITOR",
+      EnvironmentOverrides {
+        secret_editor: Some("on".into()),
         ..Default::default()
       },
     ),
@@ -1067,10 +1289,157 @@ fn disabled_features_block_their_capabilities() {
     rbac: true,
     rbac_roles: false,
     max_users: 0,
+    secret_references: true,
+    secret_editor: true,
   };
   let blocked: Vec<_> = gated
     .into_iter()
     .filter(|capability| roles_off.blocks(*capability))
     .collect();
   assert_eq!(blocked, [Capability::RolesManage]);
+}
+
+#[test]
+fn validation_names_the_setting_that_breaks_its_rule() {
+  for (config, setting) in [
+    (
+      ServerConfig {
+        version: 2,
+        ..Default::default()
+      },
+      "configuration version",
+    ),
+    (
+      ServerConfig {
+        public_url: "ftp://secrets.example.com".into(),
+        public_url_source: PublicUrlSource::Explicit,
+        ..Default::default()
+      },
+      "public_url must be an absolute HTTP or HTTPS URL",
+    ),
+    (
+      ServerConfig {
+        public_url: "https://localhost:8840".into(),
+        public_url_source: PublicUrlSource::LoopbackDefault,
+        ..Default::default()
+      },
+      "derived public_url",
+    ),
+    (
+      ServerConfig {
+        bind_address: "0.0.0.0:8840".into(),
+        public_url_source: PublicUrlSource::LoopbackDefault,
+        ..Default::default()
+      },
+      "non-loopback bind address",
+    ),
+    (
+      ServerConfig {
+        bind_address: "0.0.0.0:8840".into(),
+        public_url: "http://SERVER_HOST:9000".into(),
+        public_url_source: PublicUrlSource::NetworkPlaceholder,
+        ..Default::default()
+      },
+      "must use the SERVER_HOST placeholder",
+    ),
+    (
+      ServerConfig {
+        database_url: "postgres://localhost/dopbase".into(),
+        ..Default::default()
+      },
+      "database_url",
+    ),
+    (
+      ServerConfig {
+        shutdown_grace_seconds: 0,
+        ..Default::default()
+      },
+      "shutdown_grace_seconds",
+    ),
+    (
+      ServerConfig {
+        master_key: app::config::MasterKeyConfig {
+          provider: "vault".into(),
+          path: "master.key".into(),
+        },
+        ..Default::default()
+      },
+      "master-key provider",
+    ),
+    (
+      ServerConfig {
+        master_key: app::config::MasterKeyConfig {
+          provider: "file".into(),
+          path: "".into(),
+        },
+        ..Default::default()
+      },
+      "master_key.path",
+    ),
+  ] {
+    let error = config.validate().unwrap_err().to_string();
+    assert!(error.contains(setting), "{setting}: {error}");
+  }
+}
+
+#[test]
+fn a_cli_shutdown_grace_period_wins_over_the_config_file() {
+  let directory = tempfile::TempDir::new().unwrap();
+  fs::write(
+    directory.path().join(SERVER_CONFIG_FILENAME),
+    "shutdown_grace_seconds = 10\n",
+  )
+  .unwrap();
+  let overrides = ServerOverrides {
+    data_dir: Some(directory.path().to_path_buf()),
+    shutdown_grace_seconds: Some(45),
+    ..Default::default()
+  };
+
+  let config =
+    ServerConfig::load_with_environment(&overrides, EnvironmentOverrides::default()).unwrap();
+
+  assert_eq!(config.shutdown_grace_seconds, 45);
+}
+
+#[test]
+fn a_master_key_path_under_home_expands_the_tilde() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let home = std::env::home_dir().unwrap();
+  for (given, expected) in [
+    ("~", home.clone()),
+    (
+      "~/dopbase-keys/master.key",
+      home.join("dopbase-keys/master.key"),
+    ),
+  ] {
+    let overrides = ServerOverrides {
+      data_dir: Some(directory.path().to_path_buf()),
+      master_key_path: Some(given.into()),
+      ..Default::default()
+    };
+
+    let config =
+      ServerConfig::load_with_environment(&overrides, EnvironmentOverrides::default()).unwrap();
+
+    assert_eq!(config.master_key.path, expected, "{given}");
+  }
+}
+
+#[test]
+fn a_relative_master_key_path_resolves_against_the_working_directory() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let overrides = ServerOverrides {
+    data_dir: Some(directory.path().to_path_buf()),
+    master_key_path: Some("keys/master.key".into()),
+    ..Default::default()
+  };
+
+  let config =
+    ServerConfig::load_with_environment(&overrides, EnvironmentOverrides::default()).unwrap();
+
+  assert_eq!(
+    config.master_key.path,
+    std::env::current_dir().unwrap().join("keys/master.key")
+  );
 }

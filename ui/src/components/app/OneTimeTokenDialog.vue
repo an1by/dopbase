@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from "vue";
 import { AlertTriangleIcon, TerminalIcon } from "~/assets/icons";
-import { DbAlert, DbButton, DbCopyButton, DbModal } from "~/components/ui";
+import {
+  DbAlert,
+  DbButton,
+  DbCopyButton,
+  DbExpand,
+  DbModal,
+} from "~/components/ui";
 
 /**
  * OneTimeTokenDialog — shows a new token's plaintext once. It stays open
@@ -126,7 +132,9 @@ function handleCopyError(): void {
         </div>
       </dl>
 
-      <DbAlert v-if="copyError">{{ copyError }}</DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="copyError">{{ copyError }}</DbAlert>
+      </DbExpand>
     </div>
 
     <template #footer>

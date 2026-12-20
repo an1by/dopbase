@@ -190,17 +190,15 @@ pub async fn delete_stale_device_requests(
 }
 
 /// Requests still waiting for approval overall and from `client_ip`.
-pub async fn pending_device_requests(
+pub async fn pending_device_clients(
   conn: &mut SqliteConnection,
-  client_ip: Option<&str>,
   now: &str,
-) -> Result<(i64, i64), sqlx::Error> {
-  sqlx::query_as(
-    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN client_ip = $1 OR (client_ip IS NULL AND $1 IS NULL) THEN 1 ELSE 0 END), 0) FROM cli_device_requests WHERE status = 'pending' AND expires_at > $2",
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+  sqlx::query_scalar(
+    "SELECT client_ip FROM cli_device_requests WHERE status = 'pending' AND expires_at > $1",
   )
-  .bind(client_ip)
   .bind(now)
-  .fetch_one(conn)
+  .fetch_all(conn)
   .await
 }
 

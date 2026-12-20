@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parseEnvFileLines } from "./env-file";
 import { highlightEnvContent, highlightEnvLine } from "./env-highlight";
 
 /** Token shape helper: [text, type] pairs. */
@@ -59,6 +60,50 @@ describe("highlightEnvLine", () => {
       ["=", "equals"],
       ["1", "value"],
       [" # note", "comment"],
+    ]);
+  });
+
+  it("tokenizes a quoted value followed by a comment", () => {
+    expect(shape('A="x" # note')).toEqual([
+      ["A", "key"],
+      ["=", "equals"],
+      ['"x"', "quote"],
+      [" # note", "comment"],
+    ]);
+  });
+
+  it("flags text after a closing quote as an error", () => {
+    expect(shape('A="x" junk')).toEqual([
+      ["A", "key"],
+      ["=", "equals"],
+      ['"x" junk', "error"],
+    ]);
+  });
+
+  it("ends a single-quoted value at its own closing quote, not at one in the comment", () => {
+    expect(shape("A='a' # don't")).toEqual([
+      ["A", "key"],
+      ["=", "equals"],
+      ["'a'", "quote"],
+      [" # don't", "comment"],
+    ]);
+  });
+
+  it("ends a double-quoted value at its own closing quote, not at one in the comment", () => {
+    expect(shape('A="x" # say "hi" now')).toEqual([
+      ["A", "key"],
+      ["=", "equals"],
+      ['"x"', "quote"],
+      [' # say "hi" now', "comment"],
+    ]);
+  });
+
+  it("keeps spaces after a closing quote as plain text", () => {
+    expect(shape('A="x"  ')).toEqual([
+      ["A", "key"],
+      ["=", "equals"],
+      ['"x"', "quote"],
+      ["  ", "plain"],
     ]);
   });
 
@@ -133,5 +178,110 @@ describe("highlightEnvContent", () => {
     expect(lines.every((row) => !row.some((t) => t.type === "error"))).toBe(
       true,
     );
+  });
+
+  it("colors every line of a multi-line value as the value", () => {
+    const content = 'export A = "one\n\n  B=2"  # note\nC=3';
+    const lines = highlightEnvContent(content);
+
+    expect(lines.map((tokens) => tokens.map((t) => [t.text, t.type]))).toEqual([
+      [
+        ["export ", "export"],
+        ["A", "key"],
+        [" ", "plain"],
+        ["=", "equals"],
+        [" ", "plain"],
+        ['"one', "quote"],
+      ],
+      [],
+      [
+        ['  B=2"', "quote"],
+        ["  # note", "comment"],
+      ],
+      [
+        ["C", "key"],
+        ["=", "equals"],
+        ["3", "value"],
+      ],
+    ]);
+    // The overlay only lines up when the tokens spell the text exactly.
+    expect(
+      lines.map((tokens) => tokens.map((t) => t.text).join("")).join("\n"),
+    ).toBe(content);
+  });
+
+  it("marks the text after a closing quote as an error", () => {
+    const lines = highlightEnvContent('A="{\n  "a": 1\n}"');
+
+    expect(lines[1]).toEqual([
+      { text: '  "', type: "quote" },
+      { text: 'a": 1', type: "error" },
+    ]);
+    // The scan picks up again on the next line.
+    expect(lines[2]).toEqual([{ text: '}"', type: "error" }]);
+  });
+
+  it("keeps an unclosed quote to its own line", () => {
+    const lines = highlightEnvContent("A='open\nB=2");
+
+    expect(lines[0].map((token) => token.type)).toEqual([
+      "key",
+      "equals",
+      "error",
+    ]);
+    expect(lines[1].map((token) => token.type)).toEqual([
+      "key",
+      "equals",
+      "value",
+    ]);
+  });
+});
+
+describe("highlight edge cases", () => {
+  const types = (tokens: { type: string }[]) =>
+    tokens.map((token) => token.type);
+
+  it("flags a bare export with no key", () => {
+    expect(types(highlightEnvLine("export "))).toEqual(["export", "error"]);
+  });
+
+  it("keeps blank lines inside a multi-line value and colors what follows it", () => {
+    const lines = highlightEnvContent('A="one\n\ntwo" # c\nB="x\ny"  ');
+    expect(lines[1]).toEqual([]);
+    expect(types(lines[2]!)).toEqual(["quote", "comment"]);
+    expect(types(lines[4]!)).toEqual(["quote", "plain"]);
+  });
+  it("colors a middle line as the value and stops at a closing quote", () => {
+    const lines = highlightEnvContent('A="one\nmid\nend"');
+    expect(lines[1]).toEqual([{ text: "mid", type: "quote" }]);
+    expect(lines[2]).toEqual([{ text: 'end"', type: "quote" }]);
+  });
+});
+
+describe("quoted values against the parser", () => {
+  const lines = [
+    "A='a' # don't",
+    'A="x" # say "hi" now',
+    'A="a\\"b" # c',
+    'A="x"  ',
+    "A='x'",
+    'A="x" junk',
+    "A='it''s'",
+    "A='open",
+  ];
+
+  it.each(lines)(
+    "flags %s as an error only when the parser refuses it",
+    (line) => {
+      const flagged = highlightEnvLine(line).some((t) => t.type === "error");
+      expect(flagged).toBe(parseEnvFileLines(line).issues.length > 0);
+    },
+  );
+
+  it.each(lines)("spells %s back exactly", (line) => {
+    const text = highlightEnvLine(line)
+      .map((token) => token.text)
+      .join("");
+    expect(text).toBe(line);
   });
 });

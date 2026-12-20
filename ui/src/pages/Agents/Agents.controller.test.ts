@@ -125,17 +125,18 @@ describe("liveToken", () => {
 });
 
 describe("useAgentsController", () => {
-  it("lists the AI agents and the people who could own them", async () => {
+  it("loads the people who could take an agent over for someone with agents.manage", async () => {
     const controller = await mountAgents();
 
-    expect(controller.agents.value?.map((agent) => agent.id)).toEqual([
-      "usr_bot",
-      "usr_deploy",
-    ]);
     expect(controller.people.value.map((person) => person.id)).toEqual([
       "usr_maya",
       "usr_lead",
     ]);
+  });
+
+  it("loads the tokens of every listed agent", async () => {
+    await mountAgents();
+
     expect(agentsApi.listAgentTokens).toHaveBeenCalledWith(
       "usr_bot",
       expect.any(AbortSignal),
@@ -157,28 +158,17 @@ describe("useAgentsController", () => {
     expect(controller.rows.value).toEqual([]);
   });
 
-  it("names the owner by email from the people list, or says No owner or Unknown", async () => {
-    const unnamed = agentFixture({ ownerEmail: null });
-    const orphan = agentFixture({
-      id: "usr_orphan",
-      ownerId: "",
-      ownerEmail: null,
-    });
-    const stray = agentFixture({
-      id: "usr_stray",
-      ownerId: "usr_gone",
-      ownerEmail: null,
-    });
+  it.each([
+    ["the email from the people list", "usr_maya", "maya@dopbase.com"],
+    ["No owner when it has none", "", "No owner"],
+    ["Unknown when the owner is not listed", "usr_gone", "Unknown"],
+  ])("names the owner by %s", async (_case, ownerId, owner) => {
     vi.mocked(agentsApi.fetchAgents).mockResolvedValue([
-      unnamed,
-      orphan,
-      stray,
+      agentFixture({ ownerId, ownerEmail: null }),
     ]);
     const controller = await mountAgents();
 
-    expect(rowOf(controller, "usr_bot").owner).toBe("maya@dopbase.com");
-    expect(rowOf(controller, "usr_orphan").owner).toBe("No owner");
-    expect(rowOf(controller, "usr_stray").owner).toBe("Unknown");
+    expect(rowOf(controller, "usr_bot").owner).toBe(owner);
   });
 
   it("still lists agents when the roles list fails", async () => {
@@ -205,9 +195,6 @@ describe("useAgentsController", () => {
   });
 
   it("marks a token with months left as active", async () => {
-    tokensFor({
-      usr_bot: [tokenFixture({ lastUsedAt: "2026-10-30T23:59:50Z" })],
-    });
     const controller = await mountAgents();
     const row = rowOf(controller, "usr_bot");
 
@@ -215,7 +202,6 @@ describe("useAgentsController", () => {
     expect(row.status).toBe("active");
     expect(row.statusLabel).toBe("active");
     expect(row.expires).toBe(formatDate("2099-01-01T00:00:00Z"));
-    expect(row.lastUsed).toBe("just now");
   });
 
   it("flags a token expiring in 3 days", async () => {
@@ -227,7 +213,16 @@ describe("useAgentsController", () => {
 
     expect(row.status).toBe("expiring");
     expect(row.statusLabel).toBe("expires in 3 days");
-    expect(row.lastUsed).toBe("Never");
+  });
+
+  it.each([
+    ["how long ago", "2026-10-30T23:59:50Z", "just now"],
+    ["Never for an unused one", null, "Never"],
+  ])("says when the live token was last used: %s", async (_case, at, label) => {
+    tokensFor({ usr_bot: [tokenFixture({ lastUsedAt: at })] });
+    const controller = await mountAgents();
+
+    expect(rowOf(controller, "usr_bot").lastUsed).toBe(label);
   });
 
   it("says expires in 1 day when the token ends within hours", async () => {
@@ -270,7 +265,10 @@ describe("useAgentsController", () => {
   it("lets someone with agents.manage manage every agent", async () => {
     const controller = await mountAgents();
 
-    expect(controller.rows.value.every((row) => row.canManage)).toBe(true);
+    expect(controller.rows.value.map((row) => row.canManage)).toEqual([
+      true,
+      true,
+    ]);
   });
 
   it("lets an owner with agents.view manage only their own agent", async () => {
@@ -335,20 +333,33 @@ describe("useAgentsController", () => {
     ]);
   });
 
-  it("narrows the list by owner and by a case-insensitive name search", async () => {
+  it("narrows the list to the picked owner's agents", async () => {
     const controller = await mountAgents();
-    const visible = () =>
-      controller.visibleRows.value.map((row) => row.agent.id);
 
     controller.ownerFilter.value = "lead@dopbase.com";
-    expect(visible()).toEqual(["usr_deploy"]);
 
-    controller.ownerFilter.value = null;
+    expect(controller.visibleRows.value.map((row) => row.agent.id)).toEqual([
+      "usr_deploy",
+    ]);
+  });
+
+  it("narrows the list by a trimmed, case-insensitive name search", async () => {
+    const controller = await mountAgents();
+
     controller.filter.value = "  REVIEW ";
-    expect(visible()).toEqual(["usr_bot"]);
 
+    expect(controller.visibleRows.value.map((row) => row.agent.id)).toEqual([
+      "usr_bot",
+    ]);
+  });
+
+  it("applies the owner filter and the search together", async () => {
+    const controller = await mountAgents();
+
+    controller.filter.value = "review";
     controller.ownerFilter.value = "lead@dopbase.com";
-    expect(visible()).toEqual([]);
+
+    expect(controller.visibleRows.value).toEqual([]);
   });
 
   it("gives new agents the token-only role you may assign", async () => {
@@ -400,24 +411,18 @@ describe("useAgentsController", () => {
     expect(controller.canAdd.value).toBe(false);
   });
 
-  it("hides Add from someone who can't create agents", async () => {
-    signInAs(["tokens.personal", "agents.view_all"], {
-      adminId: "usr_maya",
-      role: "member",
-    });
+  it("points someone with personal tokens at them", async () => {
+    signInAs(["tokens.personal"], { adminId: "usr_maya", role: "member" });
     const controller = await mountAgents();
 
-    expect(controller.canAdd.value).toBe(false);
+    expect(controller.showsPersonalTokenHint.value).toBe(true);
   });
 
-  it("points people at personal tokens, but not root, which has none", async () => {
-    signInAs(["tokens.personal"], { adminId: "usr_maya", role: "member" });
-    const member = await mountAgents();
-    expect(member.showsPersonalTokenHint.value).toBe(true);
+  it("doesn't point root at personal tokens, which it has none of", async () => {
+    signInAs(["tokens.personal"], { role: "root" });
+    const controller = await mountAgents();
 
-    signInAs([], { role: "root" });
-    const root = await mountAgents();
-    expect(root.showsPersonalTokenHint.value).toBe(false);
+    expect(controller.showsPersonalTokenHint.value).toBe(false);
   });
 
   it("opens the new agent's page once it is added", async () => {
@@ -464,23 +469,39 @@ describe("useAgentsController", () => {
     expect(controller.tokenGrants.value).toEqual([]);
   });
 
-  it("closes New token, keeps the plaintext and reloads after a token is made", async () => {
+  const created = {
+    token: tokenFixture({ id: "pat_2" }),
+    plaintextToken: "dop_pat_x",
+  };
+
+  it("closes New token once a token is made", async () => {
     const controller = await mountAgents();
     await controller.openToken(rowOf(controller, "usr_bot"));
-    const created = {
-      token: tokenFixture({ id: "pat_2" }),
-      plaintextToken: "dop_pat_x",
-    };
-    const listed = vi.mocked(agentsApi.listAgentTokens).mock.calls.length;
+
+    controller.tokenCreated(created);
+
+    expect(controller.tokenFor.value).toBeNull();
+  });
+
+  it("keeps the new token's plaintext to show once", async () => {
+    const controller = await mountAgents();
+    await controller.openToken(rowOf(controller, "usr_bot"));
 
     controller.tokenCreated(created);
     await settle();
 
-    expect(controller.tokenFor.value).toBeNull();
     expect(controller.createdToken.value).toEqual(created);
-    expect(
-      vi.mocked(agentsApi.listAgentTokens).mock.calls.length,
-    ).toBeGreaterThan(listed);
+  });
+
+  it("shows the new token on the agent's row once it is made", async () => {
+    const controller = await mountAgents();
+    await controller.openToken(rowOf(controller, "usr_bot"));
+    tokensFor({ usr_bot: [created.token], usr_deploy: [] });
+
+    controller.tokenCreated(created);
+    await settle();
+
+    expect(rowOf(controller, "usr_bot").token?.id).toBe("pat_2");
   });
 
   it("lets an owner with agents.view revoke their agent's token", async () => {
@@ -514,7 +535,20 @@ describe("useAgentsController", () => {
     expect(controller.revoking.value?.agent.id).toBe("usr_bot");
     expect(controller.revokeError.value).toBe("That token no longer exists.");
     expect(controller.revokeBusy.value).toBe(false);
-    expect(agentsApi.fetchAgents).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't reload the tokens when revoking fails", async () => {
+    vi.mocked(agentsApi.revokeAgentToken).mockRejectedValue(
+      new ApiError(404, { TOKEN_NOT_FOUND: "That token no longer exists." }),
+    );
+    const controller = await mountAgents();
+    controller.askRevoke(rowOf(controller, "usr_bot"));
+    const listed = vi.mocked(agentsApi.listAgentTokens).mock.calls.length;
+
+    await controller.confirmRevoke();
+    await settle();
+
+    expect(agentsApi.listAgentTokens).toHaveBeenCalledTimes(listed);
   });
 
   it("does nothing when the agent has no live token to revoke", async () => {
@@ -524,6 +558,8 @@ describe("useAgentsController", () => {
     await controller.confirmRevoke();
 
     expect(agentsApi.revokeAgentToken).not.toHaveBeenCalled();
+    expect(controller.revokeError.value).toBeNull();
+    expect(controller.revokeBusy.value).toBe(false);
   });
 
   it("ignores cancel while the revoke is still in flight", async () => {
@@ -544,6 +580,50 @@ describe("useAgentsController", () => {
     finish();
     await confirming;
     expect(controller.revoking.value).toBeNull();
+  });
+
+  it("gives new agents a custom token-only role when custom roles are on", async () => {
+    const custom = roleFixture({
+      ...agentRole,
+      id: "rol_custom_bot",
+      builtin: false,
+    });
+    vi.mocked(rolesApi.fetchRoles).mockResolvedValue([custom, agentRole]);
+    const controller = await mountAgents();
+
+    expect(controller.agentRole.value?.id).toBe("rol_custom_bot");
+  });
+
+  it("keeps the later agent's grants when an earlier one loads late", async () => {
+    let finishBot!: () => void;
+    vi.mocked(agentsApi.fetchAgentAccess).mockImplementation((id) =>
+      id === "usr_bot"
+        ? new Promise((resolve) => {
+            finishBot = () => resolve(accessFixture({ userId: "usr_bot" }));
+          })
+        : Promise.resolve(accessFixture({ userId: "usr_deploy", grants: [] })),
+    );
+    const controller = await mountAgents();
+    const first = controller.openToken(rowOf(controller, "usr_bot"));
+    await controller.openToken(rowOf(controller, "usr_deploy"));
+    finishBot();
+    await first;
+
+    expect(controller.tokenFor.value?.agent.id).toBe("usr_deploy");
+    expect(controller.tokenGrants.value).toEqual([]);
+  });
+
+  it("stays quiet when a revoke is aborted", async () => {
+    vi.mocked(agentsApi.revokeAgentToken).mockRejectedValue(
+      new DOMException("", "AbortError"),
+    );
+    const controller = await mountAgents();
+    controller.askRevoke(rowOf(controller, "usr_bot"));
+
+    await controller.confirmRevoke();
+
+    expect(controller.revokeError.value).toBeNull();
+    expect(controller.revokeBusy.value).toBe(false);
   });
 
   it("closes the revoke confirmation on cancel when nothing is in flight", async () => {

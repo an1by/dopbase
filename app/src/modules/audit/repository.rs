@@ -7,6 +7,9 @@ pub enum Visibility<'a> {
   /// Instance events, the reader's own, and events on `projects` apart
   /// from those of the `hidden` environments in them, which the reader
   /// can't reach. Events of an environment deleted since still show.
+  /// An event with an environment and no project is not an instance event:
+  /// up to 0.2.2 a token made for an environment was recorded that way, and
+  /// the record can't say which project it belongs to, so it stays hidden.
   Scoped {
     actor_id: &'a str,
     projects: Vec<String>,
@@ -80,7 +83,7 @@ pub async fn list(
       projects,
       hidden,
     } => {
-      query.push(" AND (project_id IS NULL OR actor_id = ");
+      query.push(" AND ((project_id IS NULL AND environment_id IS NULL) OR actor_id = ");
       query.push_bind((*actor_id).to_owned());
       if !projects.is_empty() {
         query.push(" OR (project_id IN (");

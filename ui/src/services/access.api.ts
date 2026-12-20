@@ -51,7 +51,8 @@ export type Capability =
  * A part of Dopbase the server can turn off. The session lists the ones
  * that are on.
  */
-export type Feature = "sso" | "rbac" | "rbac.roles";
+export type Feature =
+  "sso" | "rbac" | "rbac.roles" | "secret_references" | "secret_editor";
 
 /** A person, an AI agent or a group. */
 export type PrincipalType = "user" | "agent" | "group";

@@ -34,6 +34,8 @@ async fn test_app_with_ui(
     docs_enabled,
     web_ui_enabled,
     features: app::services::features::Features::all(),
+    // Re-authentication is off by default; these tests check the prompt.
+    reauth_interval_minutes: 10,
     ..ServerConfig::default()
   };
   let state = server::build_setup_state(config).await.unwrap();
@@ -99,6 +101,37 @@ async fn get(
 ) -> axum::response::Response {
   let request = Request::builder().uri(path).body(Body::empty()).unwrap();
   router.clone().oneshot(request).await.unwrap()
+}
+
+/// Takes every pooled database connection but one, as a busy server would.
+/// A request that holds one connection and asks for a second then waits out
+/// the pool's timeout. Drop the result to give them back.
+async fn hold_all_but_one_connection(
+  state: &app::state::AppState
+) -> Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
+  let pool = state.db.pool();
+  let mut held = Vec::new();
+  for _ in 1..pool.options().get_max_connections() {
+    held.push(pool.acquire().await.unwrap());
+  }
+  held
+}
+
+/// After the pool closed its idle connections, a deleted database fails
+/// the next connection before any pool hook runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_request_that_fails_on_a_deleted_database_reports_it_gone() {
+  let (directory, state, router) = test_app().await;
+  let pool = state.db.pool();
+  while pool.num_idle() > 0 {
+    pool.acquire().await.unwrap().detach();
+  }
+  std::fs::remove_file(directory.path().join("dopbase.db")).unwrap();
+
+  let response = get(&router, app::constants::api::bootstrap::STATUS).await;
+  assert_eq!(response.status(), 500);
+  assert!(state.db.is_gone());
 }
 
 async fn admin_environment() -> (TempDir, app::state::AppState, Router, String, String) {
@@ -1307,9 +1340,9 @@ async fn wrong_logins_count_down_the_same_way_for_unknown_emails() {
   };
   let expected = [
     "Email or password is wrong.",
-    "Email or password is wrong. 3 more tries, then a 15-minute pause.",
-    "Email or password is wrong. 2 more tries, then a 15-minute pause.",
-    "Email or password is wrong. 1 more try, then a 15-minute pause.",
+    "Email or password is wrong. 3 more tries, then a 5-minute pause.",
+    "Email or password is wrong. 2 more tries, then a 5-minute pause.",
+    "Email or password is wrong. 1 more try, then a 5-minute pause.",
     "Email or password is wrong.",
   ];
   for message in expected {
@@ -1329,10 +1362,172 @@ async fn wrong_logins_count_down_the_same_way_for_unknown_emails() {
     let (status, body) = login(email, password).await;
     assert_eq!(status, 429, "{email}");
     assert_eq!(
-      body["error"]["RATE_LIMITED"], "Too many tries. Wait 15 minutes, then try again.",
+      body["error"]["RATE_LIMITED"], "Too many tries. Wait 5 minutes, then try again.",
       "{email}"
     );
   }
+  state.db.close().await;
+}
+
+/// A password sign-in from `address`, the way a real connection arrives.
+async fn login_from(
+  router: &Router,
+  address: &str,
+  email: &str,
+  password: &str,
+) -> (u16, Value, axum::http::HeaderMap) {
+  let mut request = Request::builder()
+    .method("POST")
+    .uri("/api/v1/auth/login")
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Body::from(
+      json!({"email":email,"password":password,"sessionKind":"cli"}).to_string(),
+    ))
+    .unwrap();
+  request.extensions_mut().insert(axum::extract::ConnectInfo(
+    address.parse::<std::net::SocketAddr>().unwrap(),
+  ));
+  let response = router.clone().oneshot(request).await.unwrap();
+  let status = response.status().as_u16();
+  let headers = response.headers().clone();
+  let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+  (status, serde_json::from_slice(&bytes).unwrap(), headers)
+}
+
+// Pentest 2026-11 vuln-0001: five wrong passwords for an email used to pause
+// it for everyone, so anyone who knew the address could keep its owner out.
+#[tokio::test]
+async fn wrong_logins_from_one_address_do_not_lock_out_another() {
+  const EMAIL: &str = "admin@dopbase.com";
+  const ATTACKER: &str = "198.51.100.7:4000";
+  let (_directory, state, router) = test_app().await;
+  bootstrap_admin(&state, &router).await;
+  for _ in 0..5 {
+    let (status, _, headers) = login_from(&router, ATTACKER, EMAIL, "wrong-password").await;
+    assert_eq!(status, 401);
+    assert!(headers.get(header::RETRY_AFTER).is_none());
+  }
+  // That address is paused, even with the right password, and is told for
+  // how long.
+  let (status, body, headers) = login_from(&router, ATTACKER, EMAIL, "correct-horse-123").await;
+  assert_eq!(status, 429, "{body}");
+  let wait: u64 = headers[header::RETRY_AFTER]
+    .to_str()
+    .unwrap()
+    .parse()
+    .unwrap();
+  assert!((1..=300).contains(&wait), "{wait}");
+  // Another port on the same address is the same client.
+  let (status, _, _) = login_from(&router, "198.51.100.7:4001", EMAIL, "correct-horse-123").await;
+  assert_eq!(status, 429);
+
+  // The owner, somewhere else, still gets in, with a full count of their own.
+  let (status, body, _) = login_from(&router, "203.0.113.9:4000", EMAIL, "wrong-password").await;
+  assert_eq!(status, 401);
+  assert_eq!(
+    body["error"]["AUTHENTICATION_INVALID"],
+    "Email or password is wrong."
+  );
+  let (status, body, _) = login_from(&router, "203.0.113.9:4000", EMAIL, "correct-horse-123").await;
+  assert_eq!(status, 200, "{body}");
+  state.db.close().await;
+}
+
+// An email is the caller's to choose. One shaped like another client's
+// budget key must not open that budget with the shared ceiling.
+#[tokio::test]
+async fn an_email_shaped_like_a_budget_key_gets_no_extra_tries() {
+  let (_directory, state, router) = test_app().await;
+  bootstrap_admin(&state, &router).await;
+  let login = |email: &'static str| {
+    let router = router.clone();
+    async move {
+      call(
+        &router,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(json!({"email":email,"password":"wrong-password","sessionKind":"cli"})),
+      )
+      .await
+      .0
+    }
+  };
+  // In-process requests carry no client address, so their bucket is
+  // `unknown`. Whether or not the email is accepted, it opens nothing.
+  let shaped = login("unknown:admin@dopbase.com").await;
+  assert!(shaped == 401 || shaped == 422, "{shaped}");
+  for _ in 0..5 {
+    assert_eq!(login("admin@dopbase.com").await, 401);
+  }
+  assert_eq!(login("admin@dopbase.com").await, 429);
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn ipv6_clients_share_one_login_budget_per_64() {
+  const EMAIL: &str = "admin@dopbase.com";
+  let (_directory, state, router) = test_app().await;
+  bootstrap_admin(&state, &router).await;
+  for host in 1..=5 {
+    let address = format!("[2001:db8:1:2::{host}]:4000");
+    let (status, _, _) = login_from(&router, &address, EMAIL, "wrong-password").await;
+    assert_eq!(status, 401);
+  }
+  // A new address in the same /64 is not a new client.
+  let (status, _, _) = login_from(
+    &router,
+    "[2001:db8:1:2::99]:4000",
+    EMAIL,
+    "correct-horse-123",
+  )
+  .await;
+  assert_eq!(status, 429);
+  let (status, _, _) = login_from(
+    &router,
+    "[2001:db8:1:3::1]:4000",
+    EMAIL,
+    "correct-horse-123",
+  )
+  .await;
+  assert_eq!(status, 200);
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn wrong_logins_spread_over_many_addresses_still_run_out() {
+  const EMAIL: &str = "admin@dopbase.com";
+  let (_directory, state, router) = test_app().await;
+  bootstrap_admin(&state, &router).await;
+  // The first miss opens the budget every address shares for this email.
+  let (status, _, _) = login_from(&router, "198.51.100.1:4000", EMAIL, "wrong-password").await;
+  assert_eq!(status, 401);
+  // Stand in for the other 48 misses of a flood from many addresses.
+  let shared = format!("login-all:{EMAIL}");
+  for _ in 0..48 {
+    state.rate_limiter.failure(&shared).await;
+  }
+  // One miss before the ceiling, a fresh address is told so.
+  let (status, body, _) = login_from(&router, "198.51.100.2:4000", EMAIL, "wrong-password").await;
+  assert_eq!(status, 401);
+  assert_eq!(
+    body["error"]["AUTHENTICATION_INVALID"],
+    "Email or password is wrong."
+  );
+  // Fifty misses in the window: the email pauses for everyone.
+  let (status, body, headers) =
+    login_from(&router, "203.0.113.9:4000", EMAIL, "correct-horse-123").await;
+  assert_eq!(status, 429, "{body}");
+  assert!(headers.get(header::RETRY_AFTER).is_some());
+  // Another email is not held back.
+  let (status, _, _) = login_from(
+    &router,
+    "203.0.113.9:4000",
+    "ghost@dopbase.com",
+    "wrong-password",
+  )
+  .await;
+  assert_eq!(status, 401);
   state.db.close().await;
 }
 
@@ -1359,6 +1554,104 @@ async fn security_headers_are_applied_to_every_response() {
   assert_eq!(status, 200);
   assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
   assert_eq!(headers.get("cache-control").unwrap(), "no-cache");
+  state.db.close().await;
+}
+
+const TEST_PROJECTS: app::services::error_reporting::Projects =
+  app::services::error_reporting::Projects {
+    server: "https://key@o1.ingest.sentry.test/1",
+    ui: "https://key@o1.ingest.sentry.test/2",
+  };
+
+/// A router over the same instance with error reporting on or off.
+fn with_error_reporting(
+  state: &app::state::AppState,
+  error_reporting: Option<app::services::error_reporting::Projects>,
+) -> Router {
+  let mut config = (*state.config).clone();
+  config.error_reporting = error_reporting;
+  let mut state = state.clone();
+  state.config = std::sync::Arc::new(config);
+  server::router(state)
+}
+
+async fn content_security_policy(router: &Router) -> String {
+  let (_, _, headers) = call(router, "GET", "/", None, None).await;
+  headers
+    .get("content-security-policy")
+    .unwrap()
+    .to_str()
+    .unwrap()
+    .to_owned()
+}
+
+#[tokio::test]
+async fn the_web_ui_may_reach_its_sentry_project_when_error_reporting_is_on() {
+  let (_directory, state, _router) = test_app().await;
+  let policy = content_security_policy(&with_error_reporting(&state, Some(TEST_PROJECTS))).await;
+  assert!(
+    policy.contains("connect-src 'self' https://o1.ingest.sentry.test;"),
+    "{policy}"
+  );
+  // Only the ingest origin is added; the UI starts no workers.
+  assert!(!policy.contains("worker-src"), "{policy}");
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn the_web_ui_reaches_only_its_own_server_when_error_reporting_is_off() {
+  let (_directory, state, _router) = test_app().await;
+  let policy = content_security_policy(&with_error_reporting(&state, None)).await;
+  assert!(policy.contains("connect-src 'self';"), "{policy}");
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn a_ui_dsn_that_does_not_parse_keeps_the_strict_policy() {
+  let (_directory, state, _router) = test_app().await;
+  let projects = app::services::error_reporting::Projects {
+    ui: "not a dsn",
+    ..TEST_PROJECTS
+  };
+  let policy = content_security_policy(&with_error_reporting(&state, Some(projects))).await;
+  assert!(policy.contains("connect-src 'self';"), "{policy}");
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn bootstrap_status_gives_the_web_ui_its_sentry_project_when_reporting_is_on() {
+  let (_directory, state, _router) = test_app().await;
+  let (status, body, _) = call(
+    &with_error_reporting(&state, Some(TEST_PROJECTS)),
+    "GET",
+    "/api/v1/bootstrap/status",
+    None,
+    None,
+  )
+  .await;
+  assert_eq!(status, 200);
+  let reporting = &body["data"]["errorReporting"];
+  assert_eq!(reporting["dsn"], TEST_PROJECTS.ui);
+  assert_eq!(
+    reporting["release"],
+    app::services::error_reporting::RELEASE
+  );
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn bootstrap_status_names_no_sentry_project_when_reporting_is_off() {
+  let (_directory, state, _router) = test_app().await;
+  let (status, body, _) = call(
+    &with_error_reporting(&state, None),
+    "GET",
+    "/api/v1/bootstrap/status",
+    None,
+    None,
+  )
+  .await;
+  assert_eq!(status, 200);
+  assert_eq!(body["data"], json!({"state": "setupRequired"}));
   state.db.close().await;
 }
 
@@ -1651,26 +1944,50 @@ mod audit_scope;
 mod auth_cli_device;
 #[path = "modules/auth/launch.rs"]
 mod auth_launch;
+#[path = "modules/auth/passwords.rs"]
+mod auth_passwords;
+#[path = "modules/auth/sessions.rs"]
+mod auth_sessions;
 #[path = "modules/bootstrap/setup_token.rs"]
 mod bootstrap_setup_token;
 #[path = "modules/grants/access.rs"]
 mod grants_access;
 #[path = "modules/groups/members.rs"]
 mod groups_members;
+#[path = "modules/groups/update.rs"]
+mod groups_update;
+#[path = "modules/instance/factory_reset.rs"]
+mod instance_factory_reset;
 #[path = "modules/instance/status.rs"]
 mod instance_status;
 #[path = "middlewares/cli_version.rs"]
 mod middlewares_cli_version;
+#[path = "middlewares/error_reporting.rs"]
+mod middlewares_error_reporting;
+#[path = "support/permissions.rs"]
+mod permissions;
 #[path = "modules/roles/custom.rs"]
 mod roles_custom;
+#[path = "modules/roles/settings.rs"]
+mod roles_settings;
 #[path = "modules/runtime/secrets.rs"]
 mod runtime_secrets;
+#[path = "modules/secrets/checks.rs"]
+mod secrets_checks;
 #[path = "modules/secrets/compare.rs"]
 mod secrets_compare;
 #[path = "modules/secrets/copy.rs"]
 mod secrets_copy;
+#[path = "modules/secrets/export.rs"]
+mod secrets_export;
+#[path = "modules/secrets/files.rs"]
+mod secrets_files;
+#[path = "modules/secrets/generate.rs"]
+mod secrets_generate;
 #[path = "modules/secrets/import.rs"]
 mod secrets_import;
+#[path = "modules/secrets/references.rs"]
+mod secrets_references;
 #[path = "modules/secrets/versions.rs"]
 mod secrets_versions;
 #[path = "modules/sso/attacks.rs"]
@@ -1681,10 +1998,18 @@ mod sso_login;
 mod sso_passwords;
 #[path = "modules/sso/presets.rs"]
 mod sso_presets;
+#[path = "modules/sso/refusals.rs"]
+mod sso_refusals;
 #[path = "modules/tokens/names.rs"]
 mod tokens_names;
+#[path = "modules/tokens/personal/refusals.rs"]
+mod tokens_personal_refusals;
 #[path = "modules/tokens/personal/tokens.rs"]
 mod tokens_personal_tokens;
+#[path = "modules/tokens/runner.rs"]
+mod tokens_runner;
+#[path = "modules/users/changes.rs"]
+mod users_changes;
 #[path = "modules/users/lifecycle.rs"]
 mod users_lifecycle;
 #[path = "modules/users/limit.rs"]

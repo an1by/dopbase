@@ -94,15 +94,15 @@ pub async fn for_project(
 }
 
 /// An account's own grants and those of its groups.
-pub async fn for_user(
-  pool: &SqlitePool,
+pub async fn for_user<'e>(
+  executor: impl sqlx::SqliteExecutor<'e>,
   user_id: &str,
 ) -> Result<Vec<GrantResponse>, sqlx::Error> {
   let rows = sqlx::query_as(&format!(
     "{SELECT} WHERE g.account_id = $1 OR g.group_id IN (SELECT group_id FROM group_members WHERE account_id = $1) ORDER BY scope_label, g.group_id IS NOT NULL"
   ))
   .bind(user_id)
-  .fetch_all(pool)
+  .fetch_all(executor)
   .await?;
   Ok(responses(rows))
 }

@@ -16,11 +16,16 @@ import { ApiClient } from "../harness/api.ts";
 import type { Level } from "../harness/helpers.ts";
 import { startServer } from "../harness/server.ts";
 
-/** Every optional feature on: people and groups, custom roles, SSO. */
+/**
+ * Every optional feature on: people and groups, custom roles, SSO, secret
+ * references and the .env editor.
+ */
 export const ALL_FEATURES: Record<string, string> = {
   DOPBASE_RBAC: "true",
   DOPBASE_RBAC_ROLES: "true",
   DOPBASE_SSO: "true",
+  DOPBASE_SECRET_REFERENCES: "true",
+  DOPBASE_SECRET_EDITOR: "true",
 };
 
 export const QUIET = { record: false } as const;
@@ -167,6 +172,24 @@ export type AuditEvent = {
   createdAt: string;
   seq: number;
 };
+
+/** Removes the all-projects grant root gives every Admin it creates. */
+export async function dropStartingGrant(
+  app: App,
+  userId: string,
+): Promise<void> {
+  const access = await app.api.must(
+    "GET",
+    `/users/${userId}/access`,
+    undefined,
+    QUIET,
+  );
+  for (const g of access.grants) {
+    if (g.scopeType === "all") {
+      await app.api.must("DELETE", `/grants/${g.id}`, undefined, QUIET);
+    }
+  }
+}
 
 /** Root's view of the audit log, newest first, filtered by `query`. */
 export async function auditEvents(

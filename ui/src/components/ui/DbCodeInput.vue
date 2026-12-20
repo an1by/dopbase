@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from "vue";
+import DbExpand from "./DbExpand.vue";
 
 /**
  * DbCodeInput — one box per character for a short code read off another
- * screen, like the code `dopbase login` prints. Typing moves to the next
- * box, Backspace and the arrow keys move back, and pasting the whole code
- * (with or without its dash, in any case) fills every box. Only characters
- * in `alphabet` are accepted.
+ * screen, like the code `dopbase login` prints. The boxes share the full
+ * width of the row, with a dash after every `groupSize` so the code reads
+ * as the terminal prints it. Typing moves to the next box, Backspace and
+ * the arrow keys move back, and pasting the whole code (with or without its
+ * dash, in any case) fills every box. Only characters in `alphabet` are
+ * accepted.
  *
  * The model is the bare code without separators, upper case.
  */
@@ -153,12 +156,12 @@ defineExpose({ focus: () => focusBox(props.modelValue.length) });
     <div
       role="group"
       :aria-label="label"
-      class="flex items-center justify-center gap-1.5 sm:gap-2">
+      class="flex w-full items-center gap-1.5 sm:gap-2">
       <template v-for="(character, index) in characters" :key="index">
         <span
           v-if="index > 0 && index % groupSize === 0"
           aria-hidden="true"
-          class="mx-0.5 h-0.5 w-3 rounded-full bg-ink-faint sm:mx-1" />
+          class="mx-0.5 h-0.5 w-2.5 shrink-0 rounded-full bg-ink-faint sm:mx-1 sm:w-3" />
         <input
           :ref="(element) => setBox(element, index)"
           :value="character"
@@ -170,8 +173,12 @@ defineExpose({ focus: () => focusBox(props.modelValue.length) });
           spellcheck="false"
           inputmode="text"
           maxlength="1"
-          class="h-12 w-9 rounded-control bg-raised text-center font-mono text-xl font-semibold text-ink-strong caret-accent outline-none transition-colors duration-150 focus:bg-line focus:outline-2 focus:outline-solid focus:outline-accent disabled:opacity-50 sm:h-14 sm:w-11 sm:text-2xl"
-          :class="error ? 'bg-crit/15 focus:outline-crit' : ''"
+          class="h-14 min-w-0 flex-1 rounded-control border bg-raised/60 text-center font-mono text-xl font-semibold text-ink-strong caret-accent outline-none transition-[border-color,box-shadow,background-color] duration-150 focus:bg-raised disabled:opacity-50 sm:h-[62px] sm:text-2xl"
+          :class="
+            error
+              ? 'border-crit/70 bg-crit/10 focus:shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-crit),transparent_80%)]'
+              : 'border-line hover:border-line-strong focus:border-accent focus:shadow-[0_0_0_3px_var(--color-accent-soft)]'
+          "
           :data-testid="`code-box-${index}`"
           @input="onInput(index, $event)"
           @paste="onPaste(index, $event)"
@@ -179,8 +186,10 @@ defineExpose({ focus: () => focusBox(props.modelValue.length) });
           @focus="onFocus(index)" />
       </template>
     </div>
-    <p v-if="error" role="alert" class="text-center text-xs text-crit">
-      {{ error }}
-    </p>
+    <DbExpand gap="0.5rem">
+      <p v-if="error" role="alert" class="text-xs text-crit">
+        {{ error }}
+      </p>
+    </DbExpand>
   </div>
 </template>

@@ -165,20 +165,36 @@ describe("useSettingsPanelController", () => {
     ]);
   });
 
-  it("turns protection on and off", async () => {
+  it.each([true, false])("sends protection %s and reloads", async (value) => {
     vi.mocked(environmentsApi.setEnvironmentProtected).mockResolvedValue(dev);
     const c = panel();
 
-    await c.setProtected(dev, true);
+    await c.setProtected(dev, value);
 
     expect(environmentsApi.setEnvironmentProtected).toHaveBeenCalledWith(
       "env_dev",
-      true,
+      value,
     );
-    expect(changed).toHaveBeenCalled();
+    expect(changed).toHaveBeenCalledTimes(1);
   });
 
-  it("lists what deleting an environment removes, then deletes it", async () => {
+  it("lists what deleting an environment removes", async () => {
+    const c = panel();
+    await vi.waitFor(() => expect(c.stats.value.env_dev).toBeDefined());
+    await vi.waitFor(() =>
+      expect(c.projectDeleteSummary.value).toContain("2 grants"),
+    );
+
+    c.startDelete({ kind: "environment", environment: dev });
+
+    expect(c.deleteCounts.value).toEqual([
+      { label: "secrets and their history", count: 2 },
+      { label: "runner tokens", count: 0 },
+      { label: "grants on this environment", count: 0 },
+    ]);
+  });
+
+  it("deletes the environment and reloads the page", async () => {
     vi.mocked(environmentsApi.deleteEnvironment).mockResolvedValue({
       projects: 0,
       environments: 1,
@@ -186,22 +202,13 @@ describe("useSettingsPanelController", () => {
       tokens: 1,
     });
     const c = panel();
-    await vi.waitFor(() => expect(c.stats.value.env_prod).toBeDefined());
-    await vi.waitFor(() =>
-      expect(c.projectDeleteSummary.value).toContain("2 grants"),
-    );
-
     c.startDelete({ kind: "environment", environment: prod });
-    expect(c.deleteCounts.value).toEqual([
-      { label: "secret and its history", count: 1 },
-      { label: "runner token", count: 1 },
-      { label: "grant on this environment", count: 1 },
-    ]);
 
     await c.confirmDelete();
+
     expect(environmentsApi.deleteEnvironment).toHaveBeenCalledWith("env_prod");
     expect(c.deleting.value).toBeNull();
-    expect(changed).toHaveBeenCalled();
+    expect(changed).toHaveBeenCalledOnce();
   });
 
   it("deletes the project and goes back to Projects", async () => {
@@ -237,5 +244,192 @@ describe("useSettingsPanelController", () => {
       "development",
     );
     expect(changed).toHaveBeenCalledTimes(2);
+  });
+  it("doesn't rename when the name is unchanged", async () => {
+    const c = panel();
+
+    await c.saveName();
+
+    expect(projectsApi.renameProject).not.toHaveBeenCalled();
+  });
+
+  it("explains a failed rename", async () => {
+    vi.mocked(projectsApi.renameProject).mockRejectedValue(new Error(""));
+    const c = panel();
+
+    c.name.value = "billing";
+    await c.saveName();
+
+    expect(c.nameError.value).toBe("Could not rename the project.");
+  });
+
+  it("explains a failed protection change", async () => {
+    vi.mocked(environmentsApi.setEnvironmentProtected).mockRejectedValue(
+      new Error(""),
+    );
+    const c = panel();
+
+    await c.setProtected(dev, true);
+
+    expect(c.actionError.value).toBe(
+      "Could not change the environment's protection.",
+    );
+  });
+
+  it("deletes nothing when no delete was started", async () => {
+    const c = panel();
+
+    await c.confirmDelete();
+
+    expect(environmentsApi.deleteEnvironment).not.toHaveBeenCalled();
+    expect(projectsApi.deleteProject).not.toHaveBeenCalled();
+  });
+
+  it("explains a failed environment delete", async () => {
+    vi.mocked(environmentsApi.deleteEnvironment).mockRejectedValue(
+      new Error(""),
+    );
+    const c = panel();
+
+    c.startDelete({ kind: "environment", environment: dev });
+    await c.confirmDelete();
+
+    expect(c.deleteError.value).toBe("The environment could not be deleted.");
+  });
+
+  it("explains a failed project delete", async () => {
+    vi.mocked(projectsApi.deleteProject).mockRejectedValue(new Error(""));
+    const c = panel();
+
+    c.startDelete({ kind: "project" });
+    await c.confirmDelete();
+
+    expect(c.deleteError.value).toBe("The project could not be deleted.");
+  });
+
+  it("closes a delete that failed when cancelled", async () => {
+    vi.mocked(projectsApi.deleteProject).mockRejectedValue(new Error(""));
+    const c = panel();
+    c.startDelete({ kind: "project" });
+    await c.confirmDelete();
+
+    c.cancelDelete();
+
+    expect(c.deleting.value).toBeNull();
+  });
+
+  function withoutProject() {
+    changed = vi.fn();
+    return mountController(() =>
+      useSettingsPanelController(ref(null), ref([]), changed),
+    ).controller;
+  }
+
+  it("creates no environment while no project is open", async () => {
+    const c = withoutProject();
+    c.dialog.value = { kind: "new-environment" };
+
+    await expect(c.submitName("qa")).resolves.toBeUndefined();
+
+    expect(environmentsApi.createEnvironment).not.toHaveBeenCalled();
+  });
+
+  it("counts zero of everything in a project without environments", () => {
+    const c = withoutProject();
+
+    c.startDelete({ kind: "project" });
+
+    expect(c.deleteCounts.value.map((part) => part.count)).toEqual([
+      0, 0, 0, 0,
+    ]);
+  });
+
+  it("leaves the name empty while no project is open", () => {
+    expect(withoutProject().name.value).toBe("");
+  });
+
+  it("leaves counts that failed to load out of the project summary", async () => {
+    vi.mocked(secretsApi.listSecrets).mockRejectedValue(new Error("down"));
+    vi.mocked(tokensApi.listTokens).mockRejectedValue(new Error("down"));
+    const c = panel();
+
+    await vi.waitFor(() =>
+      expect(c.stats.value.env_dev).toEqual({ secrets: null, tokens: null }),
+    );
+    await vi.waitFor(() =>
+      expect(c.projectDeleteSummary.value).toBe(
+        "Deletes 2 environments, their secrets, their runner tokens and 2 grants. Audit events stay.",
+      ),
+    );
+  });
+
+  it("gives no secret total when one environment's secrets failed to load", async () => {
+    vi.mocked(secretsApi.listSecrets).mockImplementation(async (id) => {
+      if (id === "env_prod") throw new Error("down");
+      return [secret, secret];
+    });
+    const c = panel();
+
+    await vi.waitFor(() => expect(c.stats.value.env_prod?.secrets).toBeNull());
+    await vi.waitFor(() =>
+      expect(c.projectDeleteSummary.value).toBe(
+        "Deletes 2 environments, their secrets, 1 runner token and 2 grants. Audit events stay.",
+      ),
+    );
+  });
+
+  it("lists only the counts it could read before deleting a project", async () => {
+    vi.mocked(secretsApi.listSecrets).mockRejectedValue(new Error("down"));
+    vi.mocked(tokensApi.listTokens).mockRejectedValue(new Error("down"));
+    const c = panel();
+    await vi.waitFor(() =>
+      expect(c.stats.value.env_prod).toEqual({ secrets: null, tokens: null }),
+    );
+    await vi.waitFor(() =>
+      expect(c.projectDeleteSummary.value).toContain("2 grants"),
+    );
+
+    c.startDelete({ kind: "project" });
+
+    expect(c.deleteCounts.value).toEqual([
+      { label: "environments", count: 2 },
+      { label: "grants", count: 2 },
+    ]);
+  });
+
+  it("lists only the counts it could read before deleting an environment", async () => {
+    vi.mocked(tokensApi.listTokens).mockRejectedValue(new Error("down"));
+    const c = panel();
+    await vi.waitFor(() =>
+      expect(c.stats.value.env_prod).toEqual({ secrets: 1, tokens: null }),
+    );
+    await vi.waitFor(() =>
+      expect(c.projectDeleteSummary.value).toContain("2 grants"),
+    );
+
+    c.startDelete({ kind: "environment", environment: prod });
+
+    expect(c.deleteCounts.value).toEqual([
+      { label: "secret and its history", count: 1 },
+      { label: "grant on this environment", count: 1 },
+    ]);
+  });
+
+  it("lets anyone manage an environment with no level", () => {
+    const c = panel();
+    expect(c.canManage({ ...dev, level: undefined })).toBe(true);
+  });
+
+  it("keeps a delete open while it runs", async () => {
+    vi.mocked(environmentsApi.deleteEnvironment).mockReturnValue(
+      new Promise(() => {}),
+    );
+    const c = panel();
+    c.startDelete({ kind: "environment", environment: dev });
+    void c.confirmDelete();
+
+    c.cancelDelete();
+
+    expect(c.deleting.value).toEqual({ kind: "environment", environment: dev });
   });
 });

@@ -4,14 +4,24 @@ use super::{
 };
 use crate::utils::time::Stamp;
 use crate::{
-  constants::tokens::{PERSONAL_TOKEN_ID_PREFIX, PERSONAL_TOKEN_PREFIX},
+  constants::{
+    limits::DEAD_TOKEN_LIST_DAYS,
+    tokens::{PERSONAL_TOKEN_ID_PREFIX, PERSONAL_TOKEN_PREFIX},
+  },
   extractors::{
     require_browser, require_capability, require_mutation, require_person,
     require_recent_browser_auth,
   },
   http::HttpError,
   models::AuthIdentity,
-  modules::{accounts::Kind, common, environments, grants::model::ScopeType, projects, users},
+  modules::{
+    accounts::Kind,
+    common, environments,
+    grants::model::ScopeType,
+    projects,
+    tokens::names::{self, Siblings},
+    users,
+  },
   services::{
     authx::{self, Capability, Level},
     token,
@@ -113,7 +123,8 @@ pub async fn list(
       require_capability(identity, Capability::UsersView)?;
     }
   }
-  Ok(repository::list(state.db.pool(), &target.id).await?)
+  let cutoff = (Utc::now() - Duration::days(DEAD_TOKEN_LIST_DAYS)).stamp();
+  Ok(repository::list(state.db.pool(), &target.id, &cutoff).await?)
 }
 
 /// Who may create the token: the account for itself, the owner of an AI
@@ -172,27 +183,44 @@ async fn require_issuer(
   Ok(())
 }
 
-/// Checks the scope against what the caller can see and returns its type and
-/// id.
+/// What a new token's scope points at.
+struct ResolvedScope {
+  /// Empty for all projects and for the audit log.
+  id: String,
+  /// The project the scope belongs to, for a project or an environment. The
+  /// audit event is filed under it, which is what decides who may read it.
+  project_id: Option<String>,
+}
+
+/// Checks the scope against what the caller can see.
 async fn resolve_scope(
   state: &AppState,
   identity: &AuthIdentity,
   scope_type: ScopeType,
   scope: Option<&str>,
-) -> Result<String, HttpError> {
+) -> Result<ResolvedScope, HttpError> {
   let scope = scope.filter(|value| !value.is_empty());
   match (scope_type, scope) {
-    (ScopeType::All | ScopeType::Audit, None) => Ok(String::new()),
-    (ScopeType::Project, Some(reference)) => Ok(
-      projects::service::authorize(state, identity, reference, Level::Metadata)
-        .await?
-        .id,
-    ),
-    (ScopeType::Environment, Some(id)) => Ok(
-      environments::service::authorize(state, identity, id, Level::Metadata)
-        .await?
-        .id,
-    ),
+    (ScopeType::All | ScopeType::Audit, None) => Ok(ResolvedScope {
+      id: String::new(),
+      project_id: None,
+    }),
+    (ScopeType::Project, Some(reference)) => {
+      let project =
+        projects::service::authorize(state, identity, reference, Level::Metadata).await?;
+      Ok(ResolvedScope {
+        project_id: Some(project.id.clone()),
+        id: project.id,
+      })
+    }
+    (ScopeType::Environment, Some(id)) => {
+      let environment =
+        environments::service::authorize(state, identity, id, Level::Metadata).await?;
+      Ok(ResolvedScope {
+        id: environment.id,
+        project_id: Some(environment.project_id),
+      })
+    }
     _ => Err(invalid(
       "TOKEN_SCOPE_INVALID",
       "Name a project or an environment, or leave the scope out for all projects.",
@@ -237,7 +265,7 @@ pub async fn create(
   kind: Kind,
 ) -> Result<CreatedPersonalTokenResponse, HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   // Someone else's agent gets tokens from agents.manage, as in require_issuer.
   let others = if kind.is_agent() {
     Capability::AgentsManage
@@ -257,11 +285,12 @@ pub async fn create(
     // Replacing revokes, which the agent's owner or agents.manage already
     // allows; require_issuer has checked one of them.
   }
-  let name = request.name.trim();
-  if name.is_empty() || name.chars().count() > 64 {
+  // Left out or empty, the token gets a random name.
+  let requested = names::requested(request.name.as_deref());
+  if requested.is_some_and(|name| name.chars().count() > 64) {
     return Err(invalid(
       "TOKEN_NAME_INVALID",
-      "Token names must contain between 1 and 64 characters.",
+      "Token names can have at most 64 characters.",
     ));
   }
   // The role decides what its tokens are for: project data or the audit
@@ -310,45 +339,58 @@ pub async fn create(
       }
     }
   };
-  let scope_id = resolve_scope(state, identity, scope_type, request.scope.as_deref()).await?;
+  let scope = resolve_scope(state, identity, scope_type, request.scope.as_deref()).await?;
   let expires_at = expiry(&target.holder, request.expires_in.as_deref())?;
   let token_id = token::public_id(PERSONAL_TOKEN_ID_PREFIX);
   let raw = token::generate(PERSONAL_TOKEN_PREFIX).map_err(|_| HttpError::internal())?;
   let now = Utc::now().stamp();
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
-  let inserted = repository::insert(
+  // The tokens being replaced go first, so the new one may take a name
+  // one of them had.
+  if request.replace_existing {
+    let replaced = repository::live_except(&mut tx, &target.id, &token_id, &now).await?;
+    for old in replaced {
+      repository::revoke(&mut tx, &target.id, &old.id, &now).await?;
+      common::audit(
+        &mut tx,
+        identity.audit_actor_type(),
+        Some(target.actor_id),
+        Some(target.actor_email),
+        crate::services::events::Action::PersonalTokenRevoked,
+        old.project_id.as_deref(),
+        old.environment_id.as_deref(),
+        Some("personal_token"),
+        Some(&old.id),
+        serde_json::json!({"userId": target.id, "user": target.holder.email, "name": old.name}),
+      )
+      .await?;
+    }
+  }
+  let name = names::claim(&mut tx, Siblings::Account(&target.id), requested, &now).await?;
+  repository::insert(
     &mut tx,
     NewToken {
       id: &token_id,
       user_id: &target.id,
-      name,
+      name: &name,
       token_hash: token::hash(&raw),
       scope_type,
-      scope_id: &scope_id,
+      scope_id: &scope.id,
       level,
       created_by: target.actor_id,
       created_at: &now,
       expires_at: &expires_at,
     },
   )
-  .await;
-  if let Err(error) = inserted {
-    if error.to_string().contains("UNIQUE") {
-      return Err(HttpError::conflict(
-        "TOKEN_ALREADY_EXISTS",
-        "A token with this name already exists.",
-      ));
-    }
-    return Err(error.into());
-  }
+  .await?;
   common::audit(
     &mut tx,
     identity.audit_actor_type(),
     Some(target.actor_id),
     Some(target.actor_email),
     crate::services::events::Action::PersonalTokenCreated,
-    (scope_type == ScopeType::Project).then_some(scope_id.as_str()),
-    (scope_type == ScopeType::Environment).then_some(scope_id.as_str()),
+    scope.project_id.as_deref(),
+    (scope_type == ScopeType::Environment).then_some(scope.id.as_str()),
     Some("personal_token"),
     Some(&token_id),
     serde_json::json!({
@@ -356,31 +398,12 @@ pub async fn create(
       "user": target.holder.email,
       "name": name,
       "scopeType": scope_type.as_str(),
-      "scopeId": scope_id,
+      "scopeId": scope.id,
       "level": level.as_str(),
       "expiresAt": expires_at,
     }),
   )
   .await?;
-  if request.replace_existing {
-    let replaced = repository::live_except(&mut tx, &target.id, &token_id, &now).await?;
-    for (old_id, old_name) in replaced {
-      repository::revoke(&mut tx, &target.id, &old_id, &now).await?;
-      common::audit(
-        &mut tx,
-        identity.audit_actor_type(),
-        Some(target.actor_id),
-        Some(target.actor_email),
-        crate::services::events::Action::PersonalTokenRevoked,
-        None,
-        None,
-        Some("personal_token"),
-        Some(&old_id),
-        serde_json::json!({"userId": target.id, "user": target.holder.email, "name": old_name}),
-      )
-      .await?;
-    }
-  }
   let token = repository::find(&mut tx, &target.id, &token_id)
     .await?
     .ok_or_else(HttpError::internal)?;
@@ -426,9 +449,13 @@ pub async fn revoke(
   }
   let now = Utc::now().stamp();
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
-  let token = repository::find(&mut tx, &target.id, token_id)
+  // `find` leaves out audit tokens, so they stay "not found" here.
+  repository::find(&mut tx, &target.id, token_id)
     .await?
     .ok_or_else(|| HttpError::not_found("TOKEN_NOT_FOUND", "The token was not found."))?;
+  let token = repository::revoked(&mut tx, &target.id, token_id)
+    .await?
+    .ok_or_else(HttpError::internal)?;
   if !repository::revoke(&mut tx, &target.id, token_id, &now).await? {
     return Err(HttpError::conflict(
       "TOKEN_REVOKED",
@@ -441,8 +468,8 @@ pub async fn revoke(
     Some(target.actor_id),
     Some(target.actor_email),
     crate::services::events::Action::PersonalTokenRevoked,
-    None,
-    None,
+    token.project_id.as_deref(),
+    token.environment_id.as_deref(),
     Some("personal_token"),
     Some(token_id),
     serde_json::json!({"userId": target.id, "user": target.holder.email, "name": token.name}),

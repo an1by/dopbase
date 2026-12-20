@@ -98,14 +98,20 @@ describe("useUsersController", () => {
       });
     });
 
-    it("falls back to the role row's name, then the fixed role, when the account has no role name", async () => {
+    it("falls back to the role row's name when the account has no role name", async () => {
       vi.mocked(usersApi.fetchUsers).mockResolvedValue([
-        userFixture({ id: "usr_a", roleName: undefined }),
-        userFixture({ id: "usr_b", roleId: "rol_gone", roleName: undefined }),
+        userFixture({ roleName: undefined }),
       ]);
       const c = await mountAs();
-      expect(rowFor(c, "usr_a").roleName).toBe("Member");
-      expect(rowFor(c, "usr_b")).toMatchObject({
+      expect(rowFor(c, "usr_maya").roleName).toBe("Member");
+    });
+
+    it("falls back to the fixed role when no role row names it either", async () => {
+      vi.mocked(usersApi.fetchUsers).mockResolvedValue([
+        userFixture({ roleId: "rol_gone", roleName: undefined }),
+      ]);
+      const c = await mountAs();
+      expect(rowFor(c, "usr_maya")).toMatchObject({
         roleName: "member",
         customRole: false,
       });
@@ -271,14 +277,6 @@ describe("useUsersController", () => {
       ]);
     });
 
-    it("offers the three status filters", () => {
-      expect(STATUS_FILTERS.map((option) => option.value)).toEqual([
-        "active",
-        "disabled",
-        "sso",
-      ]);
-    });
-
     it("searches emails ignoring case and surrounding spaces", async () => {
       const c = await mountAs();
       c.filter.value = "  SAM@ ";
@@ -299,26 +297,43 @@ describe("useUsersController", () => {
       expect(ids(c.visibleRows.value)).toEqual(["usr_reader"]);
     });
 
-    it("narrows the list by status", async () => {
-      const c = await mountAs();
-      c.statusFilter.value = "disabled";
-      expect(ids(c.visibleRows.value)).toEqual(["usr_gone"]);
-      c.statusFilter.value = "active";
-      expect(ids(c.visibleRows.value)).toEqual([
-        "usr_maya",
-        "usr_reader",
-        "usr_sso",
-      ]);
-      c.statusFilter.value = "sso";
-      expect(ids(c.visibleRows.value)).toEqual(["usr_sso"]);
-    });
+    const byStatus: Record<(typeof STATUS_FILTERS)[number]["value"], string[]> =
+      {
+        active: ["usr_maya", "usr_reader", "usr_sso"],
+        disabled: ["usr_gone"],
+        sso: ["usr_sso"],
+      };
+
+    it.each(STATUS_FILTERS.map((option) => option.value))(
+      "narrows the list with the %s status chip",
+      async (status) => {
+        const c = await mountAs();
+        c.statusFilter.value = status;
+        expect(ids(c.visibleRows.value)).toEqual(byStatus[status]);
+      },
+    );
 
     it("combines search, role and status", async () => {
+      vi.mocked(usersApi.fetchUsers).mockResolvedValue([
+        maya,
+        ssoUser,
+        userFixture({
+          id: "usr_sam_viewer",
+          email: "sam.viewer@dopbase.com",
+          roleId: "rol_viewer",
+          roleName: "Viewer",
+        }),
+        userFixture({
+          id: "usr_sam_gone",
+          email: "sam.gone@dopbase.com",
+          status: "disabled",
+        }),
+      ]);
       const c = await mountAs();
-      c.filter.value = "dopbase.com";
+      c.filter.value = "sam";
       c.roleFilter.value = "Member";
       c.statusFilter.value = "active";
-      expect(ids(c.visibleRows.value)).toEqual(["usr_maya", "usr_sso"]);
+      expect(ids(c.visibleRows.value)).toEqual(["usr_sso"]);
     });
   });
 

@@ -16,9 +16,25 @@ pub struct CreateBackupRequest {
   pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, ToSchema)]
+#[derive(Clone, Default, Deserialize, ToSchema)]
 pub struct RestoreBackupRequest {
   pub master_key: Option<String>,
+}
+
+/// Says whether a master key was sent and never prints it.
+impl std::fmt::Debug for RestoreBackupRequest {
+  fn fmt(
+    &self,
+    formatter: &mut std::fmt::Formatter<'_>,
+  ) -> std::fmt::Result {
+    formatter
+      .debug_struct("RestoreBackupRequest")
+      .field(
+        "master_key",
+        &self.master_key.as_ref().map(|_| "[redacted]"),
+      )
+      .finish()
+  }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

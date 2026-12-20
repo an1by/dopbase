@@ -325,13 +325,84 @@ bun run build:docs
 
 Repository utilities:
 
+The scripts in `scripts/` and `docs/scripts/` are TypeScript and run with Bun.
+`bun run typecheck:scripts` checks them against `tsconfig.scripts.json`.
+
 ```bash
+bun run typecheck:scripts
 bun run test:github
 actionlint
 shellcheck scripts/release/*.sh
 ```
 
 If an existing unrelated failure prevents a check from passing, describe the failure and the command output in the pull request. Do not hide or silently skip it.
+
+## Documentation versions
+
+[docs.dopbase.com](https://docs.dopbase.com) serves the latest docs at the
+root and older versions under their own path, such as `/v0.1/`. Every version
+lives on `main`:
+
+| Version | Folder                | URL      |
+| ------- | --------------------- | -------- |
+| Latest  | `docs/`               | `/`      |
+| 0.1.x   | `docs/versions/v0.1/` | `/v0.1/` |
+
+An older version is a frozen copy of the docs from its last release, with its
+own `.vitepress` config and theme. It builds as a separate site, so its search
+and sidebar only cover that version. Its pages are `noindex`, it has no
+`robots.txt` or sitemap, and it shows a banner that links to the latest docs.
+`docs/.vitepress/versions.json` lists the older versions and fills the version
+menu.
+
+Where a docs change goes:
+
+- For the latest version, edit the page under `docs/`.
+- For 0.1.x only, edit the page under `docs/versions/v0.1/`.
+- For both, edit both copies.
+
+Preview the 0.1 docs:
+
+```bash
+bun run --cwd docs dev:v0.1
+```
+
+Build the whole site into `docs/.vitepress/dist/`:
+
+```bash
+bun run build:docs:all
+```
+
+The script builds the latest docs and then each older version, and fails if
+an older page could be indexed by search engines. `CI` runs it on every pull
+request that touches `docs/`.
+
+To publish, run the **Docs** workflow from the Actions tab. It builds every
+version, uploads the site to Bunny and checks that every file reached the
+storage zone with the right size. Then it purges the cache and waits until
+docs.dopbase.com serves the new build. Tick **dry_run** to build and list the
+files without uploading.
+
+The workflow needs the repository variable `DOPBASE_HOST` and the secret
+`DOPBASE_TOKEN`, a runner token for the `bunny/dopbase-docs` environment. The
+script reads `BUNNY_STORAGE_URL` (such as
+`https://sg.storage.bunnycdn.com/dopbase-docs-storage`), `BUNNY_STORAGE_KEY`,
+`BUNNY_PULL_ZONE_ID`, `BUNNY_API_KEY` and `DOCS_SITE_URL` from that environment
+through `@dopbase/sdk`. A value set in your shell wins over the one in
+Dopbase. With the same two values in your shell, `bun run publish:docs`
+uploads from your machine, and `bun run publish:docs --dry-run` only lists the
+files.
+
+When a new minor version ships and the previous one still needs docs, do this
+before the new docs replace the old ones on `main`:
+
+1. Copy `docs/` (without `versions/`, `node_modules/`, `scripts/` and
+   `package.json`) to `docs/versions/v<minor>/`.
+2. Adapt its `.vitepress` files the way `docs/versions/v0.1/.vitepress` does:
+   set `base`, `outDir` and `cacheDir`, pin the version in `version.ts`, add
+   the `noindex` tag and the banner, and drop `robots.txt` and the sitemap.
+3. Add the version to `docs/.vitepress/versions.json` and a `dev:v<minor>`
+   script to `docs/package.json`.
 
 ## Publish a release
 

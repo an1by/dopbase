@@ -44,7 +44,7 @@ export class ApiError extends Error {
   }
 
   hasCode(code: string): boolean {
-    return code in this.codes;
+    return Object.hasOwn(this.codes, code);
   }
 }
 
@@ -82,8 +82,8 @@ export function onSessionExpired(listener: Listener): () => void {
 
 /**
  * Subscribes to 403 `RECENT_AUTHENTICATION_REQUIRED` responses, emitted by
- * sensitive operations when the last password confirmation is more than ten minutes
- * old. Returns an unsubscribe function.
+ * sensitive operations when the last password or SSO confirmation has expired.
+ * Returns an unsubscribe function.
  */
 export function onReauthenticationRequired(listener: Listener): () => void {
   reauthListeners.add(listener);

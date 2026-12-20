@@ -1,8 +1,19 @@
 /* eslint-disable vue/one-component-per-file */
 import { createApp, defineComponent, h } from "vue";
 import { freshPinia } from "~/tests/pinia";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import * as instanceApi from "~/services/instance.api";
+import * as backupsApi from "~/services/backups.api";
+import { copyText } from "~/utils/clipboard";
+import { POLL_INTERVAL_MS, RESET_PHRASE } from "./Instance.controller";
 import { settle, signInAs } from "~/tests/people";
 
 vi.mock("vue-router", () => ({
@@ -10,6 +21,8 @@ vi.mock("vue-router", () => ({
 }));
 vi.mock("~/services/instance.api");
 vi.mock("~/services/backups.api");
+vi.mock("~/utils/clipboard");
+vi.mock("~/utils/download");
 vi.mock("~/layouts", async () => {
   const { defineComponent: define, h: render } = await import("vue");
   return {
@@ -122,6 +135,13 @@ const keyChanged: instanceApi.StatusResponse = {
 
 let app: ReturnType<typeof createApp> | null = null;
 
+const RouterLinkStub = defineComponent({
+  props: { to: { type: [Object, String], required: true } },
+  setup(_, { slots, attrs }) {
+    return () => h("a", { ...attrs, href: "#" }, slots.default?.());
+  },
+});
+
 async function mountPage(
   status: instanceApi.StatusResponse,
 ): Promise<HTMLElement> {
@@ -129,15 +149,7 @@ async function mountPage(
   const host = document.createElement("div");
   document.body.append(host);
   app = createApp({ render: () => h(InstancePage) });
-  app.component(
-    "RouterLink",
-    defineComponent({
-      props: { to: { type: [Object, String], required: true } },
-      setup(_, { slots, attrs }) {
-        return () => h("a", { ...attrs, href: "#" }, slots.default?.());
-      },
-    }),
-  );
+  app.component("RouterLink", RouterLinkStub);
   app.mount(host);
   await settle();
   return host;
@@ -159,7 +171,7 @@ afterEach(() => {
 });
 
 describe("Status page", () => {
-  it("lists what needs attention and folds the passing checks", async () => {
+  it("puts the attention count and the server line in the banner", async () => {
     signInAs(["instance.view"]);
     const host = await mountPage(needsAttention);
 
@@ -167,16 +179,29 @@ describe("Status page", () => {
     expect(banner.dataset.tone).toBe("crit");
     expect(banner.textContent).toContain("2 things need attention");
     expect(banner.textContent).toContain("Dopbase 0.2.0 · up 6d 4h");
+  });
 
-    const checks = find(host, "checks")!;
-    expect(checks.textContent).toContain("Needs attention");
+  it("badges each failing check with its severity", async () => {
+    signInAs(["instance.view"]);
+    const host = await mountPage(needsAttention);
+
     expect(find(host, "check-backup.age")?.textContent).toContain("Critical");
-    // Backups need instance.backup, so that fix is hidden; docs links stay.
+    expect(find(host, "check-audit.retention")?.textContent).toContain("Tip");
+  });
+
+  it("hides a fix the viewer can't use and keeps the docs fix", async () => {
+    signInAs(["instance.view"]);
+    const host = await mountPage(needsAttention);
+
     expect(find(host, "fix-backup.age")).toBeNull();
-    expect(find(host, "fix-audit.retention")?.textContent).toContain(
-      "How to set it",
-    );
-    expect(checks.textContent).toContain("3 checks passed");
+    expect(find(host, "fix-audit.retention")).not.toBeNull();
+  });
+
+  it("folds the passing checks until asked", async () => {
+    signInAs(["instance.view"]);
+    const host = await mountPage(needsAttention);
+
+    expect(find(host, "checks")?.textContent).toContain("3 checks passed");
     expect(find(host, "passed-database.ping")).toBeNull();
 
     find(host, "toggle-passed")!.click();
@@ -193,35 +218,38 @@ describe("Status page", () => {
     );
   });
 
-  it("lists every check when all pass", async () => {
+  it("lists every passed check unfolded when all pass", async () => {
     signInAs(["instance.view"]);
     const host = await mountPage(base);
 
-    expect(find(host, "status-banner")?.textContent).toContain(
-      "Everything looks good",
-    );
-    expect(find(host, "checks")?.textContent).toContain("Checks");
     expect(find(host, "passed-audit.chain")?.textContent).toContain(
       "1,284 events",
     );
     expect(find(host, "toggle-passed")).toBeNull();
-    expect(find(host, "health-database")?.textContent).toContain("Healthy");
-    expect(find(host, "activity-secretReads")?.textContent).toContain("1,204");
   });
 
-  it("leads with the key file and offers root the key in use", async () => {
+  it("leads with the key file and links how to fix it", async () => {
     signInAs([], { adminId: "usr_root", role: "root" });
     const host = await mountPage(keyChanged);
 
     const banner = find(host, "status-banner")!;
     expect(banner.textContent).toContain("The master key file changed on disk");
-    expect(banner.textContent).toContain("How to fix it");
-    expect(find(host, "health-masterKey")?.textContent).toContain(
-      "File changed",
-    );
-    expect(find(host, "fix-master_key.file")?.textContent).toContain(
-      "Download key in use",
-    );
+    expect(
+      banner.querySelector(
+        'a[href="https://docs.dopbase.com/self-hosting/encryption-keys"]',
+      ),
+    ).not.toBeNull();
+  });
+
+  it("links the key docs only when the key file is the problem", async () => {
+    signInAs(["instance.view"]);
+    const host = await mountPage(needsAttention);
+
+    expect(
+      find(host, "status-banner")!.querySelector(
+        'a[href="https://docs.dopbase.com/self-hosting/encryption-keys"]',
+      ),
+    ).toBeNull();
   });
 
   it("keeps the factory reset folded until asked", async () => {
@@ -238,13 +266,225 @@ describe("Status page", () => {
     expect(find(host, "factory-reset-submit")).not.toBeNull();
   });
 
-  it("leaves What's stored as it was", async () => {
+  it("shows each stored count beside its label", async () => {
     signInAs(["instance.view"]);
     const host = await mountPage(base);
 
-    const stored = find(host, "instance-content")!;
-    expect(stored.textContent).toContain("What's stored");
-    expect(stored.textContent).toContain("Counts across the whole instance.");
-    expect(stored.textContent).toContain("AI agent tokens");
+    const stored = [
+      ...find(host, "instance-content")!.querySelectorAll("dl > div"),
+    ].map((item) => [
+      item.querySelector("dt")?.textContent?.trim(),
+      item.querySelector("dd")?.textContent?.trim(),
+    ]);
+    expect(stored).toContainEqual(["Secrets", "51"]);
+    expect(stored).toContainEqual(["AI agent tokens", "5"]);
+  });
+
+  it("says Copied once the diagnostics are copied", async () => {
+    signInAs(["instance.view"]);
+    vi.mocked(copyText).mockResolvedValue(true);
+    const host = await mountPage(base);
+
+    find(host, "copy-diagnostics")!.click();
+    await settle();
+
+    expect(find(host, "copy-diagnostics")?.textContent).toContain("Copied");
+  });
+
+  it("says why running the checks again failed", async () => {
+    signInAs(["instance.view"]);
+    vi.mocked(instanceApi.runStatusChecks).mockRejectedValue(
+      new Error("Server busy."),
+    );
+    const host = await mountPage(base);
+
+    find(host, "run-checks")!.click();
+    await settle();
+
+    expect(find(host, "run-error")?.textContent).toContain("Server busy.");
+  });
+
+  it("says when the status could not load", async () => {
+    signInAs([]);
+    vi.mocked(instanceApi.fetchStatus).mockRejectedValue(new Error("down"));
+    const host = document.createElement("div");
+    document.body.append(host);
+    app = createApp({ render: () => h(InstancePage) });
+    app.component("RouterLink", RouterLinkStub);
+    app.mount(host);
+    await settle();
+
+    expect(host.textContent).toContain("Could not load the instance status.");
+    expect(host.textContent).not.toContain("Status unavailable.");
+  });
+
+  it("keeps the last results when a refresh fails", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval"] });
+    try {
+      signInAs(["instance.view"]);
+      const host = await mountPage(base);
+      vi.mocked(instanceApi.fetchStatus).mockRejectedValue(new Error("down"));
+
+      vi.advanceTimersByTime(POLL_INTERVAL_MS);
+      await settle();
+      await settle();
+
+      expect(find(host, "stale-status")?.textContent).toContain(
+        "Couldn't refresh.",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says a single passed check in the singular", async () => {
+    signInAs(["instance.view"]);
+    const host = await mountPage({
+      ...needsAttention,
+      checks: needsAttention.checks!.slice(0, 3),
+    });
+
+    const count = find(host, "toggle-passed")!.previousElementSibling!;
+    expect(count.textContent!.replace(/\s+/g, " ").trim()).toBe(
+      "1 check passed",
+    );
+  });
+
+  it("opens a docs fix in a new tab", async () => {
+    signInAs(["instance.view"]);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    onTestFinished(() => open.mockRestore());
+    const host = await mountPage(needsAttention);
+
+    find(host, "fix-audit.retention")!.click();
+    await settle();
+
+    expect(open).toHaveBeenCalledExactlyOnceWith(
+      "https://docs.dopbase.com/cli/serve#configuration-files",
+      "_blank",
+      "noopener",
+    );
+  });
+
+  it("shows the failed sign-in count in the tile", async () => {
+    signInAs(["instance.view"]);
+    const host = await mountPage({
+      ...base,
+      activity: {
+        ...base.activity!,
+        failedSignIns: {
+          total: 2048,
+          hourly: [],
+          accounts: ["root@dopbase.com"],
+          addresses: [],
+        },
+      },
+    });
+
+    const tile = find(host, "activity-failedSignIns")!;
+    expect(tile.querySelector("dd > span")?.textContent?.trim()).toBe("2,048");
+  });
+
+  it("shows the release badge when every check passes", async () => {
+    signInAs(["instance.view"]);
+    const host = await mountPage({
+      ...base,
+      latestRelease: {
+        version: "v0.2.0",
+        updateAvailable: false,
+        url: "https://github.com/dopbase/dopbase/releases/tag/v0.2.0",
+        checkedAt: new Date().toISOString(),
+      },
+    });
+
+    expect(find(host, "release-badge")?.textContent).toContain(
+      "latest version",
+    );
+  });
+
+  it("says when no checks have run", async () => {
+    signInAs(["instance.view"]);
+    const host = await mountPage({
+      ...base,
+      summary: { ...base.summary!, passed: 0 },
+      checks: [],
+    });
+
+    expect(host.textContent).toContain("No checks have run yet.");
+  });
+
+  it("downloads the key in use for root", async () => {
+    signInAs([], { adminId: "usr_root", role: "root" });
+    vi.mocked(backupsApi.downloadMasterKeyBlob).mockResolvedValue(
+      new Blob(["key"]),
+    );
+    const host = await mountPage(keyChanged);
+
+    find(host, "fix-master_key.file")!.click();
+    await settle();
+
+    expect(find(host, "master-key-message")?.textContent).toContain(
+      "Master key downloaded.",
+    );
+  });
+
+  async function submitReset(host: HTMLElement): Promise<HTMLElement> {
+    find(host, "toggle-reset")!.click();
+    await settle();
+    const section = find(host, "factory-reset")!;
+    const box = section.querySelector<HTMLInputElement>(
+      'input[type="checkbox"]',
+    )!;
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+    for (const [name, value] of [
+      ["resetConfirmation", RESET_PHRASE],
+      ["resetPassword", "hunter2-test"],
+    ]) {
+      const input = section.querySelector<HTMLInputElement>(
+        `input[name="${name}"]`,
+      )!;
+      input.value = value!;
+      input.dispatchEvent(new Event("input"));
+    }
+    await settle();
+    find(host, "factory-reset-submit")!.click();
+    await settle();
+    return section;
+  }
+
+  it("sends the factory reset with what was typed", async () => {
+    signInAs([], { adminId: "usr_root", role: "root" });
+    vi.mocked(instanceApi.factoryReset).mockResolvedValue(undefined as never);
+    const host = await mountPage(base);
+
+    await submitReset(host);
+
+    expect(instanceApi.factoryReset).toHaveBeenCalledExactlyOnceWith(
+      "hunter2-test",
+      RESET_PHRASE,
+      true,
+    );
+  });
+
+  it("says when the factory reset was refused", async () => {
+    signInAs([], { adminId: "usr_root", role: "root" });
+    vi.mocked(instanceApi.factoryReset).mockRejectedValue(new Error("no"));
+    const host = await mountPage(base);
+
+    const section = await submitReset(host);
+
+    expect(section.textContent).toContain("Factory reset was not completed.");
+  });
+
+  it("drops the root-only card once the reset is done", async () => {
+    signInAs([], { adminId: "usr_root", role: "root" });
+    vi.mocked(instanceApi.factoryReset).mockResolvedValue(undefined as never);
+    const host = await mountPage(base);
+
+    await submitReset(host);
+
+    // The local session is gone, so the root-only card goes with it.
+    expect(find(host, "factory-reset")).toBeNull();
   });
 });

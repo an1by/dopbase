@@ -37,16 +37,38 @@ are part of the database, so backups and restores carry them, and they grow
 the database by roughly the size of each stored value. Expired versions keep
 only metadata.
 
+## Re-authentication interval
+
+Dopbase can ask for a fresh password or single sign-on confirmation before
+sensitive actions: revealing or exporting secrets, managing access, minting
+tokens, and backups and restores. It is off by default. Set
+`reauth_interval_minutes` in `server.toml`, or
+`DOPBASE_REAUTH_INTERVAL_MINUTES`, to the number of minutes a confirmation
+lasts, from 1 to 1440. `0` turns it off again:
+
+```toml
+reauth_interval_minutes = 15
+```
+
+In the CLI, `dopbase export`, `dopbase secret get --reveal`,
+`dopbase env edit` and `dopbase restore` ask for your password on every run,
+whatever this setting says. With an interval set, `dopbase token create` and
+`dopbase env clone` ask once the last confirmation is older than the interval,
+and the server turns down a master key download or a restore from a CLI
+session that hasn't confirmed within it.
+
 ## Optional features
 
-Three features are off until you turn them on in `server.toml` or with an
+Five features are off until you turn them on in `server.toml` or with an
 environment variable. Restart the server after changing them.
 
-| Setting      | Environment variable | What it turns on                                                        |
-| ------------ | -------------------- | ----------------------------------------------------------------------- |
-| `sso`        | `DOPBASE_SSO`        | [Single sign-on](/guide/single-sign-on) with an OpenID Connect provider |
-| `rbac`       | `DOPBASE_RBAC`       | Adding and editing people, groups, and the access they're given         |
-| `rbac_roles` | `DOPBASE_RBAC_ROLES` | Custom roles. Needs `rbac` as well                                      |
+| Setting             | Environment variable        | What it turns on                                                                                                             |
+| ------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `sso`               | `DOPBASE_SSO`               | [Single sign-on](/guide/single-sign-on) with an OpenID Connect provider                                                      |
+| `rbac`              | `DOPBASE_RBAC`              | Adding and editing people, groups, and the access they're given                                                              |
+| `rbac_roles`        | `DOPBASE_RBAC_ROLES`        | Custom roles. Needs `rbac` as well                                                                                           |
+| `secret_references` | `DOPBASE_SECRET_REFERENCES` | [`${KEY}` in a secret's value](/guide/secret-references), filled in for your apps                                            |
+| `secret_editor`     | `DOPBASE_SECRET_EDITOR`     | The [**Editor** view](/ui/managing-secrets#editing-a-whole-environment-as-env) for editing an environment as one `.env` file |
 
 ```toml
 sso = true
@@ -72,6 +94,14 @@ With `rbac_roles` off, nobody creates, edits, or deletes custom roles, or gives
 one to anyone. People who already hold a custom role keep it. Setting
 `rbac_roles` without `rbac` leaves custom roles off, and the server prints a
 warning when it starts.
+
+With `secret_references` off, every value goes to apps exactly as written,
+`${...}` included. Turning it on changes what an app gets for any stored value
+that contains `${NAME}` where `NAME` is a secret in the same environment.
+
+With `secret_editor` off, an environment's Secrets page shows the table only,
+with no **Table** and **Editor** switch and no **Paste .env**. Importing a
+`.env` file, `dopbase import` and the API work the same either way.
 
 ### People limit
 
@@ -116,7 +146,7 @@ older server used them, set `DOPBASE_SSO=true` and `DOPBASE_RBAC=true` (or
 who sign in only through single sign-on are locked out. See
 [optional features](#optional-features).
 
-The server runs database migrations when it starts, and there is no automatic downgrade. A database opened by 0.1.10 cannot be used by 0.1.9, so to go back you restore the backup you made before the upgrade.
+The server runs database migrations when it starts, and there is no automatic downgrade. A database opened by 0.1.10 cannot be used by 0.1.9, one opened by 0.2.1 cannot be used by 0.2.0, and one opened by 0.2.2 cannot be used by 0.2.1, so to go back you restore the backup you made before the upgrade.
 
 ## Incident response
 

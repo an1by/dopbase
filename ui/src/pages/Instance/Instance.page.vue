@@ -8,6 +8,7 @@ import {
   DbBadge,
   DbButton,
   DbCheckbox,
+  DbExpand,
   DbInfoTip,
   DbInput,
   DbSkeleton,
@@ -148,17 +149,23 @@ function formatTime(iso: string): string {
       </PageHeader>
 
       <DbAlert v-if="loadError">{{ loadError }}</DbAlert>
-      <DbAlert v-if="runError" data-testid="run-error">{{ runError }}</DbAlert>
+      <DbExpand gap="1.25rem">
+        <DbAlert v-if="runError" data-testid="run-error">{{
+          runError
+        }}</DbAlert>
+      </DbExpand>
       <DbAlert v-if="staleSince" tone="info" data-testid="stale-status">
         Couldn't refresh. These results are from
         {{ formatTime(staleSince) }}.
       </DbAlert>
-      <DbAlert
-        v-if="masterKeyMessage"
-        :tone="masterKeyMessage.tone === 'ok' ? 'success' : 'error'"
-        data-testid="master-key-message">
-        {{ masterKeyMessage.text }}
-      </DbAlert>
+      <DbExpand gap="1.25rem">
+        <DbAlert
+          v-if="masterKeyMessage"
+          :tone="masterKeyMessage.tone === 'ok' ? 'success' : 'error'"
+          data-testid="master-key-message">
+          {{ masterKeyMessage.text }}
+        </DbAlert>
+      </DbExpand>
 
       <!-- First load -->
       <div
@@ -368,25 +375,27 @@ function formatTime(iso: string): string {
             </div>
           </template>
 
-          <template v-if="!attention.length || showPassed">
-            <div
-              v-for="check in passed"
-              :key="check.id"
-              class="flex items-center gap-2.5 border-t border-line-soft py-2.5"
-              :data-testid="`passed-${check.id}`">
-              <CheckIcon class="h-3.5 w-3.5 shrink-0 text-ok" />
-              <span
-                class="min-w-0 flex-1 text-sm text-ink"
-                :title="check.detail">
-                {{ check.title }}
-              </span>
-              <span
-                v-if="check.value"
-                class="max-w-[45%] truncate font-mono text-sm text-ink-muted">
-                {{ check.value }}
-              </span>
+          <DbExpand>
+            <div v-if="!attention.length || showPassed">
+              <div
+                v-for="check in passed"
+                :key="check.id"
+                class="flex items-center gap-2.5 border-t border-line-soft py-2.5"
+                :data-testid="`passed-${check.id}`">
+                <CheckIcon class="h-3.5 w-3.5 shrink-0 text-ok" />
+                <span
+                  class="min-w-0 flex-1 text-sm text-ink"
+                  :title="check.detail">
+                  {{ check.title }}
+                </span>
+                <span
+                  v-if="check.value"
+                  class="max-w-[45%] truncate font-mono text-sm text-ink-muted">
+                  {{ check.value }}
+                </span>
+              </div>
             </div>
-          </template>
+          </DbExpand>
 
           <p v-if="!checks.length" class="py-4 text-sm text-ink-muted">
             No checks have run yet.
@@ -455,43 +464,49 @@ function formatTime(iso: string): string {
             {{ resetOpen ? "Hide reset steps" : "Show reset steps" }}
           </DbButton>
         </div>
-        <template v-if="resetOpen">
-          <p class="text-sm text-ink-muted">
-            Configuration and the master key stay, and downloaded backups aren't
-            touched.
-          </p>
-          <DbCheckbox
-            v-model="resetAcknowledged"
-            label="I've downloaded a backup and the master key" />
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <DbInput
-              v-model="resetConfirmation"
-              :label="`Type ${RESET_PHRASE}`"
-              name="resetConfirmation"
-              autocomplete="off"
-              mono />
-            <DbInput
-              v-model="resetPassword"
-              label="Root password"
-              name="resetPassword"
-              type="password"
-              autocomplete="current-password" />
+        <DbExpand gap="0.875rem">
+          <div v-if="resetOpen" class="flex flex-col gap-3.5">
+            <p class="text-sm text-ink-muted">
+              Configuration and the master key stay, and downloaded backups
+              aren't touched.
+            </p>
+            <DbCheckbox
+              v-model="resetAcknowledged"
+              label="I've downloaded a backup and the master key" />
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <DbInput
+                v-model="resetConfirmation"
+                :label="`Type ${RESET_PHRASE}`"
+                name="resetConfirmation"
+                autocomplete="off"
+                mono />
+              <DbInput
+                v-model="resetPassword"
+                label="Root password"
+                name="resetPassword"
+                type="password"
+                autocomplete="current-password" />
+            </div>
+            <DbExpand gap="0.875rem">
+              <DbAlert v-if="resetError">{{ resetError }}</DbAlert>
+            </DbExpand>
+            <DbExpand gap="0.875rem">
+              <DbAlert v-if="resetComplete" tone="success">
+                Reset done. The server is ready for setup again.
+              </DbAlert>
+            </DbExpand>
+            <div class="flex justify-end">
+              <DbButton
+                variant="danger"
+                :loading="resetLoading"
+                :disabled="!canReset"
+                data-testid="factory-reset-submit"
+                @click="performReset">
+                Reset this instance
+              </DbButton>
+            </div>
           </div>
-          <DbAlert v-if="resetError">{{ resetError }}</DbAlert>
-          <DbAlert v-if="resetComplete" tone="success">
-            Reset done. The server is ready for setup again.
-          </DbAlert>
-          <div class="flex justify-end">
-            <DbButton
-              variant="danger"
-              :loading="resetLoading"
-              :disabled="!canReset"
-              data-testid="factory-reset-submit"
-              @click="performReset">
-              Reset this instance
-            </DbButton>
-          </div>
-        </template>
+        </DbExpand>
       </section>
     </div>
   </DashboardLayout>

@@ -39,16 +39,32 @@ beforeEach(() => {
 });
 
 describe("useChangeAccessDialog", () => {
-  it("changes only the level of the grant", async () => {
+  it("starts at the level of a grant it opens with", () => {
+    const dialog = useChangeAccessDialog(
+      ref(maya),
+      ref({ ...prod, level: "metadata" }),
+    );
+    expect(dialog.level.value).toBe("metadata");
+  });
+
+  it("offers no Project manager level on an environment grant", () => {
     const dialog = useChangeAccessDialog(ref(maya), ref(prod));
-    expect(dialog.level.value).toBe("read");
     expect(dialog.levels.value.map((choice) => choice.level)).not.toContain(
       "project_manager",
     );
+  });
+
+  it("sums up the new level for one environment", () => {
+    const dialog = useChangeAccessDialog(ref(maya), ref(prod));
     dialog.level.value = "metadata";
     expect(dialog.summary.value).toBe(
       "maya@dopbase.com will be able to see the secret names in payments/prod.",
     );
+  });
+
+  it("changes only the level of the grant", async () => {
+    const dialog = useChangeAccessDialog(ref(maya), ref(prod));
+    dialog.level.value = "metadata";
     expect(await dialog.submit()).toBe(true);
     expect(accessApi.setGrant).toHaveBeenCalledWith({
       principalType: "user",
@@ -100,5 +116,12 @@ describe("useChangeAccessDialog", () => {
     grant.value = { ...prod };
     await nextTick();
     expect(dialog.level.value).toBe("read");
+  });
+
+  it("does nothing without a grant", async () => {
+    const dialog = useChangeAccessDialog(ref(maya), ref(null));
+    expect(await dialog.submit()).toBe(false);
+    expect(dialog.error.value).toBeNull();
+    expect(accessApi.setGrant).not.toHaveBeenCalled();
   });
 });

@@ -12,6 +12,7 @@ import {
   DbAlert,
   DbButton,
   DbConfirmDialog,
+  DbExpand,
   DbInput,
   DbMenu,
   DbMenuItem,
@@ -145,11 +146,13 @@ function chooseKeyFile(): void {
         </DbButton>
       </div>
 
-      <DbAlert
-        v-if="actionMessage"
-        :tone="actionMessage.tone === 'ok' ? 'success' : 'error'">
-        {{ actionMessage.text }}
-      </DbAlert>
+      <DbExpand gap="1.25rem">
+        <DbAlert
+          v-if="actionMessage"
+          :tone="actionMessage.tone === 'ok' ? 'success' : 'error'">
+          {{ actionMessage.text }}
+        </DbAlert>
+      </DbExpand>
       <DbAlert v-if="loadError">{{ loadError }}</DbAlert>
 
       <div
@@ -164,7 +167,8 @@ function chooseKeyFile(): void {
 
       <div
         v-else-if="hasLoaded && backups.length === 0 && !loadError"
-        class="rounded-card border border-dashed border-line px-6 py-10 text-center">
+        class="rounded-card border border-dashed border-line px-6 py-10 text-center"
+        data-testid="backups-empty">
         <p class="text-sm font-medium text-ink-strong">No backups yet</p>
         <p class="mt-1 text-sm text-ink-muted">
           Create one before an upgrade or a big change, or upload one from
@@ -333,11 +337,13 @@ function chooseKeyFile(): void {
           <span class="mt-2 break-all text-sm font-medium text-ink-strong">
             {{ selectedFile ? selectedFile.name : "Choose a .dop file" }}
           </span>
-          <span
-            v-if="selectedFile"
-            class="mt-1 font-mono text-xs text-ink-muted">
-            {{ formatBytes(selectedFile.size) }}
-          </span>
+          <DbExpand>
+            <span
+              v-if="selectedFile"
+              class="mt-1 font-mono text-xs text-ink-muted">
+              {{ formatBytes(selectedFile.size) }}
+            </span>
+          </DbExpand>
         </button>
 
         <div class="rounded-card border border-line p-3">
@@ -369,17 +375,21 @@ function chooseKeyFile(): void {
               or paste the 64-character hex key below
             </span>
           </div>
-          <DbInput
-            v-if="!selectedKeyFile"
-            v-model="keyHex"
-            class="mt-2"
-            label="Hex master key (optional)"
-            name="keyHex"
-            placeholder="4a2f8b…"
-            mono />
+          <DbExpand>
+            <DbInput
+              v-if="!selectedKeyFile"
+              v-model="keyHex"
+              class="mt-2"
+              label="Hex master key (optional)"
+              name="keyHex"
+              placeholder="4a2f8b…"
+              mono />
+          </DbExpand>
         </div>
 
-        <DbAlert v-if="uploadError">{{ uploadError }}</DbAlert>
+        <DbExpand gap="1rem">
+          <DbAlert v-if="uploadError">{{ uploadError }}</DbAlert>
+        </DbExpand>
 
         <div
           class="mt-2 flex items-center justify-end gap-2 border-t border-line-soft pt-3">

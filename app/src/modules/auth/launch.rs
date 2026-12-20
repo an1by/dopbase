@@ -53,10 +53,10 @@ pub async fn launch(
 ) -> Result<LaunchResult, HttpError> {
   // A malformed email can't match an account, so it fails like any other.
   let email = common::validate_email(&request.identity).map_err(|_| invalid())?;
-  let address = client_ip::current().map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
   // Keyed on the address too, so someone elsewhere who knows the email
   // can't lock its owner out of the one way in that needs no password.
-  let limit_key = format!("launch:{address}:{email}");
+  // IPv6 clients share one budget per /64.
+  let limit_key = format!("launch:{}:{email}", client_ip::bucket(client_ip::current()));
   let Some(attempt) = state.rate_limiter.reserve(&limit_key).await else {
     return Err(HttpError::new(
       StatusCode::TOO_MANY_REQUESTS,
@@ -102,23 +102,26 @@ pub async fn launch(
 
   // The account may have changed since the passcode was issued, so check it
   // again: still enabled, still a person, still allowed past single sign-on.
-  let allowed = match (&account, consumed) {
-    (Some((admin_id, ..)), Consumed::Used) => {
-      let access = authx::load_access(&mut tx, admin_id, &state.config.features).await?;
-      authx::sign_in_refusal(access.as_ref(), || async {
+  // The account comes out of the check, so nothing below has to assume it.
+  let signed_in = match (account, consumed) {
+    (Some(account), Consumed::Used) => {
+      let access = authx::load_access(&mut tx, &account.0, &state.config.features).await?;
+      // On the open transaction: the pool may have no second connection.
+      let tx = &mut tx;
+      let refusal = authx::sign_in_refusal(access.as_ref(), || async move {
         Ok::<_, HttpError>(
-          crate::modules::sso::service::policy(state)
+          crate::modules::sso::service::policy_for(&mut **tx, &state.config.features)
             .await?
             .require_sso,
         )
       })
-      .await?
-      .is_none()
+      .await?;
+      refusal.is_none().then_some(account)
     }
-    _ => false,
+    _ => None,
   };
 
-  if !allowed {
+  let Some((admin_id, email, _, role_value)) = signed_in else {
     // Only failures sweep, and nothing else does: no timer, no CLI run.
     passcodes::sweep_expired(&mut tx, now).await?;
     // Like a wrong password: nobody proved who they are, so the record
@@ -154,9 +157,7 @@ pub async fn launch(
       }
     }
     return Err(invalid());
-  }
-
-  let (admin_id, email, _, role_value) = account.expect("checked above");
+  };
   let role = AdminRole::parse(&role_value).ok_or_else(HttpError::internal)?;
   // Switching accounts in a browser leaves nothing behind.
   if let Some(AuthIdentity::Admin {

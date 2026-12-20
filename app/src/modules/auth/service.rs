@@ -9,16 +9,17 @@ use crate::{
     },
     limits::{
       BROWSER_SESSION_ABSOLUTE_HOURS, BROWSER_SESSION_IDLE_HOURS, CLI_SESSION_ABSOLUTE_DAYS,
-      CLI_SESSION_IDLE_DAYS, RECENT_AUTHENTICATION_MINUTES,
+      CLI_SESSION_IDLE_DAYS,
     },
     tokens::{ADMIN_SESSION_PREFIX, CSRF_TOKEN_PREFIX, SESSION_ID_PREFIX},
   },
-  extractors::{require_person, require_recent_browser_auth},
+  extractors::{PersonSession, require_person, require_recent_browser_auth, require_session},
   http::HttpError,
   models::{AdminRole, AuthIdentity, SessionKind},
   services::{
     authx::{self, Capability, SignInRefusal},
-    token,
+    cache::Reservation,
+    client_ip, token,
   },
   state::AppState,
 };
@@ -45,37 +46,100 @@ fn wrong_credentials(remaining: u32) -> String {
   format!("Email or password is wrong. {remaining} more {tries}, then a {pause}-minute pause.")
 }
 
+/// Wrong passwords for one email that every client address shares per
+/// window: ten addresses' worth. Past it the email pauses for everyone.
+const LOGIN_SHARED_LIMIT: u32 = 50;
+
+/// One password sign-in try, held against two budgets: five wrong
+/// passwords per client address for the email, and a ceiling every address
+/// shares. Someone who only knows an email can pause their own address, not
+/// its owner's, and guesses spread over many addresses still run out.
+struct LoginAttempt {
+  client: Reservation,
+  everyone: Reservation,
+}
+
+impl LoginAttempt {
+  fn fail(self) {
+    self.client.fail();
+    self.everyone.fail();
+  }
+
+  fn succeed(self) {
+    self.client.succeed();
+    self.everyone.succeed();
+  }
+
+  /// Wrong passwords left before either budget pauses this client.
+  async fn remaining(
+    state: &AppState,
+    client_key: &str,
+    shared_key: &str,
+  ) -> u32 {
+    let client = state.rate_limiter.remaining(client_key).await;
+    let everyone = state.rate_limiter.remaining(shared_key).await;
+    client.min(everyone)
+  }
+}
+
+/// The 429 for a paused key, with the wait in the message and in
+/// `Retry-After`.
+async fn paused(
+  state: &AppState,
+  key: &str,
+) -> HttpError {
+  let Some(wait) = state.rate_limiter.retry_after(key).await else {
+    // Refused because the limiter is full, or because tries still being
+    // checked hold the rest of the budget: not a pause with a known end.
+    return HttpError::new(
+      axum::http::StatusCode::TOO_MANY_REQUESTS,
+      RATE_LIMITED,
+      "Too many login attempts. Please try again later.",
+    );
+  };
+  let minutes = whole_minutes(wait).max(1);
+  HttpError::new(
+    axum::http::StatusCode::TOO_MANY_REQUESTS,
+    RATE_LIMITED,
+    format!(
+      "Too many tries. Wait {minutes} {}, then try again.",
+      if minutes == 1 { "minute" } else { "minutes" }
+    ),
+  )
+  .with_retry_after(wait)
+}
+
 pub async fn login(
   state: &AppState,
   request: LoginRequest,
 ) -> Result<LoginResult, HttpError> {
   let email = common::validate_email(&request.email)?;
-  let limit_key = format!("login:{email}");
-  let Some(attempt) = state.rate_limiter.reserve(&limit_key).await else {
-    let message = match state.rate_limiter.retry_after(&limit_key).await {
-      Some(wait) => {
-        let minutes = whole_minutes(wait).max(1);
-        format!(
-          "Too many tries. Wait {minutes} {}, then try again.",
-          if minutes == 1 { "minute" } else { "minutes" }
-        )
-      }
-      // Refused because the limiter is full, not because of this email.
-      None => "Too many login attempts. Please try again later.".to_owned(),
-    };
-    return Err(HttpError::new(
-      axum::http::StatusCode::TOO_MANY_REQUESTS,
-      RATE_LIMITED,
-      message,
-    ));
+  // Keyed on the address too, so someone elsewhere who knows the email
+  // can't keep its owner from signing in. IPv6 clients share one budget
+  // per /64.
+  let client_key = format!("login:{}:{email}", client_ip::bucket(client_ip::current()));
+  // Its own prefix: an email is the caller's to choose, and one shaped like
+  // `address:email` must not land on another email's shared budget.
+  let shared_key = format!("login-all:{email}");
+  let Some(client) = state.rate_limiter.reserve(&client_key).await else {
+    return Err(paused(state, &client_key).await);
   };
+  let Some(everyone) = state
+    .rate_limiter
+    .reserve_up_to(&shared_key, LOGIN_SHARED_LIMIT)
+    .await
+  else {
+    return Err(paused(state, &shared_key).await);
+  };
+  let attempt = LoginAttempt { client, everyone };
   let admin = repository::admin_by_email(state.db.pool(), &email).await?;
   let valid = common::verify_password_or_dummy(
-    request.password.clone(),
+    request.password,
     admin.as_ref().map(|(_, _, hash, _)| hash.clone()),
   )
   .await?;
-  if !valid {
+  // One pattern says both things: the account exists and the password matched.
+  let (Some((admin_id, email, _, role_value)), true) = (admin, valid) else {
     attempt.fail();
     common::audit_standalone(
       state.db.pool(),
@@ -90,14 +154,13 @@ pub async fn login(
       serde_json::json!({}),
     )
     .await?;
-    let remaining = state.rate_limiter.remaining(&limit_key).await;
+    let remaining = LoginAttempt::remaining(state, &client_key, &shared_key).await;
     return Err(HttpError::unauthorized(
       AUTHENTICATION_INVALID,
       &wrong_credentials(remaining),
     ));
-  }
+  };
   attempt.succeed();
-  let (admin_id, email, _, role_value) = admin.expect("validated");
   let role = AdminRole::parse(&role_value).ok_or_else(HttpError::internal)?;
   // The password was right, so saying why it is refused leaks nothing.
   let mut conn = state.db.pool().acquire().await?;
@@ -271,7 +334,7 @@ pub async fn session(
     admin_id, access, ..
   } = identity
   {
-    let mut response = session_summary(identity)?;
+    let mut response = session_summary(state, identity)?;
     response.features = state.config.features.list();
     response.max_users = state.config.features.user_limit();
     response.has_password = common::has_password(
@@ -292,10 +355,13 @@ pub async fn session(
     }
     return Ok(response);
   }
-  session_summary(identity)
+  session_summary(state, identity)
 }
 
-fn session_summary(identity: &AuthIdentity) -> Result<SessionResponse, HttpError> {
+fn session_summary(
+  state: &AppState,
+  identity: &AuthIdentity,
+) -> Result<SessionResponse, HttpError> {
   match identity {
     AuthIdentity::Admin {
       admin_id,
@@ -318,15 +384,17 @@ fn session_summary(identity: &AuthIdentity) -> Result<SessionResponse, HttpError
       max_level: access.max_level,
       token_scope: "none".into(),
       session_kind: *kind,
-      recent_authentication: Utc::now() - *recent_auth_at
-        <= Duration::minutes(RECENT_AUTHENTICATION_MINUTES),
+      recent_authentication: state
+        .config
+        .reauth_interval()
+        .is_none_or(|window| Utc::now() - *recent_auth_at <= window),
       last_login_at: Some(created_at.stamp()),
       has_password: false,
       password_confirmation: false,
       sso_confirmation: None,
       csrf_token: csrf_hash
-        .as_deref()
-        .map(|hash| token::tab_csrf(CSRF_TOKEN_PREFIX, hash)),
+        .as_ref()
+        .map(|hash| token::tab_csrf(CSRF_TOKEN_PREFIX, hash.as_bytes())),
     }),
     AuthIdentity::Runner { .. } => Err(HttpError::forbidden(
       AUTHORIZATION_DENIED,
@@ -342,11 +410,12 @@ pub async fn logout(
   state: &AppState,
   identity: &AuthIdentity,
 ) -> Result<(), HttpError> {
-  let (admin_id, email) = require_person(identity)?;
-  let session_id = match identity {
-    AuthIdentity::Admin { session_id, .. } => session_id,
-    _ => unreachable!(),
-  };
+  let PersonSession {
+    admin_id,
+    email,
+    session_id,
+    ..
+  } = require_session(identity)?;
   let now = Utc::now().stamp();
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
   repository::revoke_session(&mut tx, session_id, &now).await?;
@@ -369,9 +438,14 @@ pub async fn logout(
 pub async fn reauthenticate(
   state: &AppState,
   identity: &AuthIdentity,
-  password: &str,
+  password: String,
 ) -> Result<(), HttpError> {
-  let (admin_id, email) = require_person(identity)?;
+  let PersonSession {
+    admin_id,
+    email,
+    session_id,
+    access,
+  } = require_session(identity)?;
   // Password re-verification is brute-forceable through a hijacked session,
   // so it shares the login limiter's budget for this account.
   let limit_key = format!("password_verify:{admin_id}");
@@ -385,10 +459,7 @@ pub async fn reauthenticate(
   let hash = repository::password_hash(state.db.pool(), admin_id)
     .await?
     .ok_or_else(|| HttpError::unauthorized(AUTHENTICATION_INVALID, "The session is invalid."))?;
-  let breakglass = match identity {
-    AuthIdentity::Admin { access, .. } => access.has(Capability::PasswordBreakglass),
-    _ => unreachable!(),
-  };
+  let breakglass = access.has(Capability::PasswordBreakglass);
   if !common::has_password(&hash) {
     return Err(HttpError::conflict(
       PASSWORD_NOT_SET,
@@ -401,7 +472,7 @@ pub async fn reauthenticate(
       "Passwords are turned off for this account. Confirm with single sign-on instead.",
     ));
   }
-  if !common::verify_password_async(password.to_owned(), hash).await? {
+  if !common::verify_password_async(password, hash).await? {
     attempt.fail();
     return Err(HttpError::unauthorized(
       AUTHENTICATION_INVALID,
@@ -409,10 +480,6 @@ pub async fn reauthenticate(
     ));
   }
   attempt.succeed();
-  let session_id = match identity {
-    AuthIdentity::Admin { session_id, .. } => session_id,
-    _ => unreachable!(),
-  };
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
   repository::mark_recent_auth(&mut tx, session_id, &Utc::now().stamp()).await?;
   common::audit(
@@ -452,7 +519,7 @@ pub async fn change_password(
     .await?
     .ok_or_else(|| HttpError::unauthorized(AUTHENTICATION_INVALID, "The session is invalid."))?;
   if common::has_password(&old) {
-    if !common::verify_password_async(request.current_password.clone(), old).await? {
+    if !common::verify_password_async(request.current_password, old).await? {
       attempt.fail();
       return Err(HttpError::unauthorized(
         AUTHENTICATION_INVALID,
@@ -474,10 +541,10 @@ pub async fn change_password(
         "Set a password from the Admin UI.",
       ));
     }
-    require_recent_browser_auth(identity)?;
+    require_recent_browser_auth(state, identity)?;
   }
   attempt.succeed();
-  let new_hash = common::hash_password_async(request.new_password.clone()).await?;
+  let new_hash = common::hash_password_async(request.new_password).await?;
   let now = Utc::now().stamp();
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
   repository::set_password_hash(&mut tx, admin_id, &new_hash, &now).await?;
@@ -485,18 +552,18 @@ pub async fn change_password(
   // Personal tokens made under the old password go too.
   let revoked =
     crate::modules::tokens::personal::repository::revoke_all(&mut tx, admin_id, &now).await?;
-  for (token_id, name) in &revoked {
+  for token in &revoked {
     common::audit(
       &mut tx,
       identity.audit_actor_type(),
       Some(admin_id),
       Some(email),
       crate::services::events::Action::PersonalTokenRevoked,
-      None,
-      None,
+      token.project_id.as_deref(),
+      token.environment_id.as_deref(),
       Some("personal_token"),
-      Some(token_id),
-      serde_json::json!({"userId": admin_id, "user": email, "name": name, "reason": "password_changed"}),
+      Some(&token.id),
+      serde_json::json!({"userId": admin_id, "user": email, "name": token.name, "reason": "password_changed"}),
     )
     .await?;
   }

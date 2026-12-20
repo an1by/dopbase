@@ -162,65 +162,88 @@ export function useSettingsPanelController(
   const deleteLoading = ref(false);
   const deleteError = ref<string | null>(null);
 
-  function count(value: number, one: string, many: string) {
-    return { label: value === 1 ? one : many, count: value };
+  /** `count` is null when the list behind it couldn't be read. */
+  interface Part {
+    count: number | null;
+    one: string;
+    many: string;
+  }
+
+  /**
+   * Null unless every environment's list was read: a sum over the ones that
+   * loaded would read as the whole total.
+   */
+  function total(field: keyof EnvironmentStats): number | null {
+    let sum = 0;
+    for (const environment of environments.value) {
+      const value = stats.value[environment.id]?.[field];
+      if (value === null || value === undefined) return null;
+      sum += value;
+    }
+    return sum;
+  }
+
+  const projectParts = computed<Part[]>(() => [
+    {
+      count: environments.value.length,
+      one: "environment",
+      many: "environments",
+    },
+    { count: total("secrets"), one: "secret", many: "secrets" },
+    { count: total("tokens"), one: "runner token", many: "runner tokens" },
+    { count: grants.value.length, one: "grant", many: "grants" },
+  ]);
+
+  /**
+   * The confirm dialog prints every count as a number, so a count that
+   * couldn't be read is left out rather than shown as 0.
+   */
+  function knownCounts(parts: Part[]): Array<{ label: string; count: number }> {
+    return parts.flatMap((part) =>
+      part.count === null
+        ? []
+        : [
+            {
+              label: part.count === 1 ? part.one : part.many,
+              count: part.count,
+            },
+          ],
+    );
   }
 
   const deleteCounts = computed(() => {
     const target = deleting.value;
     if (!target) return [];
-    if (target.kind === "environment") {
-      const own = stats.value[target.environment.id];
-      return [
-        count(
-          own?.secrets ?? 0,
-          "secret and its history",
-          "secrets and their history",
-        ),
-        count(own?.tokens ?? 0, "runner token", "runner tokens"),
-        count(
-          grants.value.filter(
-            (grant) => grant.scopeId === target.environment.id,
-          ).length,
-          "grant on this environment",
-          "grants on this environment",
-        ),
-      ];
-    }
-    const all = Object.values(stats.value);
-    return [
-      count(environments.value.length, "environment", "environments"),
-      count(
-        all.reduce((sum, entry) => sum + (entry.secrets ?? 0), 0),
-        "secret",
-        "secrets",
-      ),
-      count(
-        all.reduce((sum, entry) => sum + (entry.tokens ?? 0), 0),
-        "runner token",
-        "runner tokens",
-      ),
-      count(grants.value.length, "grant", "grants"),
-    ];
+    if (target.kind === "project") return knownCounts(projectParts.value);
+    const own = stats.value[target.environment.id];
+    return knownCounts([
+      {
+        count: own?.secrets ?? null,
+        one: "secret and its history",
+        many: "secrets and their history",
+      },
+      {
+        count: own?.tokens ?? null,
+        one: "runner token",
+        many: "runner tokens",
+      },
+      {
+        count: grants.value.filter(
+          (grant) => grant.scopeId === target.environment.id,
+        ).length,
+        one: "grant on this environment",
+        many: "grants on this environment",
+      },
+    ]);
   });
 
   /** "Deletes 3 environments, 44 secrets, 3 runner tokens and 5 grants." */
   const projectDeleteSummary = computed(() => {
-    const all = Object.values(stats.value);
-    const parts = [
-      count(environments.value.length, "environment", "environments"),
-      count(
-        all.reduce((sum, entry) => sum + (entry.secrets ?? 0), 0),
-        "secret",
-        "secrets",
-      ),
-      count(
-        all.reduce((sum, entry) => sum + (entry.tokens ?? 0), 0),
-        "runner token",
-        "runner tokens",
-      ),
-      count(grants.value.length, "grant", "grants"),
-    ].map((part) => `${part.count} ${part.label}`);
+    const parts = projectParts.value.map((part) =>
+      part.count === null
+        ? `their ${part.many}`
+        : `${part.count} ${part.count === 1 ? part.one : part.many}`,
+    );
     return `Deletes ${formatList(parts)}. Audit events stay.`;
   });
 

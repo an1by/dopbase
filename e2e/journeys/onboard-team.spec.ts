@@ -47,33 +47,24 @@ test(
       ).toBeVisible();
     });
 
-    await step(
-      "Root creates development, staging and a protected production",
-      async () => {
-        await page
-          .getByRole("button", { name: "Create 3 environments" })
-          .click();
-        await expect(page).toHaveURL(
-          new RegExp(`/projects/${project}/development/secrets$`),
-        );
-        const listed: Omit<Environment, "ref">[] = await app.api.must(
-          "GET",
-          `/environments?project=${project}`,
-          undefined,
-          { record: false },
-        );
-        for (const env of listed)
-          envs[env.name] = { ...env, ref: `${project}/${env.name}` };
-        expect(Object.keys(envs).sort()).toEqual([
-          "development",
-          "production",
-          "staging",
-        ]);
-        expect(envs.production!.protected).toBe(true);
-        apiKey = await app.make.secret(envs.development!, "API_KEY");
-        await app.make.secret(envs.production!, "API_KEY");
-      },
-    );
+    await step("Root creates local, stag and a protected prod", async () => {
+      await page.getByRole("button", { name: "Create 3 environments" }).click();
+      await expect(page).toHaveURL(
+        new RegExp(`/projects/${project}/local/secrets$`),
+      );
+      const listed: Omit<Environment, "ref">[] = await app.api.must(
+        "GET",
+        `/environments?project=${project}`,
+        undefined,
+        { record: false },
+      );
+      for (const env of listed)
+        envs[env.name] = { ...env, ref: `${project}/${env.name}` };
+      expect(Object.keys(envs).sort()).toEqual(["local", "prod", "stag"]);
+      expect(envs.prod!.protected).toBe(true);
+      apiKey = await app.make.secret(envs.local!, "API_KEY");
+      await app.make.secret(envs.prod!, "API_KEY");
+    });
 
     await step(`Root adds ${email} as a Member on the Users page`, async () => {
       await page.goto("/users");
@@ -94,7 +85,7 @@ test(
     });
 
     await step(
-      "Root gives them Read on development only, from the project's Access tab",
+      "Root gives them Read on local only, from the project's Access tab",
       async () => {
         await page.goto(`/projects/${project}/access`);
         await page.getByTestId("give-access").click();
@@ -111,7 +102,7 @@ test(
           .getByText("Some environments", { exact: true })
           .click();
         const choices = page.getByTestId("environment-choices");
-        await choices.getByText("development", { exact: true }).click();
+        await choices.getByText("local", { exact: true }).click();
         await page
           .getByRole("radiogroup", { name: "Level" })
           .getByText("Read", { exact: true })
@@ -119,7 +110,7 @@ test(
         const review = page.getByTestId("give-access-review");
         await expect(review.getByTestId("planned-grant")).toHaveCount(1);
         await expect(review.getByTestId("planned-grant")).toContainText(
-          `${project} / development`,
+          `${project} / local`,
         );
         await page.getByTestId("give-access-submit").click();
         await expect(page.getByTestId("access-grants")).toBeVisible();
@@ -146,7 +137,7 @@ test(
 
       await stepOn(
         memberPage,
-        "They see the project with development only",
+        "They see the project with local only",
         async () => {
           await memberPage.goto(`${app.url}/projects`);
           const tree = memberPage.getByTestId("project-tree");
@@ -162,30 +153,22 @@ test(
           if ((await row.getAttribute("aria-expanded")) !== "true")
             await row.click();
           await expect(open).toHaveCount(1);
-          await expect(open).toHaveAccessibleName(/development/);
-          await expect(tree).not.toContainText("staging");
-          await expect(tree).not.toContainText("production");
+          await expect(open).toHaveAccessibleName(/local/);
+          await expect(tree).not.toContainText("stag");
+          await expect(tree).not.toContainText("prod");
         },
       );
 
-      await stepOn(
-        memberPage,
-        "Development opens with API_KEY listed",
-        async () => {
-          await memberPage.goto(
-            `${app.url}/projects/${project}/development/secrets`,
-          );
-          await expect(memberPage.getByTestId("secrets-table")).toContainText(
-            "API_KEY",
-          );
-          await expect(memberPage.getByTestId("secrets-add")).toHaveCount(0);
-        },
-      );
-
-      await stepOn(memberPage, "Production isn't there for them", async () => {
-        await memberPage.goto(
-          `${app.url}/projects/${project}/production/secrets`,
+      await stepOn(memberPage, "Local opens with API_KEY listed", async () => {
+        await memberPage.goto(`${app.url}/projects/${project}/local/secrets`);
+        await expect(memberPage.getByTestId("secrets-table")).toContainText(
+          "API_KEY",
         );
+        await expect(memberPage.getByTestId("secrets-add")).toHaveCount(0);
+      });
+
+      await stepOn(memberPage, "Prod isn't there for them", async () => {
+        await memberPage.goto(`${app.url}/projects/${project}/prod/secrets`);
         await expect(
           memberPage.getByTestId("environment-missing"),
         ).toBeVisible();
@@ -208,7 +191,7 @@ test(
               "--name",
               "laptop",
               "--env",
-              envs.development!.ref,
+              envs.local!.ref,
               "--expires-in",
               "12h",
             ],
@@ -223,28 +206,27 @@ test(
     const laptop = await tempDir(app, "laptop");
 
     await step(
-      "Their app runs with `dopbase run billing/development` and gets API_KEY",
+      "Their app runs with `dopbase run billing/local` and gets API_KEY",
       async () => {
         const out = await app
-          .cliRaw(
-            ["run", envs.development!.ref, "--", ...printVar("API_KEY")],
-            { env: tokenEnv(app, token, laptop) },
-          )
+          .cliRaw(["run", envs.local!.ref, "--", ...printVar("API_KEY")], {
+            env: tokenEnv(app, token, laptop),
+          })
           .stdout();
         expect(out).toBe(apiKey);
       },
     );
 
     await step(
-      "`dopbase access` shows read on development and nothing else",
+      "`dopbase access` shows read on local and nothing else",
       async () => {
         const out = await app.cli(["access"], { as: member }).stdout();
         expect(out).toMatch(
-          new RegExp(`^${project}/development\\s+read\\s+direct$`, "m"),
+          new RegExp(`^${project}/local\\s+read\\s+direct$`, "m"),
         );
         expect(out).toContain("1 grant(s)");
-        expect(out).not.toContain("production");
-        expect(out).not.toContain("staging");
+        expect(out).not.toContain("prod");
+        expect(out).not.toContain("stag");
       },
     );
 
@@ -253,22 +235,22 @@ test(
       async () => {
         const value = app.value();
         const signedIn = await app
-          .cli(["secret", "set", envs.development!.ref, "API_KEY", "--stdin"], {
+          .cli(["secret", "set", envs.local!.ref, "API_KEY", "--stdin"], {
             as: member,
             stdin: value,
           })
           .fails();
         expect(signedIn.stderr).toContain("AUTHORIZATION_DENIED");
         const withToken = await app
-          .cliRaw(
-            ["secret", "set", envs.development!.ref, "API_KEY", "--stdin"],
-            { env: tokenEnv(app, token, laptop), stdin: value },
-          )
+          .cliRaw(["secret", "set", envs.local!.ref, "API_KEY", "--stdin"], {
+            env: tokenEnv(app, token, laptop),
+            stdin: value,
+          })
           .fails();
         expect(withToken.stderr).toContain("AUTHORIZATION_DENIED");
         const current = await app.api.must(
           "GET",
-          `/environments/${envs.development!.id}/secrets/API_KEY`,
+          `/environments/${envs.local!.id}/secrets/API_KEY`,
           undefined,
           { record: false },
         );
@@ -276,28 +258,25 @@ test(
       },
     );
 
-    await step(
-      "They can't run production, signed in or with the token",
-      async () => {
-        const signedIn = await app
-          .cli(["run", envs.production!.ref, "--", ...printVar("API_KEY")], {
-            as: member,
-          })
-          .fails();
-        expect(signedIn.stderr).toContain("ENVIRONMENT_NOT_FOUND");
-        const run = await app
-          .cliRaw(["run", envs.production!.ref, "--", ...printVar("API_KEY")], {
-            env: tokenEnv(app, token, laptop),
-          })
-          .fails();
-        expect(run.stdout).toBe("");
-        expect(run.stderr).toContain("ENVIRONMENT_NOT_FOUND");
-      },
-    );
+    await step("They can't run prod, signed in or with the token", async () => {
+      const signedIn = await app
+        .cli(["run", envs.prod!.ref, "--", ...printVar("API_KEY")], {
+          as: member,
+        })
+        .fails();
+      expect(signedIn.stderr).toContain("ENVIRONMENT_NOT_FOUND");
+      const run = await app
+        .cliRaw(["run", envs.prod!.ref, "--", ...printVar("API_KEY")], {
+          env: tokenEnv(app, token, laptop),
+        })
+        .fails();
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain("ENVIRONMENT_NOT_FOUND");
+    });
 
-    await step("The API refuses the token on production too", async () => {
+    await step("The API refuses the token on prod too", async () => {
       const api = await app.apiWithToken(token);
-      const res = await api.get(`/environments/${envs.production!.id}/secrets`);
+      const res = await api.get(`/environments/${envs.prod!.id}/secrets`);
       expect([403, 404]).toContain(res.status);
       await api.dispose();
     });

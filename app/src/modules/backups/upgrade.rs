@@ -577,26 +577,26 @@ async fn copy(
     let mut lines = Vec::new();
     for row in &pre_chain {
       let record = serde_json::json!({
-        "id": row.get::<String, _>("id"),
-        "actorType": row.get::<String, _>("actor_type"),
-        "actorId": row.get::<Option<String>, _>("actor_id"),
-        "actorLabel": row.get::<Option<String>, _>("actor_label"),
-        "action": row.get::<String, _>("action"),
-        "projectId": row.get::<Option<String>, _>("project_id"),
-        "environmentId": row.get::<Option<String>, _>("environment_id"),
-        "resourceType": row.get::<Option<String>, _>("resource_type"),
-        "resourceId": row.get::<Option<String>, _>("resource_id"),
-        "ipAddress": row.get::<Option<String>, _>("ip_address"),
-        "metadata": row.get::<String, _>("metadata"),
-        "createdAt": row.get::<String, _>("created_at"),
+        "id": row.try_get::<String, _>("id")?,
+        "actorType": row.try_get::<String, _>("actor_type")?,
+        "actorId": row.try_get::<Option<String>, _>("actor_id")?,
+        "actorLabel": row.try_get::<Option<String>, _>("actor_label")?,
+        "action": row.try_get::<String, _>("action")?,
+        "projectId": row.try_get::<Option<String>, _>("project_id")?,
+        "environmentId": row.try_get::<Option<String>, _>("environment_id")?,
+        "resourceType": row.try_get::<Option<String>, _>("resource_type")?,
+        "resourceId": row.try_get::<Option<String>, _>("resource_id")?,
+        "ipAddress": row.try_get::<Option<String>, _>("ip_address")?,
+        "metadata": row.try_get::<String, _>("metadata")?,
+        "createdAt": row.try_get::<String, _>("created_at")?,
       });
       serde_json::to_writer(&mut lines, &record)?;
       lines.push(b'\n');
     }
     let name = format!(
       "audit-0.1.x-{}-{}.jsonl",
-      first.get::<String, _>("id"),
-      last.get::<String, _>("id")
+      first.try_get::<String, _>("id")?,
+      last.try_get::<String, _>("id")?
     );
     let directory = archive_dir.to_owned();
     let path = directory.join(&name);

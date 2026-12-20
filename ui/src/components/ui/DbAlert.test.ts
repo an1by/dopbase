@@ -1,4 +1,5 @@
-import { createApp, h } from "vue";
+import { createApp, h, type Component } from "vue";
+import { CheckIcon } from "~/assets/icons";
 import { afterEach, describe, expect, it } from "vitest";
 import DbAlert from "./DbAlert.vue";
 
@@ -39,19 +40,28 @@ describe("DbAlert", () => {
     expect(alert.textContent?.trim()).toBe("Could not load.");
   });
 
-  it("interrupts screen readers only for errors", () => {
-    expect(mountAlert({}, "Failed.").getAttribute("role")).toBe("alert");
-    app?.unmount();
-    expect(mountAlert({ tone: "info" }, "Note.").getAttribute("role")).toBe(
-      "note",
-    );
-    app?.unmount();
-    expect(mountAlert({ tone: "success" }, "Saved.").getAttribute("role")).toBe(
-      "status",
-    );
-    app?.unmount();
-    expect(mountAlert({ tone: "warn" }, "Careful.").getAttribute("role")).toBe(
-      "note",
-    );
+  it.each([
+    ["an error", "alert", {}],
+    ["an info", "note", { tone: "info" }],
+    ["a success", "status", { tone: "success" }],
+    ["a warn", "note", { tone: "warn" }],
+  ])("gives %s alert the %s role", (_tone, role, props) => {
+    expect(mountAlert(props, "Body.").getAttribute("role")).toBe(role);
+  });
+
+  it("shows a check for a success note", () => {
+    const check = iconMarkup(CheckIcon);
+    const alert = mountAlert({ tone: "success", title: "Saved." }, "Done.");
+    expect(alert.querySelector("svg")?.innerHTML).toBe(check);
   });
 });
+
+/** Only the svg's inside: the alert puts its own classes on the svg itself. */
+function iconMarkup(icon: Component): string {
+  const host = document.createElement("div");
+  const iconApp = createApp(() => h(icon));
+  iconApp.mount(host);
+  const markup = host.querySelector("svg")!.innerHTML;
+  iconApp.unmount();
+  return markup;
+}

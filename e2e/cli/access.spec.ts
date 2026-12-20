@@ -97,7 +97,7 @@ test(
       .json();
     const env = {
       HOME: app.server.root,
-      DOPBASE_URL: app.url,
+      DOPBASE_SERVER: app.url,
       DOPBASE_TOKEN: created.plaintextToken,
       DOPBASE_DATA_DIR: await tempDir(app, "token"),
     };
@@ -127,11 +127,75 @@ test(
       async () => app.cliRaw(["--json", "status"], { env }).json(),
     );
     await step(
-      "client status calls it a personal token from the environment",
+      "status calls it a personal token from the environment",
       async () => {
         expect(status.identity).toBe("personal_token");
         expect(status.authentication).toBe("environment");
       },
     );
+  },
+);
+
+test(
+  "access names an audit token's reach as the audit log",
+  {
+    tag: ["@access", "@tokens"],
+    annotation: about(
+      "An Auditor's audit token reads only the audit log, and `dopbase access` with it says so instead of claiming all projects.",
+    ),
+  },
+  async () => {
+    const auditor = await app.make.user({ role: "Auditor" });
+    const created = await step(
+      "dopbase --json token personal create --name auditor --audit",
+      async () =>
+        app
+          .cli(
+            [
+              "--json",
+              "token",
+              "personal",
+              "create",
+              "--name",
+              "auditor",
+              "--audit",
+            ],
+            { as: auditor },
+          )
+          .json(),
+    );
+    const env = {
+      HOME: app.server.root,
+      DOPBASE_SERVER: app.url,
+      DOPBASE_TOKEN: created.plaintextToken,
+      DOPBASE_DATA_DIR: await tempDir(app, "audit-token"),
+    };
+    const human = await step("DOPBASE_TOKEN=dpp_… dopbase access", async () =>
+      app.cliRaw(["access"], { env }).stdout(),
+    );
+    await step("It reads Token: auditor, on the audit log", async () => {
+      expect(human).toMatch(/Token:\s+auditor, up to .* on the audit log/);
+      expect(human).not.toContain("all projects");
+    });
+    const second = await step(
+      "dopbase token personal create --name second --audit",
+      async () =>
+        app
+          .cli(["token", "personal", "create", "--name", "second", "--audit"], {
+            as: auditor,
+          })
+          .stdout(),
+    );
+    await step("It says Up to: … on the audit log", async () => {
+      expect(second).toMatch(/Up to:\s+.* on the audit log/);
+    });
+    const table = await step("dopbase token personal list", async () =>
+      app.cli(["token", "personal", "list"], { as: auditor }).stdout(),
+    );
+    await step("Both tokens list the audit log as their scope", async () => {
+      expect(table).toMatch(/auditor\s+ptk_\w+\s+active\s+\S+\s+the audit log/);
+      expect(table).toMatch(/second\s+ptk_\w+\s+active\s+\S+\s+the audit log/);
+      expect(table).not.toContain("all projects");
+    });
   },
 );

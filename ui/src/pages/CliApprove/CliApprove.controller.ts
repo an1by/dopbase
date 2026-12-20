@@ -24,6 +24,8 @@ export const CODE_LENGTH = 8;
 export const CLOSE_DELAY_SECONDS = 5;
 /** The CLI session length when an older server doesn't say. */
 export const DEFAULT_SESSION_DAYS = 90;
+/** Servers that don't send the interval always asked again after 10 minutes. */
+export const DEFAULT_REAUTH_INTERVAL_MINUTES = 10;
 
 /** `4:32` for 272 seconds. */
 export function formatCountdown(seconds: number): string {
@@ -79,6 +81,10 @@ export function useCliApproveController() {
   const machine = computed(() => request.value?.hostname ?? null);
   const sessionDays = computed(
     () => request.value?.sessionDays ?? DEFAULT_SESSION_DAYS,
+  );
+  const reauthIntervalMinutes = computed(
+    () =>
+      request.value?.reauthIntervalMinutes ?? DEFAULT_REAUTH_INTERVAL_MINUTES,
   );
   const expiresIn = computed(() =>
     secondsLeft.value === null ? "" : formatCountdown(secondsLeft.value),
@@ -199,6 +205,9 @@ export function useCliApproveController() {
   }
 
   async function lookUp(): Promise<void> {
+    // A Close tab press on an earlier step mustn't show its note here.
+    stopClosing();
+    closeBlocked.value = false;
     codeError.value = null;
     formError.value = null;
     if (code.value.length !== CODE_LENGTH) {
@@ -228,10 +237,21 @@ export function useCliApproveController() {
   }
 
   /**
-   * Count down, then close the tab. Browsers only let a page close a tab a
-   * script opened or one with a single history entry, and this tab usually
-   * went through sign-in first, so it may stay open. Say so when it does.
+   * Browsers only let a page close a tab a script opened or one with a
+   * single history entry, and this tab usually went through sign-in first,
+   * so it may stay open. Say so when it does.
    */
+  function closeTab(): void {
+    stopClosing();
+    closeBlocked.value = false;
+    window.close();
+    // A tab that did close never gets here.
+    closeCheck = setTimeout(() => {
+      closeBlocked.value = true;
+    }, 300);
+  }
+
+  /** Count down after approving, then close the tab. */
   function startClosing(): void {
     stopClosing();
     closeBlocked.value = false;
@@ -242,12 +262,7 @@ export function useCliApproveController() {
         closingIn.value = left;
         return;
       }
-      stopClosing();
-      window.close();
-      // A tab that did close never gets here.
-      closeCheck = setTimeout(() => {
-        closeBlocked.value = true;
-      }, 300);
+      closeTab();
     }, 1000);
   }
 
@@ -297,11 +312,6 @@ export function useCliApproveController() {
     formError.value = null;
   }
 
-  /** Leave for the dashboard; the request stays as it is. */
-  async function goBack(): Promise<void> {
-    await router.push({ path: "/" });
-  }
-
   onMounted(() => void start());
   onBeforeUnmount(() => {
     stopClosing();
@@ -316,6 +326,7 @@ export function useCliApproveController() {
     isConfirmation,
     machine,
     sessionDays,
+    reauthIntervalMinutes,
     secondsLeft,
     expiresIn,
     codeError,
@@ -330,6 +341,6 @@ export function useCliApproveController() {
     deny: () => decide(false),
     switchAccount,
     startOver,
-    goBack,
+    closeTab,
   };
 }

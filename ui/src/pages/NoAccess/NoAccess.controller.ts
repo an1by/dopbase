@@ -15,6 +15,12 @@ const FEATURE_OFF: Record<Feature, string> = {
   rbac: "Groups require people management, which is disabled on this server. Your server administrator can enable it by following the",
   "rbac.roles":
     "Custom roles are disabled on this server. Your server administrator can enable them by following the",
+  // No page needs it: it only changes how values reach apps.
+  secret_references:
+    "Secret references are disabled on this server. Your server administrator can enable them by following the",
+  // No page needs it either: it only shows the Editor view on Secrets.
+  secret_editor:
+    "The .env editor is disabled on this server. Your server administrator can enable it by following the",
 };
 
 /** Custom roles while people management, which they need, is off too. */

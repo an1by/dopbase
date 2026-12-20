@@ -173,7 +173,8 @@ export function useAuditController() {
   const feedFailure = loadFailure(feed, "Could not load audit events.", {
     withData: true,
   });
-  const loadError = computed(() => feedFailure.value ?? moreError.value);
+  // A failed next page also fails the feed, so the load-more copy goes first.
+  const loadError = computed(() => moreError.value ?? feedFailure.value);
   const loading = computed(() => feed.isLoading.value && !loadingMore.value);
   /** Whether a feed has answered once, so empty means empty. */
   const hasLoaded = computed(() => feed.data.value !== undefined);
@@ -362,6 +363,8 @@ export function useAuditController() {
     try {
       chain.value = await auditApi.verifyAuditChain();
     } catch (cause) {
+      // The last verdict no longer stands once a new check fails.
+      chain.value = null;
       verifyError.value = errorMessage(cause, "Could not check the chain.");
     } finally {
       verifying.value = false;
@@ -417,6 +420,17 @@ export function useAuditController() {
       return {
         tone: "crit",
         text: "The chain check failed. Records were written outside it.",
+      };
+    }
+    // The chain is checked once per visit, so a Refresh can show events
+    // written after the head the check reached.
+    if (
+      !report.broken &&
+      (report.headSeq === null || event.seq > report.headSeq)
+    ) {
+      return {
+        tone: "neutral",
+        text: "This event came after the last chain check. Verify the chain again to cover it.",
       };
     }
     const upTo = report.broken ? report.broken.seq - 1 : report.headSeq;

@@ -114,8 +114,10 @@ operational state. If the server is stopped or disconnected, the CLI halts and g
 to start the server:
 
 ```bash
-dopbase server start --background
+dopbase server start
 ```
+
+Run it in another terminal, or have Docker or systemd run it.
 
 ---
 
@@ -140,6 +142,10 @@ To assign a custom name prefix and save a local copy to your current directory:
 ```bash
 dopbase backup pre-v2-deploy --output ./pre-v2-deploy.dop
 ```
+
+A backup holds the whole database, up to 250 MB. Creating one of a larger
+database fails with `BACKUP_DATABASE_TOO_LARGE`, because a file that size
+could not be restored.
 
 **CLI Output:**
 

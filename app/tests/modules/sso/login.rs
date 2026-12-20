@@ -1273,7 +1273,10 @@ async fn turning_sso_off_hides_it_and_brings_password_sign_in_back() {
   }
   let (status, session, _) = send(&off, "GET", "/api/v1/auth/session", &[root.0], None, None).await;
   assert_eq!(status, 200, "{session}");
-  assert_eq!(session["data"]["features"], json!(["rbac", "rbac.roles"]));
+  assert_eq!(
+    session["data"]["features"],
+    json!(["rbac", "rbac.roles", "secret_references", "secret_editor"])
+  );
   assert_eq!(session["data"]["ssoConfirmation"], Value::Null);
   let capabilities = session["data"]["capabilities"].as_array().unwrap();
   assert!(!capabilities.contains(&json!("sso.manage")), "{session}");
@@ -1292,4 +1295,78 @@ async fn turning_sso_off_hides_it_and_brings_password_sign_in_back() {
   assert_eq!(status, 200, "{body}");
   assert_eq!(body["data"]["provider"]["enabled"], true);
   assert_eq!(body["data"]["provider"]["requireSso"], true);
+}
+
+/// Calls SSO start as a browser that reached the server under `host`.
+async fn start_on(
+  router: &Router,
+  host: &str,
+  query: &str,
+) -> axum::http::HeaderMap {
+  let response = router
+    .clone()
+    .oneshot(
+      Request::builder()
+        .uri(format!("/api/v1/auth/sso/start?{query}"))
+        .header(header::HOST, host)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+  assert_eq!(response.status(), 302);
+  response.headers().clone()
+}
+
+#[tokio::test]
+async fn a_sign_in_started_on_another_host_moves_to_the_public_url() {
+  let fixture = sso_fixture().await;
+  let public = fixture.state.config.public_url.trim_end_matches('/');
+
+  let headers = start_on(&fixture.router, "acme.dopbase.dev", "redirect=/projects").await;
+
+  assert_eq!(
+    location(&headers),
+    format!("{public}/api/v1/auth/sso/start?redirect=/projects&moved=1")
+  );
+  assert_eq!(set_cookie(&headers, "dopbase_sso"), None);
+}
+
+#[tokio::test]
+async fn a_sign_in_started_on_the_public_host_goes_to_the_provider() {
+  let fixture = sso_fixture().await;
+  let public = url::Url::parse(&fixture.state.config.public_url).unwrap();
+
+  let headers = start_on(
+    &fixture.router,
+    public.host_str().unwrap(),
+    "redirect=/projects",
+  )
+  .await;
+
+  assert!(
+    location(&headers).starts_with(&fixture.idp.url),
+    "{}",
+    location(&headers)
+  );
+}
+
+#[tokio::test]
+async fn a_moved_sign_in_is_not_moved_again() {
+  let fixture = sso_fixture().await;
+
+  // A proxy that doesn't pass the browser's Host on shows every request
+  // under one name; the sign-in has to go ahead instead of looping.
+  let headers = start_on(
+    &fixture.router,
+    "acme.dopbase.dev",
+    "redirect=/projects&moved=1",
+  )
+  .await;
+
+  assert!(
+    location(&headers).starts_with(&fixture.idp.url),
+    "{}",
+    location(&headers)
+  );
 }

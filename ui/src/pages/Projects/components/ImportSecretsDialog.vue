@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, toRef } from "vue";
-import { DbAlert, DbButton, DbModal } from "~/components/ui";
+import { DbAlert, DbButton, DbExpand, DbModal } from "~/components/ui";
 import { UploadIcon } from "~/assets/icons";
 import { useImportSecretsDialogController } from "./ImportSecretsDialog.controller";
 
@@ -58,11 +58,15 @@ async function onFileChange(event: Event): Promise<void> {
           class="sr-only"
           @change="onFileChange" />
       </label>
-      <DbAlert v-if="fileError">{{ fileError }}</DbAlert>
-      <DbAlert v-if="parseErrors.length > 0" tone="info">
-        {{ parseErrors.length }} line(s) were skipped:
-        {{ parseErrors.join(" ") }}
-      </DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="fileError">{{ fileError }}</DbAlert>
+      </DbExpand>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="parseErrors.length > 0" tone="info">
+          {{ parseErrors.length }} line(s) were skipped:
+          {{ parseErrors.join(" ") }}
+        </DbAlert>
+      </DbExpand>
       <div class="flex items-center justify-end">
         <DbButton variant="ghost" :disabled="parsing" @click="emit('close')">
           Cancel

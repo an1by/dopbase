@@ -8,6 +8,8 @@ import * as secretsApi from "~/services/secrets.api";
 import * as authApi from "~/services/auth.api";
 import { ApiError } from "~/services/http.client";
 import { mountController } from "~/tests/mount-controller";
+import { useQueryCache } from "@pinia/colada";
+import { keys } from "~/queries/keys";
 
 vi.mock("~/services/secrets.api");
 vi.mock("~/services/auth.api");
@@ -51,39 +53,79 @@ beforeEach(() => {
 });
 
 describe("import password confirmation", () => {
-  it("retries preview and apply with the captured request and prevents duplicate submissions", async () => {
+  it("retries the preview with the same request once you confirm your password", async () => {
     const { controller: c } = mountController(useImportSecretsController);
     vi.mocked(secretsApi.importSecrets).mockRejectedValueOnce(challenge());
     const validating = c.validate();
     await vi.waitFor(() =>
       expect(secretsApi.importSecrets).toHaveBeenCalledTimes(1),
     );
-    await c.validate();
-    expect(secretsApi.importSecrets).toHaveBeenCalledTimes(1);
+
     await useReauthentication().submit("fixture-password");
     await validating;
-    expect(c.stage.value).toBe("dry");
-    expect(vi.mocked(secretsApi.importSecrets).mock.calls[1]).toEqual(
-      vi.mocked(secretsApi.importSecrets).mock.calls[0],
+
+    expect(secretsApi.importSecrets).toHaveBeenCalledTimes(2);
+    expect(secretsApi.importSecrets).toHaveBeenLastCalledWith(
+      "env_1",
+      {
+        mode: "merge",
+        dryRun: true,
+        entries: [{ key: "APP_SECRETS", value: "fixture-value" }],
+      },
+      expect.any(AbortSignal),
     );
+    expect(c.stage.value).toBe("dry");
+    expect(c.working.value).toBe(false);
+  });
+
+  it("retries the apply with the same request once you confirm your password", async () => {
+    const { controller: c } = mountController(useImportSecretsController);
+    await c.validate();
     vi.mocked(secretsApi.importSecrets).mockRejectedValueOnce(challenge());
     const applying = c.apply();
     await vi.waitFor(() =>
-      expect(secretsApi.importSecrets).toHaveBeenCalledTimes(3),
+      expect(secretsApi.importSecrets).toHaveBeenCalledTimes(2),
     );
-    await c.apply();
-    expect(secretsApi.importSecrets).toHaveBeenCalledTimes(3);
+
     await useReauthentication().submit("fixture-password");
     await applying;
-    const calls = vi.mocked(secretsApi.importSecrets).mock.calls;
-    expect(calls[3]).toEqual(calls[2]);
-    expect(calls[3]?.[1]).toMatchObject({
-      dryRun: false,
-      expectedRevision: "revision-1",
+
+    expect(secretsApi.importSecrets).toHaveBeenCalledTimes(3);
+    expect(secretsApi.importSecrets).toHaveBeenLastCalledWith(
+      "env_1",
+      {
+        mode: "merge",
+        dryRun: false,
+        entries: [{ key: "APP_SECRETS", value: "fixture-value" }],
+        expectedRevision: "revision-1",
+      },
+      expect.any(AbortSignal),
+    );
+    expect(navigation.push).toHaveBeenCalledWith({
+      name: "environment",
+      params: { projectRef: "project", environmentName: "dev" },
+      query: { imported: expect.any(String) },
     });
-    expect(navigation.push).toHaveBeenCalledTimes(1);
     expect(c.working.value).toBe(false);
   });
+
+  it.each(["validate", "apply"] as const)(
+    "sends nothing for a second %s while the password prompt is open",
+    async (action) => {
+      const { controller: c } = mountController(useImportSecretsController);
+      if (action === "apply") await c.validate();
+      const before = vi.mocked(secretsApi.importSecrets).mock.calls.length;
+      vi.mocked(secretsApi.importSecrets).mockRejectedValueOnce(challenge());
+      void c[action]();
+      await vi.waitFor(() =>
+        expect(secretsApi.importSecrets).toHaveBeenCalledTimes(before + 1),
+      );
+
+      await c[action]();
+
+      expect(secretsApi.importSecrets).toHaveBeenCalledTimes(before + 1);
+    },
+  );
 
   it.each([
     "cancel",
@@ -177,5 +219,162 @@ describe("import password confirmation", () => {
     await c.apply();
     expect(secretsApi.importSecrets).toHaveBeenCalledTimes(3);
     expect(navigation.push).not.toHaveBeenCalled();
+  });
+});
+
+describe("import review", () => {
+  it("marks the file secrets an import would overwrite or delete", async () => {
+    vi.mocked(secretsApi.importSecrets).mockResolvedValue({
+      addedKeys: ["NEW_KEY"],
+      updatedKeys: ["APP_SECRETS", "TLS_CERT"],
+      unchangedKeys: ["PORT"],
+      deletedKeys: ["ANDROID_KEYSTORE", "OLD_KEY"],
+      dryRun: true,
+      revision: "revision-1",
+      fileKeys: ["ANDROID_KEYSTORE", "TLS_CERT"],
+    });
+    const { controller: c } = mountController(useImportSecretsController);
+
+    await c.validate();
+
+    expect(c.effectGroups.value).toEqual([
+      { label: "added", keys: ["NEW_KEY"] },
+      { label: "updated", keys: ["APP_SECRETS", "TLS_CERT (file)"] },
+      { label: "unchanged", keys: ["PORT"] },
+      { label: "deleted", keys: ["ANDROID_KEYSTORE (file)", "OLD_KEY"] },
+    ]);
+  });
+
+  it("lists plain keys when an older server names no files", async () => {
+    const { controller: c } = mountController(useImportSecretsController);
+
+    await c.validate();
+
+    expect(c.effectGroups.value).toEqual([
+      { label: "updated", keys: ["APP_SECRETS"] },
+    ]);
+  });
+});
+
+describe("import edges", () => {
+  it("sends you back to the environment without a pending import", () => {
+    useImportStore().clear();
+    mountController(useImportSecretsController);
+
+    expect(navigation.replace).toHaveBeenCalledWith({
+      name: "environment",
+      params: route.params,
+    });
+  });
+
+  it("does nothing on apply before a preview", async () => {
+    const { controller: c } = mountController(useImportSecretsController);
+
+    await c.apply();
+
+    expect(secretsApi.importSecrets).not.toHaveBeenCalled();
+  });
+
+  it("says why a preview failed", async () => {
+    vi.mocked(secretsApi.importSecrets).mockRejectedValueOnce(
+      new Error("boom"),
+    );
+    const { controller: c } = mountController(useImportSecretsController);
+
+    await c.validate();
+
+    expect(c.actionError.value).toBe("boom");
+    expect(c.working.value).toBe(false);
+  });
+
+  it("says the import is not valid when a preview fails without a message", async () => {
+    vi.mocked(secretsApi.importSecrets).mockRejectedValueOnce("down");
+    const { controller: c } = mountController(useImportSecretsController);
+
+    await c.validate();
+
+    expect(c.actionError.value).toBe(
+      "The import is not valid. Check the file and try again.",
+    );
+  });
+
+  it("ignores an aborted preview request", async () => {
+    vi.mocked(secretsApi.importSecrets).mockRejectedValueOnce(
+      new DOMException("Aborted", "AbortError"),
+    );
+    const { controller: c } = mountController(useImportSecretsController);
+
+    await c.validate();
+
+    expect(c.actionError.value).toBeNull();
+  });
+
+  it("says why an apply failed", async () => {
+    const { controller: c } = mountController(useImportSecretsController);
+    await c.validate();
+    vi.mocked(secretsApi.importSecrets).mockRejectedValueOnce(
+      new Error("boom"),
+    );
+
+    await c.apply();
+
+    expect(c.actionError.value).toBe("boom");
+  });
+
+  it("ignores an aborted apply", async () => {
+    const { controller: c } = mountController(useImportSecretsController);
+    await c.validate();
+    vi.mocked(secretsApi.importSecrets).mockRejectedValueOnce(
+      new DOMException("Aborted", "AbortError"),
+    );
+
+    await c.apply();
+
+    expect(c.actionError.value).toBeNull();
+    expect(navigation.push).not.toHaveBeenCalled();
+  });
+
+  it("applies the import and opens the environment to show what it did", async () => {
+    const { controller: c } = mountController(useImportSecretsController);
+    await c.validate();
+
+    await c.apply();
+
+    expect(navigation.push).toHaveBeenCalledWith({
+      name: "environment",
+      params: { projectRef: "project", environmentName: "dev" },
+      query: { imported: expect.any(String) },
+    });
+  });
+
+  it("drops the cached secrets once the import is applied", async () => {
+    const cache = useQueryCache();
+    cache.setQueryData(keys.secrets.of("env_1"), [{ key: "OLD" }]);
+    const { controller: c } = mountController(useImportSecretsController);
+    await c.validate();
+
+    await c.apply();
+
+    expect(cache.get(keys.secrets.of("env_1"))?.state.value.data).toBe(
+      undefined,
+    );
+  });
+
+  it("stays put when the import lands after Cancel", async () => {
+    const { controller: c } = mountController(useImportSecretsController);
+    await c.validate();
+    let finish!: (value: typeof preview) => void;
+    vi.mocked(secretsApi.importSecrets).mockReturnValueOnce(
+      new Promise((resolve) => (finish = resolve)),
+    );
+    const applying = c.apply();
+    c.cancel();
+    finish({ ...preview, dryRun: false });
+    await applying;
+
+    expect(navigation.push).toHaveBeenCalledTimes(1);
+    expect(navigation.push).not.toHaveBeenCalledWith(
+      expect.objectContaining({ query: expect.anything() }),
+    );
   });
 });

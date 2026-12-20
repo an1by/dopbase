@@ -43,13 +43,17 @@ profile has a **Tokens** card that points to **AI agents**: create an agent
 there and give it a token for scripts and AI tools.
 
 The tab lists your tokens with what each can do, where, when it was last used,
-and when it expires. A row's **⋯** menu revokes it.
+and when it expires. A row's **⋯** menu revokes it. A token revoked or
+expired more than 30 days ago leaves the list; the audit log still has it.
 
 Choose **New token**:
 
 - **Start from**: **AI agent** picks Names only for 30 days, **Script** picks
   Read for 90 days. Change anything and it becomes **Custom**.
 - **Name**: lowercase letters, numbers, and hyphens, such as `claude-laptop`.
+  Leave it empty and Dopbase picks one, such as `token-7kq2mx`. Two of your
+  live tokens can't share a name, but a revoked or expired token's name is
+  free to use again.
 - **Can**: Names only, Read, or Write. Levels above what your role allows are
   shown but can't be picked.
 - **Where**: every project you reach, one project, or one environment.

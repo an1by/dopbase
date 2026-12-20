@@ -8,6 +8,7 @@ pub mod controller;
 pub mod doc;
 pub mod error;
 pub mod model;
+pub(crate) mod names;
 pub mod personal;
 mod repository;
 pub mod service;

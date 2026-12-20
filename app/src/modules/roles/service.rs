@@ -34,7 +34,7 @@ fn invalid(
 }
 
 fn map_unique(error: sqlx::Error) -> HttpError {
-  if error.to_string().contains("UNIQUE") {
+  if crate::services::db::is_unique_violation(&error) {
     HttpError::conflict(
       "ROLE_ALREADY_EXISTS",
       "A role with this name already exists.",
@@ -54,7 +54,7 @@ fn sign_in(value: &str) -> SignIn {
 
 fn response(
   row: RoleRow,
-  capabilities: Vec<String>,
+  capabilities: &[String],
   caller: &Access,
 ) -> RoleResponse {
   let capabilities: Vec<Capability> = capabilities
@@ -125,7 +125,7 @@ pub async fn list(
   let mut roles = Vec::with_capacity(rows.len());
   for row in rows {
     let capabilities = repository::capabilities(&mut conn, &row.id).await?;
-    roles.push(response(row, capabilities, access));
+    roles.push(response(row, &capabilities, access));
   }
   Ok(roles)
 }
@@ -274,7 +274,7 @@ fn require_root_change(
   headers: &HeaderMap,
 ) -> Result<(String, String), HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   state.config.features.require(Feature::RbacRoles)?;
   let (id, email) = require_capability_browser(identity, Capability::RolesManage)?;
   Ok((id.to_owned(), email.to_owned()))
@@ -286,11 +286,19 @@ async fn fetch(
   id: &str,
 ) -> Result<RoleResponse, HttpError> {
   let mut conn = state.db.pool().acquire().await?;
-  let row = repository::find(&mut conn, id)
-    .await?
-    .ok_or_else(not_found)?;
-  let capabilities = repository::capabilities(&mut conn, id).await?;
-  Ok(response(row, capabilities, caller(identity)?))
+  fetch_in(&mut conn, identity, id).await
+}
+
+/// [`fetch`] on a connection the caller holds, such as its write
+/// transaction.
+async fn fetch_in(
+  conn: &mut sqlx::SqliteConnection,
+  identity: &AuthIdentity,
+  id: &str,
+) -> Result<RoleResponse, HttpError> {
+  let row = repository::find(conn, id).await?.ok_or_else(not_found)?;
+  let capabilities = repository::capabilities(conn, id).await?;
+  Ok(response(row, &capabilities, caller(identity)?))
 }
 
 pub async fn create(
@@ -359,10 +367,15 @@ pub async fn update(
   request: UpdateRoleRequest,
 ) -> Result<RoleResponse, HttpError> {
   let (actor_id, actor_email) = require_root_change(state, identity, headers)?;
-  let current = fetch(state, identity, id).await?;
+  // Read under the write lock, so two edits can't both start from one row.
+  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  let current = fetch_in(&mut tx, identity, id).await?;
   if current.builtin {
     return Err(builtin());
   }
+  // `current.capabilities` holds only the names this build knows, so
+  // writing it back would delete the others. Rewrite only a sent list.
+  let replace_capabilities = request.capabilities.is_some();
   let max_level = request.max_level.unwrap_or(current.max_level);
   let settings = Settings {
     name: request.name.unwrap_or(current.name),
@@ -385,11 +398,15 @@ pub async fn update(
   }
   .validate()?;
   let now = Utc::now().stamp();
-  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
-  repository::update(&mut tx, id, &settings.row(), &now)
+  let updated = repository::update(&mut tx, id, &settings.row(), &now)
     .await
     .map_err(map_unique)?;
-  repository::set_capabilities(&mut tx, id, &settings.capability_names()).await?;
+  if !updated {
+    return Err(not_found());
+  }
+  if replace_capabilities {
+    repository::set_capabilities(&mut tx, id, &settings.capability_names()).await?;
+  }
   common::audit(
     &mut tx,
     identity.audit_actor_type(),
@@ -414,7 +431,9 @@ pub async fn delete(
   id: &str,
 ) -> Result<(), HttpError> {
   let (actor_id, actor_email) = require_root_change(state, identity, headers)?;
-  let current = fetch(state, identity, id).await?;
+  // Read under the write lock, so two deletes can't both pass the checks.
+  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  let current = fetch_in(&mut tx, identity, id).await?;
   if current.builtin {
     return Err(builtin());
   }
@@ -424,8 +443,9 @@ pub async fn delete(
       "Accounts still hold this role. Give them another role first.",
     ));
   }
-  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
-  repository::delete(&mut tx, id).await?;
+  if !repository::delete(&mut tx, id).await? {
+    return Err(not_found());
+  }
   common::audit(
     &mut tx,
     identity.audit_actor_type(),

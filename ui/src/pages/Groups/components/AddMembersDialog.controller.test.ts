@@ -15,6 +15,7 @@ import {
   reviewBot,
   root,
   signInAs,
+  userFixture,
 } from "~/tests/people";
 
 vi.mock("~/services/access.api", async (original) => ({
@@ -83,6 +84,15 @@ describe("useAddMembersDialog", () => {
     );
   });
 
+  it("doesn't offer someone else's AI agent to a holder of agents.view", () => {
+    signInAs(["users.view", "groups.manage", "agents.view"], {
+      adminId: "usr_lead",
+    });
+    expect(open().candidates.value.map((person) => person.id)).not.toContain(
+      "usr_bot",
+    );
+  });
+
   it("filters the list by email or name", () => {
     const dialog = open();
     dialog.filter.value = "READ";
@@ -138,7 +148,9 @@ describe("useAddMembersDialog", () => {
 
   it("does nothing without a group", async () => {
     const dialog = open(null);
+    dialog.toggle("usr_lead", true);
     expect(await dialog.submit()).toBe(false);
+    expect(dialog.error.value).toBeNull();
     expect(accessApi.addGroupMember).not.toHaveBeenCalled();
   });
 
@@ -153,5 +165,31 @@ describe("useAddMembersDialog", () => {
     await nextTick();
     expect(dialog.selected.value.size).toBe(0);
     expect(dialog.filter.value).toBe("");
+  });
+
+  it("offers everyone while there is no group", () => {
+    const dialog = useAddMembersDialog(ref(true), ref(null), ref([maya]));
+    expect(dialog.candidates.value.map((person) => person.id)).toEqual([
+      "usr_maya",
+    ]);
+  });
+
+  it("names a role by its fixed kind when it has no name", () => {
+    const dialog = useAddMembersDialog(
+      ref(true),
+      ref(backend),
+      ref([userFixture({ id: "usr_sam", roleName: undefined })]),
+    );
+    expect(dialog.candidates.value[0]?.role).toBe("member");
+  });
+
+  it("says nothing when sign-in is cancelled", async () => {
+    vi.mocked(accessApi.addGroupMember).mockRejectedValueOnce(
+      new DOMException("cancelled", "AbortError"),
+    );
+    const dialog = open();
+    dialog.toggle("usr_lead", true);
+    expect(await dialog.submit()).toBe(false);
+    expect(dialog.error.value).toBeNull();
   });
 });

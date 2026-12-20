@@ -209,3 +209,30 @@ async fn a_project_shows_through_any_environment_and_hides_the_rest() {
     Err(Refusal::Hidden)
   );
 }
+
+#[tokio::test]
+async fn secret_holding_types_keep_their_secret_out_of_debug_output() {
+  let db = instance().await;
+  let mut identity = person(&db, "usr_member").await;
+  if let AuthIdentity::Admin { csrf_hash, .. } = &mut identity {
+    *csrf_hash = Some(app::models::CsrfHash::new(vec![171; 32]));
+  }
+  let printed = format!("{identity:?}");
+  assert!(printed.contains("usr_member"), "{printed}");
+  assert!(!printed.contains("171, 171"), "{printed}");
+
+  let secret = app::models::SecretInput {
+    key: "API_TOKEN".into(),
+    value: "hunter2-value".into(),
+  };
+  let printed = format!("{secret:?}");
+  assert!(printed.contains("API_TOKEN"), "{printed}");
+  assert!(!printed.contains("hunter2"), "{printed}");
+
+  let restore = app::modules::backups::model::RestoreBackupRequest {
+    master_key: Some("master-key-material".into()),
+  };
+  let printed = format!("{restore:?}");
+  assert!(printed.contains("redacted"), "{printed}");
+  assert!(!printed.contains("master-key-material"), "{printed}");
+}

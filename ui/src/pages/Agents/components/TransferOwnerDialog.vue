@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { toRef } from "vue";
 import { useTransferOwnerDialog } from "./TransferOwnerDialog.controller";
-import { DbAlert, DbButton, DbModal, DbSelect } from "~/components/ui";
+import {
+  DbAlert,
+  DbButton,
+  DbExpand,
+  DbModal,
+  DbSelect,
+} from "~/components/ui";
 import type { Agent } from "~/services/agents.api";
 import type { User } from "~/services/users.api";
 import type { Role } from "~/services/roles.api";
@@ -49,7 +55,9 @@ async function save(): Promise<void> {
         but never reaches more than its new owner does. Its tokens are revoked,
         so the new owner needs to create a new one.
       </DbAlert>
-      <DbAlert v-if="error">{{ error }}</DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="error">{{ error }}</DbAlert>
+      </DbExpand>
     </form>
     <template #footer>
       <DbButton variant="ghost" :disabled="saving" @click="emit('close')">

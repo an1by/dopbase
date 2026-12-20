@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import { appendFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ApiClient } from "../harness/api.ts";
 import {
@@ -11,7 +10,6 @@ import {
   useServer,
 } from "../harness/index.ts";
 import { startServer } from "../harness/server.ts";
-import { pty } from "../harness/terminal.ts";
 import { Instance, passwordLogin, writeTemp } from "./support.ts";
 
 // Each test gets its own data dir, HOME and port; the file's shared server
@@ -23,80 +21,46 @@ test(
   {
     tag: ["@smoke", "@server"],
     annotation: about(
-      "With the web UI off and no root email, `server start` (foreground and --background) exits 1, names `dopbase server setup` and creates no data dir.",
+      "With the web UI off and no root email, `server start` exits 1, names `dopbase server setup` and creates no data dir. It runs in the terminal until it is stopped, so `--json` is refused.",
     ),
   },
   async () => {
     const instance = await Instance.create(app, "fresh");
-    try {
-      const foreground = await step(
-        "dopbase server start --no-web-ui on an empty data dir",
-        async () =>
-          instance
-            .cli(["server", "start", "--no-web-ui", ...instance.listen], {
-              DOPBASE_ROOT_EMAIL: "",
-            })
-            .fails(1),
+    const refused = await step(
+      "dopbase server start --no-web-ui on an empty data dir",
+      async () =>
+        instance
+          .cli(["server", "start", "--no-web-ui", ...instance.listen], {
+            DOPBASE_ROOT_EMAIL: "",
+          })
+          .fails(1),
+    );
+    await step("It says the instance needs setup", async () => {
+      expect(refused.stderr).toContain(
+        "This instance needs setup before it can start.",
       );
-      await step("It says the instance needs setup", async () => {
-        expect(foreground.stderr).toContain(
-          "This instance needs setup before it can start.",
+      expect(refused.stderr).toContain("dopbase server setup");
+    });
+    await step("No data dir was created", async () => {
+      expect(existsSync(instance.dataDir)).toBe(false);
+    });
+
+    const json = await step("dopbase --json server start", async () =>
+      instance
+        .cli(["--json", "server", "start", ...instance.listen], {
+          DOPBASE_ROOT_EMAIL: "",
+        })
+        .fails(1),
+    );
+    await step(
+      "It says --json can't be used with server start and still creates nothing",
+      async () => {
+        expect(json.stderr).toContain(
+          "--json cannot be used with `dopbase server start`",
         );
-        expect(foreground.stderr).toContain("dopbase server setup");
-      });
-      await step("No data dir was created", async () => {
         expect(existsSync(instance.dataDir)).toBe(false);
-      });
-
-      const background = await step(
-        "dopbase server start --background --no-web-ui",
-        async () =>
-          instance
-            .cli(
-              [
-                "server",
-                "start",
-                "--background",
-                "--no-web-ui",
-                ...instance.listen,
-              ],
-              { DOPBASE_ROOT_EMAIL: "" },
-            )
-            .fails(1),
-      );
-      await step(
-        "It refuses the same way and still creates nothing",
-        async () => {
-          expect(background.stderr).toContain("dopbase server setup");
-          expect(existsSync(instance.dataDir)).toBe(false);
-        },
-      );
-
-      const json = await step(
-        "dopbase --json server start --background --no-web-ui",
-        async () =>
-          instance
-            .cli(
-              [
-                "--json",
-                "server",
-                "start",
-                "--background",
-                "--no-web-ui",
-                ...instance.listen,
-              ],
-              { DOPBASE_ROOT_EMAIL: "" },
-            )
-            .fails(1),
-      );
-      await step("The JSON answer has code SETUP_REQUIRED", async () => {
-        const body = JSON.parse(json.stdout);
-        expect(body.success).toBe(false);
-        expect(body.info.code).toBe("SETUP_REQUIRED");
-      });
-    } finally {
-      await instance.stop();
-    }
+      },
+    );
   },
 );
 
@@ -256,22 +220,8 @@ test(
       await step("dopbase server setup --email owner@dopbase.com", async () => {
         await instance.setup();
       });
-      const started = await step(
-        "dopbase --json server start --background --no-web-ui",
-        async () =>
-          instance
-            .cli([
-              "--json",
-              "server",
-              "start",
-              "--background",
-              "--no-web-ui",
-              ...instance.listen,
-            ])
-            .json(),
-      );
-      await step("It reports the server started", async () => {
-        expect(started.started).toBe(true);
+      await step("dopbase server start --no-web-ui", async () => {
+        await instance.startForeground(["--no-web-ui"]);
       });
       await step("GET /api/v1/health answers success", async () => {
         const health = await fetch(`${instance.url}/api/v1/health`);
@@ -288,171 +238,119 @@ test(
 );
 
 test(
-  "background start, status, logs, restart and stop",
+  "a start with DOPBASE_ROOT_EMAIL sets the instance up once, and server status follows the server",
   {
     tag: ["@smoke", "@server"],
     annotation: about(
-      "A background server with DOPBASE_ROOT_EMAIL sets itself up, shows in `server status --json` and `server logs`, keeps its credentials across `server restart`, never writes the password to its log, and `server stop` leaves status stopped.",
+      "A fresh `server start` with DOPBASE_ROOT_EMAIL creates root and prints the generated password once, on stdout and never in the log on stderr. A second start prints no new password and the first one still signs in. `server status` reads running while the server is up and stopped, with exit 1, after it stops, and the data dir holds no log or pid file.",
     ),
   },
   async () => {
     test.setTimeout(60_000);
-    const instance = await Instance.create(app, "background");
+    const instance = await Instance.create(app, "root-email");
+    const rootEmail = { DOPBASE_ROOT_EMAIL: "owner@dopbase.com" };
     try {
-      const started = await step(
-        "DOPBASE_ROOT_EMAIL=owner@dopbase.com dopbase --json server start --background --docs",
-        async () =>
-          instance
-            .cli(
-              [
-                "--json",
-                "server",
-                "start",
-                "--background",
-                "--docs",
-                ...instance.listen,
-              ],
-              { DOPBASE_ROOT_EMAIL: "owner@dopbase.com" },
-            )
-            .json(),
+      const first = await step(
+        "DOPBASE_ROOT_EMAIL=owner@dopbase.com dopbase server start on an empty data dir",
+        async () => instance.serverStart(instance.listen, rootEmail),
       );
-      const password: string = started.setup?.password;
-      await step(
-        "The answer has the pid, the log file and the one-time setup",
+      const password = await step(
+        "It prints the setup, the email and a generated password on stdout",
         async () => {
-          expect(started.started).toBe(true);
-          expect(started.pid).toBeGreaterThan(0);
-          expect(started.stop_command).toBe("dopbase server stop");
-          expect(started.setup.initialized).toBe(true);
-          expect(started.setup.email).toBe("owner@dopbase.com");
-          expect(password).toMatch(/\S{16,}/);
+          await expect
+            .poll(() => first.stdout())
+            .toMatch(/^Password \(shown once\): \S{16,}$/m);
+          expect(first.stdout()).toContain("Server setup complete.");
+          expect(first.stdout()).toContain("Email: owner@dopbase.com");
+          return first.stdout().match(/^Password \(shown once\): (\S+)$/m)![1]!;
         },
       );
-      await step("GET /api/v1/health answers success", async () => {
-        const health = await (
-          await fetch(`${instance.url}/api/v1/health`)
-        ).json();
-        expect(health.success).toBe(true);
+      await step("The password signs in", async () => {
+        expect(
+          await passwordLogin(instance.url, "owner@dopbase.com", password),
+        ).toBe(200);
       });
-      await step("The password never appears in the daemon log", async () => {
-        const log = await readFile(started.log_file, "utf8");
-        expect(log).not.toContain(password);
-        expect(log).not.toContain("Password (shown once)");
-      });
+      const output = await step("Stop the first server", async () =>
+        first.kill(),
+      );
+      await step(
+        "The password was printed once and never reached stderr, where the log goes",
+        async () => {
+          expect(output.stdout.split("Password (shown once)")).toHaveLength(2);
+          expect(output.stderr).toContain("Dopbase server started");
+          expect(output.stderr).not.toContain(password);
+          expect(output.stderr).not.toContain("Password (shown once)");
+        },
+      );
 
-      const status = await step("dopbase --json server status", async () =>
+      const second = await step(
+        "DOPBASE_ROOT_EMAIL=owner@dopbase.com dopbase server start again",
+        async () => instance.startForeground([], rootEmail),
+      );
+      await step("The same password still signs in", async () => {
+        expect(
+          await passwordLogin(instance.url, "owner@dopbase.com", password),
+        ).toBe(200);
+      });
+      const running = await step("dopbase --json server status", async () =>
         instance.cli(["--json", "server", "status"]).json(),
       );
-      await step("Status is running in the background", async () => {
-        expect(status.status).toBe("running");
-        expect(status.mode).toBe("background");
-        expect(status.pid).toBe(started.pid);
-        expect(status.public_url).toBe(instance.url);
-      });
+      await step(
+        "Status is running in the foreground, with the data dir and nothing else",
+        async () => {
+          expect(running).toEqual({
+            status: "running",
+            mode: "foreground",
+            data_dir: instance.dataDir,
+          });
+        },
+      );
       const human = await step("dopbase server status", async () =>
         instance.cli(["server", "status"]).stdout(),
       );
-      await step("It reads Server: running (background)", async () => {
-        expect(human).toContain("Server:     running (background)");
-        expect(human).toContain(`URL:        ${instance.url}`);
+      await step("It reads Server: running and the data dir", async () => {
+        expect(human).toBe(
+          `Server:     running\nData:       ${instance.dataDir}`,
+        );
       });
-
-      const logs = await step(
-        "dopbase --json server logs --lines 5",
-        async () =>
-          instance.cli(["--json", "server", "logs", "--lines", "5"]).json(),
-      );
-      await step("At most 5 lines come back from the log file", async () => {
-        expect(logs.log_file).toBe(started.log_file);
-        expect(logs.lines.length).toBeGreaterThan(0);
-        expect(logs.lines.length).toBeLessThanOrEqual(5);
-      });
-      await step("dopbase server logs --lines 5 prints them", async () => {
-        const text = await instance
-          .cli(["server", "logs", "--lines", "5"])
-          .stdout();
-        expect(text.split("\n").length).toBeLessThanOrEqual(5);
-      });
-
-      const restarted = await step("dopbase --json server restart", async () =>
-        instance.cli(["--json", "server", "restart"]).json(),
-      );
       await step(
-        "It restarts with a new pid and generates no new credentials",
+        "The data dir holds no serve.log and no dopbase.pid",
         async () => {
-          expect(restarted.restarted).toBe(true);
-          expect(restarted.previous_pid).toBe(started.pid);
-          expect(restarted.pid).not.toBe(started.pid);
-          expect(restarted).not.toHaveProperty("setup");
+          for (const name of ["serve.log", "dopbase.pid"]) {
+            expect(existsSync(join(instance.dataDir, name)), name).toBe(false);
+          }
         },
       );
-      await step("The same password still signs in", async () => {
-        await expect
-          .poll(() =>
-            passwordLogin(instance.url, "owner@dopbase.com", password),
-          )
-          .toBe(200);
-      });
 
-      const stopped = await step("dopbase server stop", async () =>
-        instance.cli(["server", "stop"]).stdout(),
-      );
-      await step("It says the server stopped", async () => {
-        expect(stopped).toBe("Dopbase server stopped successfully.");
+      await step("Stop the second server", async () => {
+        await second.halt();
+      });
+      await step("The second start printed no new password", async () => {
+        const log = await second.log();
+        expect(log).toContain("Dopbase server started");
+        expect(log).not.toContain("Password (shown once)");
       });
       const after = await step("dopbase --json server status", async () =>
         instance.cli(["--json", "server", "status"]).fails(1),
       );
       await step("Status reports stopped and exits 1", async () => {
-        const body = JSON.parse(after.stdout);
-        expect(body.status).toBe("stopped");
-        expect(body.mode).toBeNull();
+        expect(JSON.parse(after.stdout)).toEqual({
+          status: "stopped",
+          mode: null,
+          data_dir: instance.dataDir,
+        });
       });
-      const again = await step("dopbase server stop again", async () =>
-        instance.cli(["server", "stop"]).fails(1),
+      const stopped = await step("dopbase server status", async () =>
+        instance.cli(["server", "status"]).fails(1),
       );
-      await step("It says no daemon is running", async () => {
-        expect(again.stderr).toContain("no running Dopbase daemon");
+      await step("It reads Server: stopped and the data dir", async () => {
+        expect(stopped.stdout.trim()).toBe(
+          `Server:     stopped\nData:       ${instance.dataDir}`,
+        );
       });
     } finally {
       await instance.stop();
     }
-  },
-);
-
-test(
-  "restart and logs refuse when no background server runs",
-  {
-    tag: "@server",
-    annotation: about(
-      "`server restart` on a stopped instance names `server start --background`, and `server logs` with no log file fails.",
-    ),
-  },
-  async () => {
-    const instance = await Instance.create(app, "stopped");
-    await step("dopbase server setup --email owner@dopbase.com", async () => {
-      await instance.setup();
-    });
-    const restart = await step("dopbase server restart", async () =>
-      instance.cli(["server", "restart"]).fails(1),
-    );
-    await step("It says to start it with --background", async () => {
-      expect(restart.stderr).toContain(
-        "Start it with `dopbase server start --background`",
-      );
-    });
-    const logs = await step("dopbase server logs", async () =>
-      instance.cli(["server", "logs"]).fails(1),
-    );
-    await step("It says there is no background server log", async () => {
-      expect(logs.stderr).toContain("no background server log found");
-    });
-    const status = await step("dopbase server status", async () =>
-      instance.cli(["server", "status"]).fails(1),
-    );
-    await step("Status reads Server: stopped", async () => {
-      expect(status.stdout).toContain("Server:     stopped");
-    });
   },
 );
 
@@ -641,21 +539,9 @@ test(
           expect(setup.initialized).toBe(true);
         },
       );
-      await step(
-        "dopbase server start --background --config server.toml",
-        async () => {
-          const started = await instance
-            .cli([
-              "--json",
-              "server",
-              "start",
-              "--background",
-              "--config",
-              config,
-            ])
-            .json();
-          expect(started.started).toBe(true);
-        },
+      const fromFile = await step(
+        "dopbase server start --config server.toml",
+        async () => instance.serverStart(["--config", config]),
       );
       await step(
         "It listens on the file's port and serves /api/docs/",
@@ -665,30 +551,18 @@ test(
           expect((await fetch(`${instance.url}/api/docs/`)).status).toBe(200);
         },
       );
-      await step("server status shows the file's public URL", async () => {
-        const status = await instance
-          .cli(["--json", "server", "status"])
-          .json();
-        expect(status.public_url).toBe(instance.url);
+      await step("The start banner shows the file's public URL", async () => {
+        await expect
+          .poll(() => fromFile.stderr())
+          .toContain(`Public URL: ${instance.url}`);
       });
-      await step("dopbase server stop", async () => {
-        await instance.cli(["server", "stop"]).ok();
+      await step("Stop the server", async () => {
+        await fromFile.kill();
       });
 
-      await step(
-        "dopbase server start --background --config server.toml --no-docs",
-        async () => {
-          await instance
-            .cli([
-              "server",
-              "start",
-              "--background",
-              "--config",
-              config,
-              "--no-docs",
-            ])
-            .ok();
-        },
+      const noDocs = await step(
+        "dopbase server start --config server.toml --no-docs",
+        async () => instance.serverStart(["--config", config, "--no-docs"]),
       );
       await step(
         "The API answers but /api/docs/ is off for this run",
@@ -699,19 +573,18 @@ test(
           expect((await fetch(`${instance.url}/api/docs/`)).status).toBe(404);
         },
       );
-      await step("dopbase server stop", async () => {
-        await instance.cli(["server", "stop"]).ok();
+      await step("Stop the server", async () => {
+        await noDocs.kill();
       });
 
       for (const seconds of ["0", "301"]) {
         const refused = await step(
-          `dopbase server start --background --config server.toml --shutdown-grace-seconds ${seconds}`,
+          `dopbase server start --config server.toml --shutdown-grace-seconds ${seconds}`,
           async () =>
             instance
               .cli([
                 "server",
                 "start",
-                "--background",
                 "--config",
                 config,
                 "--shutdown-grace-seconds",
@@ -726,168 +599,16 @@ test(
         });
       }
       await step(
-        "dopbase server start --background --config server.toml --shutdown-grace-seconds 1",
+        "dopbase server start --config server.toml --shutdown-grace-seconds 1 starts",
         async () => {
-          const started = await instance
-            .cli([
-              "--json",
-              "server",
-              "start",
-              "--background",
-              "--config",
-              config,
-              "--shutdown-grace-seconds",
-              "1",
-            ])
-            .json();
-          expect(started.started).toBe(true);
+          await instance.serverStart([
+            "--config",
+            config,
+            "--shutdown-grace-seconds",
+            "1",
+          ]);
         },
       );
-      await step("dopbase server stop stops it", async () => {
-        expect(await instance.cli(["server", "stop"]).stdout()).toBe(
-          "Dopbase server stopped successfully.",
-        );
-      });
-    } finally {
-      await instance.stop();
-    }
-  },
-);
-
-test(
-  "server logs --clean empties the log and --watch follows new lines",
-  {
-    tag: "@server",
-    annotation: about(
-      "`server logs --clean` truncates the background server's log, `--watch` prints lines written after it starts, `--json` can't watch, and Ctrl+C ends a watch with exit 0.",
-    ),
-  },
-  async () => {
-    test.setTimeout(60_000);
-    const instance = await Instance.create(app, "logs");
-    try {
-      await step("dopbase server setup --email owner@dopbase.com", async () => {
-        await instance.setup();
-      });
-      const started = await step(
-        "dopbase --json server start --background",
-        async () =>
-          instance
-            .cli([
-              "--json",
-              "server",
-              "start",
-              "--background",
-              ...instance.listen,
-            ])
-            .json(),
-      );
-      const before = await step("dopbase --json server logs", async () =>
-        instance.cli(["--json", "server", "logs"]).json(),
-      );
-      await step("The log holds the start-up lines", async () => {
-        expect(before.lines.join("\n")).toContain("Dopbase server started");
-      });
-
-      const cleaned = await step("dopbase server logs --clean", async () =>
-        instance.cli(["server", "logs", "--clean"]).stdout(),
-      );
-      await step("It says the log was cleared", async () => {
-        expect(cleaned).toBe("Background server log cleared.");
-      });
-      await step("The start-up lines are gone", async () => {
-        const after = await instance.cli(["--json", "server", "logs"]).json();
-        expect(after.lines.join("\n")).not.toContain("Dopbase server started");
-      });
-      await step("dopbase --json server logs --clean", async () => {
-        const json = await instance
-          .cli(["--json", "server", "logs", "--clean"])
-          .json();
-        expect(json.cleaned).toBe(true);
-        expect(json.log_file).toBe(started.log_file);
-      });
-
-      const jsonWatch = await step(
-        "dopbase --json server logs --watch",
-        async () =>
-          instance.cli(["--json", "server", "logs", "--watch"]).fails(1),
-      );
-      await step("It says --json can't watch", async () => {
-        expect(jsonWatch.stderr).toContain(
-          "--json cannot be used with `dopbase server logs --watch`",
-        );
-      });
-
-      const existing = `e2e-before-${instance.port}`;
-      const marker = `e2e-watch-${instance.port}`;
-      await appendFile(started.log_file, `${existing}\n`);
-      const watched = await step(
-        "dopbase server logs --watch, while a line is added to the log",
-        async () => {
-          const abort = new AbortController();
-          // Seeing the tail means the watch has read the file, so a line
-          // appended after that can only come from the follow loop.
-          let tailed!: () => void;
-          let followed!: () => void;
-          const tail = new Promise<void>((done) => (tailed = done));
-          const follow = new Promise<void>((done) => (followed = done));
-          const run = app.cliRaw(
-            ["--data-dir", instance.dataDir, "server", "logs", "--watch"],
-            {
-              env: instance.env,
-              signal: abort.signal,
-              timeoutMs: 30_000,
-              onStdout: (text) => {
-                if (text.includes(existing)) tailed();
-                if (text.includes(marker)) followed();
-              },
-            },
-          );
-          const exited = Promise.resolve(run).then((result): never => {
-            throw new Error(
-              `logs --watch exited ${result.code} early:\n${result.stderr}`,
-            );
-          });
-          try {
-            await Promise.race([tail, exited]);
-            await appendFile(started.log_file, `${marker}\n`);
-            await Promise.race([follow, exited]);
-          } finally {
-            abort.abort();
-          }
-          return run;
-        },
-      );
-      await step("It printed the old tail, then the new line", async () => {
-        expect(watched.stdout.indexOf(existing)).toBeGreaterThanOrEqual(0);
-        expect(watched.stdout.indexOf(marker)).toBeGreaterThan(
-          watched.stdout.indexOf(existing),
-        );
-      });
-
-      const interrupted = await step(
-        "dopbase server logs --clean --watch, then Ctrl+C",
-        async () =>
-          pty(
-            [
-              "--data-dir",
-              instance.dataDir,
-              "server",
-              "logs",
-              "--clean",
-              "--watch",
-            ],
-            {
-              env: instance.env,
-              steps: [{ wait: "Waiting for new output.", send: "\x03" }],
-            },
-          ),
-      );
-      await step("It cleared the log and Ctrl+C exits 0", async () => {
-        expect(interrupted.code).toBe(0);
-        expect(interrupted.output).toContain("Background server log cleared.");
-        expect(await readFile(started.log_file, "utf8")).not.toContain(marker);
-      });
     } finally {
       await instance.stop();
     }

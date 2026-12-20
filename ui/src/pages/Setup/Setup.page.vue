@@ -8,6 +8,7 @@ import {
   DbButton,
   DbCheckbox,
   DbCode,
+  DbExpand,
   DbInput,
   DbSegment,
   DbSkeleton,
@@ -28,7 +29,6 @@ import type { PasswordStrength } from "./recovery-kit";
 const {
   mode,
   step,
-  hosting,
   setupToken,
   tokenFromLink,
   email,
@@ -88,7 +88,6 @@ const strengthText: Record<PasswordStrength, string> = {
   fair: "text-warn",
   strong: "text-ok",
 };
-const version = __APP_VERSION__;
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const keyFileInputRef = ref<HTMLInputElement | null>(null);
@@ -140,7 +139,9 @@ function clearKeyFile(): void {
             </button>
           </div>
         </div>
-        <DbSkeleton v-if="keyLoading" class="mt-2 h-5 w-full rounded-control" />
+        <DbSkeleton
+          v-if="keyLoading"
+          class="mt-2 h-[42px] w-full rounded-control" />
         <p
           v-else-if="masterKey"
           class="mt-2 break-all font-mono text-[13px] text-ink-strong"
@@ -224,15 +225,17 @@ function clearKeyFile(): void {
         @submit.prevent="submit">
         <!-- The setup link fills the token; ask only without it or when the
              server turned it down. -->
-        <DbInput
-          v-if="!tokenFromLink || fieldErrors.setupToken"
-          v-model="setupToken"
-          label="Setup token"
-          name="setupToken"
-          placeholder="setup_..."
-          mono
-          hint="Printed by the server when it started. The setup link fills it in."
-          :error="fieldErrors.setupToken" />
+        <DbExpand gap="0.75rem">
+          <DbInput
+            v-if="!tokenFromLink || fieldErrors.setupToken"
+            v-model="setupToken"
+            label="Setup token"
+            name="setupToken"
+            placeholder="setup_..."
+            mono
+            hint="Printed by the server when it started. The setup link fills it in."
+            :error="fieldErrors.setupToken" />
+        </DbExpand>
         <DbInput
           v-model="email"
           label="Root email"
@@ -249,32 +252,34 @@ function clearKeyFile(): void {
             type="password"
             autocomplete="new-password"
             :error="fieldErrors.password" />
-          <div
-            v-if="strength !== 'empty'"
-            class="flex flex-col gap-1"
-            data-testid="password-strength">
-            <div class="flex items-center gap-1">
-              <span
-                v-for="bar in 4"
-                :key="bar"
-                class="h-1 flex-1 rounded-control"
-                aria-hidden="true"
-                :class="
-                  bar <= strengthBars[strength]
-                    ? strengthColor[strength]
-                    : 'bg-line'
-                " />
-              <span
-                class="ml-1 text-[13px] font-medium"
-                :class="strengthText[strength]">
-                {{ strengthLabel }}
-              </span>
+          <DbExpand gap="0.375rem">
+            <div
+              v-if="strength !== 'empty'"
+              class="flex flex-col gap-1"
+              data-testid="password-strength">
+              <div class="flex items-center gap-1">
+                <span
+                  v-for="bar in 4"
+                  :key="bar"
+                  class="h-1 flex-1 rounded-control"
+                  aria-hidden="true"
+                  :class="
+                    bar <= strengthBars[strength]
+                      ? strengthColor[strength]
+                      : 'bg-line'
+                  " />
+                <span
+                  class="ml-1 text-[13px] font-medium"
+                  :class="strengthText[strength]">
+                  {{ strengthLabel }}
+                </span>
+              </div>
+              <p class="text-[13px] leading-relaxed text-ink-muted">
+                {{ password.length }} characters. A long passphrase from your
+                password manager is best.
+              </p>
             </div>
-            <p class="text-[13px] leading-relaxed text-ink-muted">
-              {{ password.length }} characters. A long passphrase from your
-              password manager is best.
-            </p>
-          </div>
+          </DbExpand>
         </div>
         <DbInput
           v-model="confirmPassword"
@@ -284,7 +289,9 @@ function clearKeyFile(): void {
           autocomplete="new-password"
           :error="fieldErrors.confirmPassword" />
 
-        <DbAlert v-if="formError">{{ formError }}</DbAlert>
+        <DbExpand gap="0.75rem">
+          <DbAlert v-if="formError">{{ formError }}</DbAlert>
+        </DbExpand>
 
         <DbButton
           variant="primary"
@@ -301,14 +308,17 @@ function clearKeyFile(): void {
         novalidate
         data-testid="restore-form"
         @submit.prevent="submitRestore">
+        <!-- Same rule as the setup form: ask only without a link token or
+             when the server turned it down. -->
         <DbInput
-          v-if="!tokenFromLink"
+          v-if="!tokenFromLink || fieldErrors.setupToken"
           v-model="setupToken"
           label="Setup token"
           name="setupToken"
           placeholder="setup_..."
           mono
-          hint="Printed by the server when it started." />
+          hint="Printed by the server when it started."
+          :error="fieldErrors.setupToken" />
 
         <input
           ref="fileInputRef"
@@ -349,38 +359,42 @@ function clearKeyFile(): void {
             type="file"
             class="hidden"
             @change="pickFile($event, onMasterKeyFileSelected)" />
-          <div
-            v-if="masterKeyFile"
-            class="mt-3 flex items-center justify-between gap-2 rounded-control bg-raised px-3 py-2">
-            <span class="truncate font-mono text-xs text-ink-strong">
-              {{ masterKeyFile.name }}
-            </span>
-            <button
-              type="button"
-              class="cursor-pointer rounded-control p-1 text-ink-muted transition-colors hover:bg-line hover:text-crit"
-              aria-label="Remove key file"
-              @click="clearKeyFile">
-              <XIcon class="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <div v-else class="mt-3 flex flex-col gap-2">
-            <DbInput
-              v-model="masterKeyHex"
-              label="Master key (hex)"
-              name="masterKeyHex"
-              placeholder="4a2f8b…"
-              mono />
-            <DbButton
-              size="sm"
-              class="self-start"
-              @click="keyFileInputRef?.click()">
-              <UploadIcon class="h-3.5 w-3.5" />
-              Use a master.key file
-            </DbButton>
-          </div>
+          <DbExpand>
+            <div
+              v-if="masterKeyFile"
+              class="mt-3 flex items-center justify-between gap-2 rounded-control bg-raised px-3 py-2">
+              <span class="truncate font-mono text-xs text-ink-strong">
+                {{ masterKeyFile.name }}
+              </span>
+              <button
+                type="button"
+                class="cursor-pointer rounded-control p-1 text-ink-muted transition-colors hover:bg-line hover:text-crit"
+                aria-label="Remove key file"
+                @click="clearKeyFile">
+                <XIcon class="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div v-else class="mt-3 flex flex-col gap-2">
+              <DbInput
+                v-model="masterKeyHex"
+                label="Master key (hex)"
+                name="masterKeyHex"
+                placeholder="4a2f8b…"
+                mono />
+              <DbButton
+                size="sm"
+                class="self-start"
+                @click="keyFileInputRef?.click()">
+                <UploadIcon class="h-3.5 w-3.5" />
+                Use a master.key file
+              </DbButton>
+            </div>
+          </DbExpand>
         </div>
 
-        <DbAlert v-if="restoreError">{{ restoreError }}</DbAlert>
+        <DbExpand gap="0.75rem">
+          <DbAlert v-if="restoreError">{{ restoreError }}</DbAlert>
+        </DbExpand>
 
         <DbButton
           variant="primary"
@@ -391,10 +405,6 @@ function clearKeyFile(): void {
         </DbButton>
       </form>
     </div>
-
-    <template #footer>
-      <span>{{ hosting }}, Dopbase {{ version }}</span>
-    </template>
 
     <template #aside>
       <SetupSteps :current="step === 'recovery' ? 2 : 1" />

@@ -3,7 +3,7 @@ import { computed, ref, watch } from "vue";
 import { useReauthentication } from "~/composable";
 import { useAuthStore } from "~/stores/auth.store";
 import { KeyIcon, LockIcon } from "~/assets/icons";
-import { DbModal, DbInput, DbButton, DbAlert } from "~/components/ui";
+import { DbAlert, DbButton, DbExpand, DbInput, DbModal } from "~/components/ui";
 
 /**
  * ReauthModal — global "confirm it's you" dialog.
@@ -90,18 +90,22 @@ async function onSubmit(): Promise<void> {
         <KeyIcon class="h-3.5 w-3.5" />
         Confirm with {{ ssoName }}
       </DbButton>
-      <p v-if="confirmingWithSso" class="text-xs text-ink-muted">
-        Finish signing in in the window that opened.
-      </p>
+      <DbExpand gap="1rem">
+        <p v-if="confirmingWithSso" class="text-xs text-ink-muted">
+          Finish signing in in the tab that opened.
+        </p>
+      </DbExpand>
       <p v-if="!usesPassword && !ssoName" class="text-sm text-ink-muted">
         This account has no password and no single sign-on link. Ask an
         administrator to set a password for it.
       </p>
 
-      <DbAlert v-if="error">{{ error }}</DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="error">{{ error }}</DbAlert>
+      </DbExpand>
 
       <div class="flex items-center justify-end gap-2">
-        <DbButton variant="ghost" :disabled="busy" @click="dismiss">
+        <DbButton variant="ghost" :disabled="submitting" @click="dismiss">
           Cancel
         </DbButton>
         <DbButton

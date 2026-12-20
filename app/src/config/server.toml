@@ -21,7 +21,7 @@
 
 # Address clients use to reach this server.
 # Accepts an absolute HTTP or HTTPS URL.
-# Examples: "http://localhost:9000", "https://dopbase.example.com".
+# Examples: "http://localhost:9000", "https://example.dopbase.dev".
 # When omitted, local binds use http://localhost:<port>.
 # Network binds show http://SERVER_HOST:<port> until you set this.
 # Environment: DOPBASE_PUBLIC_URL
@@ -45,6 +45,13 @@
 # Environment: DOPBASE_SECRET_HISTORY_VERSIONS
 # secret_history_versions = 20
 
+# Minutes a password or single sign-on confirmation stays valid before
+# sensitive actions (revealing or exporting secrets, managing access,
+# minting tokens, backups) ask to confirm again. Off until you set it.
+# Accepts: 0 to 1440; 0 turns the check off. Default: 0. Example: 15.
+# Environment: DOPBASE_REAUTH_INTERVAL_MINUTES
+# reauth_interval_minutes = 0
+
 # Reverse proxies allowed to report the client address. Audit records
 # store the connection's address unless it comes from one of these, in
 # which case the X-Forwarded-For header is read instead. List only
@@ -64,7 +71,7 @@
 # docs = false
 
 # Check GitHub for a newer Dopbase release when the Status page is open, at
-# most once a day. The server makes no outbound calls while this is off.
+# most once a day. The server doesn't contact GitHub while this is off.
 # Accepts: true or false. Default: false.
 # Environment: DOPBASE_UPDATE_CHECK
 # update_check = false
@@ -94,6 +101,21 @@
 # Accepts: a whole number; 0 means no limit. Default: 0.
 # Environment: DOPBASE_RBAC_MAX_USERS
 # rbac_max_users = 0
+
+# Let a secret's value use other secrets from the same environment, as in
+# DB_URL = "pgsql://${DB_USER}:${DB_PASS}@db". Apps get the value filled in;
+# ${PORT:-5432} uses 5432 when PORT is missing or empty. While this is off,
+# values go out exactly as stored.
+# Accepts: true or false. Default: false.
+# Environment: DOPBASE_SECRET_REFERENCES
+# secret_references = false
+
+# Show the Editor view next to Table on an environment's Secrets page, for
+# editing every secret as one .env file. While this is off, the page shows
+# the table only. The CLI and file import work either way.
+# Accepts: true or false. Default: false.
+# Environment: DOPBASE_SECRET_EDITOR
+# secret_editor = false
 
 # Master encryption key settings.
 # Uncomment the table header before enabling settings below.

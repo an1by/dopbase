@@ -256,6 +256,16 @@ async fn without_custom_roles_holders_keep_theirs_but_nobody_new_gets_one() {
   )
   .await;
   assert_eq!(status, 201, "{body}");
+  let second = body["data"]["id"].as_str().unwrap().to_owned();
+  let (status, body) = send(
+    &off,
+    "PATCH",
+    &format!("/api/v1/users/{second}"),
+    lead.browser(),
+    Some(json!({"roleId":viewer})),
+  )
+  .await;
+  feature_disabled(status, &body, "DOPBASE_RBAC_ROLES=true");
 
   // The holder keeps the role, and the rest of their account still changes.
   let (_, session) = send(&off, "GET", "/api/v1/auth/session", reader.browser(), None).await;
@@ -279,11 +289,114 @@ async fn without_custom_roles_holders_keep_theirs_but_nobody_new_gets_one() {
       .any(|role| role["id"] == viewer.as_str())
   );
   let (_, session) = send(&off, "GET", "/api/v1/auth/session", root.browser(), None).await;
-  assert_eq!(session["data"]["features"], json!(["sso", "rbac"]));
+  assert_eq!(
+    session["data"]["features"],
+    json!(["sso", "rbac", "secret_references", "secret_editor"])
+  );
   assert!(
     !session["data"]["capabilities"]
       .as_array()
       .unwrap()
       .contains(&json!("roles.manage"))
   );
+}
+
+/// Creates a custom role as root and returns its id.
+async fn custom_role(
+  router: &Router,
+  root: &super::grants_access::Person,
+  name: &str,
+) -> String {
+  let (status, body) = send(
+    router,
+    "POST",
+    "/api/v1/roles",
+    root.browser(),
+    Some(json!({"name":name,"capabilities":["tokens.personal"],"maxLevel":"read"})),
+  )
+  .await;
+  assert_eq!(status, 201, "{body}");
+  body["data"]["id"].as_str().unwrap().to_owned()
+}
+
+async fn stored_capabilities(
+  state: &app::state::AppState,
+  role: &str,
+) -> Vec<String> {
+  sqlx::query_scalar(
+    "SELECT capability FROM role_capabilities WHERE role_id = $1 ORDER BY capability",
+  )
+  .bind(role)
+  .fetch_all(state.db.pool())
+  .await
+  .unwrap()
+}
+
+#[tokio::test]
+async fn editing_a_role_keeps_capabilities_this_build_does_not_know() {
+  let (_dir, state, router) = test_app().await;
+  let (root, _) = instance(&state, &router).await;
+  let role = custom_role(&router, &root, "Contractor").await;
+  // As a newer release would have stored it.
+  sqlx::query("INSERT INTO role_capabilities(role_id,capability) VALUES($1,'future.capability')")
+    .bind(&role)
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+  let path = format!("/api/v1/roles/{role}");
+
+  let (status, body) = send(
+    &router,
+    "PATCH",
+    &path,
+    root.browser(),
+    Some(json!({"name":"Contractors","description":"Outside help"})),
+  )
+  .await;
+  assert_eq!(status, 200, "{body}");
+  assert_eq!(
+    stored_capabilities(&state, &role).await,
+    ["future.capability", "tokens.personal"]
+  );
+
+  // A list that is sent replaces everything.
+  let (status, body) = send(
+    &router,
+    "PATCH",
+    &path,
+    root.browser(),
+    Some(json!({"capabilities":["tokens.personal"]})),
+  )
+  .await;
+  assert_eq!(status, 200, "{body}");
+  assert_eq!(
+    stored_capabilities(&state, &role).await,
+    ["tokens.personal"]
+  );
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn two_deletes_of_one_role_at_once_remove_it_once() {
+  let (_dir, state, router) = test_app().await;
+  let (root, _) = instance(&state, &router).await;
+  let role = custom_role(&router, &root, "Temporary").await;
+  let path = format!("/api/v1/roles/{role}");
+
+  let (first, second) = tokio::join!(
+    send(&router, "DELETE", &path, root.browser(), None),
+    send(&router, "DELETE", &path, root.browser(), None),
+  );
+  let mut statuses = [first.0, second.0];
+  statuses.sort_unstable();
+  assert_eq!(statuses, [200, 404], "{first:?} {second:?}");
+  let recorded: i64 = sqlx::query_scalar(
+    "SELECT COUNT(*) FROM audit_events WHERE action = 'role.deleted' AND resource_id = $1",
+  )
+  .bind(&role)
+  .fetch_one(state.db.pool())
+  .await
+  .unwrap();
+  assert_eq!(recorded, 1);
+  state.db.close().await;
 }

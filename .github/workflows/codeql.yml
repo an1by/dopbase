@@ -1,0 +1,141 @@
+name: CodeQL
+
+# Pull requests into a release branch or main are scanned before they merge.
+# The pushes and the weekly run keep the results for main and the release
+# branches current, so a pull request is compared with its base and new
+# queries reach code nobody has changed.
+on:
+  pull_request:
+    branches:
+      - main
+      - "release/*"
+  push:
+    branches:
+      - main
+      - "release/*"
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect languages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      languages: ${{ steps.filter.outputs.languages }}
+    steps:
+      # A pull request run checks out the merge commit. Its first parent is
+      # the base branch, so two commits are enough to list what changed.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # Pushes and the weekly run scan all three, so each base keeps a full
+      # set of results to compare pull requests with. A pull request into a
+      # release branch scans only the languages it changed.
+      #
+      # A pull request into main scans all three. The code scanning rule on
+      # main blocks a merge while any configuration main has results for is
+      # missing from the pull request, so a docs-only change would never
+      # merge.
+      - name: Pick the languages to scan
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          all='["actions","javascript-typescript","rust"]'
+          if [[ "$EVENT_NAME" != pull_request || "$BASE_REF" == main ]]; then
+            echo "languages=$all" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(git diff --name-only HEAD^1 HEAD)
+          if grep -qE '^\.github/workflows/codeql\.yml$' <<<"$files"; then
+            echo "languages=$all" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          languages=()
+          if grep -qE '^\.github/(workflows|actions)/' <<<"$files"; then
+            languages+=('"actions"')
+          fi
+          if grep -qE '\.(c|m)?[jt]sx?$|\.vue$|\.html?$|(^|/)package\.json$|^bun\.lock$' <<<"$files"; then
+            languages+=('"javascript-typescript"')
+          fi
+          if grep -qE '^app/' <<<"$files"; then
+            languages+=('"rust"')
+          fi
+          echo "languages=[$(IFS=,; echo "${languages[*]}")]" | tee -a "$GITHUB_OUTPUT"
+
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    needs: changes
+    if: needs.changes.outputs.languages != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(needs.changes.outputs.languages) }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # build-mode none reads the source without compiling it, so the Rust
+      # scan doesn't need ui/dist/, which the server embeds at compile time.
+      # Tests are left out: their fixtures hold made-up passwords and keys
+      # on purpose, and nothing in them ships.
+      - name: Set up CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-and-quality
+          config: |
+            paths-ignore:
+              - app/tests
+              - e2e
+              - "**/*.test.ts"
+              - "**/*.test.tsx"
+              - "**/*.test.mjs"
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}
+
+  # The languages a pull request scans change from one pull request to the
+  # next, so the ruleset requires this one check, not one per language.
+  passed:
+    name: CodeQL passed
+    needs: [changes, analyze]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail if a scan failed or was cancelled
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        shell: bash
+        run: |
+          echo "Job results: $RESULTS"
+          if [[ "$RESULTS" == *failure* || "$RESULTS" == *cancelled* ]]; then
+            exit 1
+          fi

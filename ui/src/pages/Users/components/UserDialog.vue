@@ -4,6 +4,7 @@ import { useUserDialog } from "./UserDialog.controller";
 import {
   DbAlert,
   DbButton,
+  DbExpand,
   DbInput,
   DbModal,
   DbRadioCard,
@@ -93,24 +94,26 @@ async function save(): Promise<void> {
           label="Signs in with" />
       </div>
 
-      <DbInput
-        v-if="editing || signIn === 'password'"
-        v-model="password"
-        :label="editing ? 'New password' : 'Temporary password'"
-        name="password"
-        type="password"
-        autocomplete="new-password"
-        :error="errors.password"
-        :hint="
-          passwordOnly
-            ? 'Setting one signs them out everywhere. Share it securely.'
-            : editing
-              ? 'Leave empty to keep their password. Setting one signs them out everywhere.'
-              : 'Share it securely. They can change it on their account page.'
-        " />
-      <p v-else class="text-[13px] text-ink-muted">
-        They sign in through your identity provider and have no password here.
-      </p>
+      <DbExpand gap="1rem">
+        <DbInput
+          v-if="editing || signIn === 'password'"
+          v-model="password"
+          :label="editing ? 'New password' : 'Temporary password'"
+          name="password"
+          type="password"
+          autocomplete="new-password"
+          :error="errors.password"
+          :hint="
+            passwordOnly
+              ? 'Setting one signs them out everywhere. Share it securely.'
+              : editing
+                ? 'Leave empty to keep their password. Setting one signs them out everywhere.'
+                : 'Share it securely. They can change it on their account page.'
+          " />
+        <p v-else class="text-[13px] text-ink-muted">
+          They sign in through your identity provider and have no password here.
+        </p>
+      </DbExpand>
 
       <div
         v-if="!passwordOnly"
@@ -128,11 +131,17 @@ async function save(): Promise<void> {
           :description="choice.description"
           :disabled="choice.disabled"
           @select="roleId = choice.id" />
-        <p v-if="errors.role" class="text-xs text-crit">{{ errors.role }}</p>
+        <DbExpand gap="0.375rem">
+          <p v-if="errors.role" class="text-xs text-crit">{{ errors.role }}</p>
+        </DbExpand>
       </div>
 
-      <DbAlert v-if="note" tone="info">{{ note }}</DbAlert>
-      <DbAlert v-if="formError">{{ formError }}</DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="note" tone="info">{{ note }}</DbAlert>
+      </DbExpand>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="formError">{{ formError }}</DbAlert>
+      </DbExpand>
     </form>
     <template #footer>
       <DbButton variant="ghost" :disabled="saving" @click="emit('close')">

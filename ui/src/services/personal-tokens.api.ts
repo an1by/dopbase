@@ -24,7 +24,8 @@ export interface CreatedPersonalToken {
 }
 
 export interface CreatePersonalTokenRequest {
-  name: string;
+  /** Left out, the server picks a random name such as `token-7kq2mx`. */
+  name?: string;
   /** Audit tokens take none. */
   level?: Level;
   scopeType?: ScopeType;

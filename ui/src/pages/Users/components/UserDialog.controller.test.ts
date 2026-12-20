@@ -89,9 +89,26 @@ describe("useUserDialog", () => {
       await nextTick();
 
       expect(dialog.errors.value).toEqual({});
-      expect(dialog.formError.value).toBeNull();
       expect(dialog.password.value).toBe("");
       expect(dialog.signIn.value).toBe("password");
+    });
+
+    it("clears a failed save's message on reopen", async () => {
+      vi.mocked(usersApi.createUser).mockRejectedValueOnce(
+        new ApiError(500, { INTERNAL: "Server is down." }),
+      );
+      const { dialog, open } = await openDialog();
+      dialog.email.value = "sam@dopbase.com";
+      dialog.password.value = PASSWORD;
+      await dialog.submit();
+      expect(dialog.formError.value).toBe("Server is down.");
+
+      open.value = false;
+      await nextTick();
+      open.value = true;
+      await nextTick();
+
+      expect(dialog.formError.value).toBeNull();
     });
   });
 
@@ -228,13 +245,12 @@ describe("useUserDialog", () => {
       expect(dialog.errors.value).toEqual({ role: "Pick a role." });
     });
 
-    it("leaves the password alone on edit unless a new one is typed", async () => {
+    it("checks a new password typed on edit", async () => {
       const { dialog } = await openDialog({ editing: maya });
-      expect(await dialog.submit()).not.toBeNull();
-
       dialog.password.value = "short";
       expect(await dialog.submit()).toBeNull();
       expect(dialog.errors.value.password).toBe("Use at least 12 characters.");
+      expect(usersApi.updateUser).not.toHaveBeenCalled();
     });
   });
 
@@ -349,6 +365,18 @@ describe("useUserDialog", () => {
       expect(dialog.formError.value).toBe("You can't give that role.");
     });
 
+    it("returns nothing when the reauthentication is cancelled", async () => {
+      vi.mocked(usersApi.createUser).mockRejectedValue(
+        new DOMException("Cancelled.", "AbortError"),
+      );
+      const { dialog } = await openDialog();
+      dialog.email.value = "sam@dopbase.com";
+      dialog.password.value = PASSWORD;
+
+      expect(await dialog.submit()).toBeNull();
+      expect(dialog.formError.value).toBeNull();
+    });
+
     it("says the account wasn't saved when the failure isn't from the server", async () => {
       vi.mocked(usersApi.createUser).mockRejectedValue(new TypeError("fetch"));
       const { dialog } = await openDialog();
@@ -362,7 +390,7 @@ describe("useUserDialog", () => {
   });
 
   describe("with RBAC off", () => {
-    it("only sets a new password, leaving email and role alone", async () => {
+    beforeEach(() => {
       useAuthStore().session = {
         adminId: "usr_lead",
         email: "lead@dopbase.com",
@@ -372,15 +400,33 @@ describe("useUserDialog", () => {
         capabilities: ["users.manage"],
         features: ["sso"],
       };
+    });
+
+    it("only sets a new password on edit", async () => {
       const { dialog } = await openDialog({ editing: maya });
       expect(dialog.passwordOnly.value).toBe(true);
-      expect(dialog.note.value).toBe("");
-      dialog.email.value = "renamed@dopbase.com";
+    });
+
+    it("leaves out the role-change warning, as the role can't change", async () => {
+      const { dialog } = await openDialog({ editing: maya });
       dialog.roleId.value = "rol_admin";
+      expect(dialog.note.value).toBe("");
+    });
+
+    it("asks for the new password", async () => {
+      const { dialog } = await openDialog({ editing: maya });
       expect(await dialog.submit()).toBeNull();
       expect(dialog.errors.value.password).toBe("Enter a new password.");
+    });
+
+    it("sends only the password, leaving email and role alone", async () => {
+      const { dialog } = await openDialog({ editing: maya });
+      dialog.email.value = "renamed@dopbase.com";
+      dialog.roleId.value = "rol_admin";
       dialog.password.value = PASSWORD;
-      expect(await dialog.submit()).not.toBeNull();
+
+      await dialog.submit();
+
       expect(usersApi.updateUser).toHaveBeenCalledWith(maya.id, {
         password: PASSWORD,
       });
@@ -388,7 +434,7 @@ describe("useUserDialog", () => {
   });
 
   describe("with custom roles off", () => {
-    it("offers only built-in roles, and keeps the custom one a person holds", async () => {
+    beforeEach(() => {
       useAuthStore().session = {
         adminId: "usr_lead",
         email: "lead@dopbase.com",
@@ -398,16 +444,25 @@ describe("useUserDialog", () => {
         capabilities: ["users.manage"],
         features: ["sso", "rbac"],
       };
+    });
+
+    it("offers only built-in roles to a new account", async () => {
       const { dialog } = await openDialog();
       expect(dialog.roleChoices.value.map((choice) => choice.id)).toEqual([
         "rol_admin",
         "rol_member",
       ]);
-      const holder = { ...maya, roleId: "rol_viewer" };
-      const { dialog: editing } = await openDialog({ editing: holder });
-      expect(editing.roleChoices.value.map((choice) => choice.id)).toContain(
+    });
+
+    it("keeps the custom role a person already holds", async () => {
+      const { dialog } = await openDialog({
+        editing: { ...maya, roleId: "rol_viewer" },
+      });
+      expect(dialog.roleChoices.value.map((choice) => choice.id)).toEqual([
+        "rol_admin",
+        "rol_member",
         "rol_viewer",
-      );
+      ]);
     });
   });
 });

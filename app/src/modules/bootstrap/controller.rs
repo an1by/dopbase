@@ -94,7 +94,7 @@ pub async fn restore(
 ) -> Result<HttpResponse<BootstrapRestoreResponse>, crate::http::HttpError> {
   let mut file_name = None;
   let mut file_bytes = None;
-  let mut master_key_bytes = None;
+  let mut master_key = None;
   // The token comes in a header or as a form field ahead of the file, and
   // is checked before the file is read, so nobody without it can make the
   // server buffer a large upload.
@@ -130,7 +130,7 @@ pub async fn restore(
             "Failed to read uploaded file data.",
           )
         })?;
-        file_bytes = Some(data.to_vec());
+        file_bytes = Some(Vec::from(data));
       }
       Some("key") | Some("master_key") => {
         if setup_token.is_none() {
@@ -149,7 +149,7 @@ pub async fn restore(
           let parsed = crate::services::crypto::parse_master_key(&data).map_err(|e| {
             crate::http::HttpError::bad_request("INVALID_MASTER_KEY", &e.to_string())
           })?;
-          master_key_bytes = Some(parsed);
+          master_key = Some(parsed);
         }
       }
       Some("setup_token") | Some("setupToken") => {
@@ -180,14 +180,8 @@ pub async fn restore(
   })?;
   let setup_token = setup_token.unwrap_or_default();
 
-  let response = service::restore_bootstrap(
-    &state,
-    &name,
-    bytes,
-    &setup_token,
-    master_key_bytes.as_deref(),
-  )
-  .await?;
+  let response =
+    service::restore_bootstrap(&state, &name, bytes, &setup_token, master_key.as_ref()).await?;
   Ok(HttpResponse::ok(response, "BACKUP_RESTORED"))
 }
 

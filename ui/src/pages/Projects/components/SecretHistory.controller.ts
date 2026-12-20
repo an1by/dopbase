@@ -4,6 +4,7 @@ import { useInfiniteQuery } from "@pinia/colada";
 import * as secretsApi from "~/services/secrets.api";
 import type {
   RollbackSecretResponse,
+  SecretFile,
   SecretVersion,
 } from "~/services/secrets.api";
 import { ApiError } from "~/services/http.client";
@@ -18,6 +19,8 @@ import {
 import { useInvalidate } from "~/queries/invalidate";
 import { secretVersionsQuery } from "~/queries/secrets";
 import { formatCountdown } from "~/utils/format";
+import { saveBlob } from "~/utils/download";
+import { fileBytes } from "~/utils/file-secret";
 import { REVEAL_SECONDS } from "./SecretsPanel.controller";
 
 export const HISTORY_PAGE_SIZE = 25;
@@ -106,7 +109,11 @@ export function useSecretHistoryController(
   const notice = ref<string | null>(null);
 
   const revealedVersion = ref<number | null>(null);
+  /** The version whose value is on its way from the server. */
+  const revealingVersion = ref<number | null>(null);
   const revealedValue = ref<string | null>(null);
+  /** The file tag of the revealed version, when it was stored from a file. */
+  const revealedFile = ref<SecretFile | null>(null);
   const revealSecondsLeft = ref(0);
   let hideTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -124,6 +131,7 @@ export function useSecretHistoryController(
   function hideRevealed(): void {
     revealedVersion.value = null;
     revealedValue.value = null;
+    revealedFile.value = null;
     revealSecondsLeft.value = 0;
     if (hideTimer) {
       clearInterval(hideTimer);
@@ -135,6 +143,7 @@ export function useSecretHistoryController(
     scope.abort();
     scope = new AbortController();
     hideRevealed();
+    revealingVersion.value = null;
     loadingMore.value = false;
     actionError.value = null;
     notice.value = null;
@@ -199,15 +208,22 @@ export function useSecretHistoryController(
     actionError.value = null;
     try {
       await runWithReauth(async () => {
-        const revealed = await secretsApi.revealSecretVersion(
-          target,
-          key,
-          version,
-        );
+        // Set inside the action, so no spinner shows behind a password
+        // prompt, and the retry after it shows the spinner again.
+        revealingVersion.value = version;
+        let revealed: secretsApi.RevealedSecret;
+        try {
+          revealed = await secretsApi.revealSecretVersion(target, key, version);
+        } finally {
+          // An aborted request belongs to a key already left, whose reset
+          // cleared the flag.
+          if (!signal.aborted) revealingVersion.value = null;
+        }
         if (signal.aborted) return;
         hideRevealed();
         revealedVersion.value = version;
         revealedValue.value = revealed.value;
+        revealedFile.value = revealed.file ?? null;
         revealSecondsLeft.value = REVEAL_SECONDS;
         hideTimer = setInterval(() => {
           revealSecondsLeft.value -= 1;
@@ -221,6 +237,20 @@ export function useSecretHistoryController(
         "Could not reveal that version.",
       );
     }
+  }
+
+  /**
+   * Saves the revealed version to disk as the file it was stored from,
+   * decoded when it is binary. Uses the value already on screen, so it
+   * asks for nothing and reads nothing more.
+   */
+  function downloadRevealed(): void {
+    const file = revealedFile.value;
+    if (revealedValue.value === null || file === null) return;
+    saveBlob(
+      new Blob([fileBytes({ value: revealedValue.value, file })]),
+      file.name,
+    );
   }
 
   function askRollback(version: SecretVersion): void {
@@ -287,7 +317,9 @@ export function useSecretHistoryController(
     actionError,
     notice,
     revealedVersion,
+    revealingVersion,
     revealedValue,
+    revealedFile,
     revealCountdown,
     rollbackTarget,
     rollingBack,
@@ -296,6 +328,7 @@ export function useSecretHistoryController(
     loadMore,
     reveal,
     hideRevealed,
+    downloadRevealed,
     askRollback,
     cancelRollback,
     confirmRollback,

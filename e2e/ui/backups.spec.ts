@@ -80,7 +80,7 @@ test(
     await step("dev has its secrets from before the backup", async () => {
       await page.goto(`/projects/${env.projectName}/dev/secrets`);
       await expect(
-        page.getByRole("row", { name: /^BEFORE_BACKUP / }),
+        page.getByRole("row", { name: /^Select BEFORE_BACKUP / }),
       ).toBeVisible();
       await expect(page.getByText("AFTER_BACKUP")).toHaveCount(0);
     });

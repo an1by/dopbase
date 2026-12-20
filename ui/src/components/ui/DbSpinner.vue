@@ -1,10 +1,23 @@
 <script setup lang="ts">
-/** DbSpinner — small indeterminate spinner for loading states. */
+import { computed, useAttrs } from "vue";
+
+/**
+ * DbSpinner — small indeterminate spinner for loading states. It takes the
+ * colour of its text. A `class` from the caller sets the size; without one
+ * it is 20px.
+ */
+defineOptions({ inheritAttrs: false });
+
+const attrs = useAttrs();
+// Two sizes on one element tie, and the stylesheet's order, not the caller,
+// picks the winner. So the default size steps aside for the caller's class.
+const sizeClass = computed(() => (attrs.class ? undefined : "h-5 w-5"));
 </script>
 
 <template>
   <svg
-    class="h-5 w-5 animate-spin text-current"
+    v-bind="attrs"
+    :class="['animate-spin', sizeClass]"
     viewBox="0 0 24 24"
     fill="none"
     aria-hidden="true">

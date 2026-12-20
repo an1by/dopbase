@@ -90,14 +90,14 @@ pub async fn insert(
 }
 
 /// Fails with a unique violation when the name is taken. Sign-in and owner
-/// rules never change.
+/// rules never change. True when a row changed.
 pub async fn update(
   conn: &mut SqliteConnection,
   id: &str,
   role: &RoleSettings<'_>,
   now: &str,
-) -> Result<(), sqlx::Error> {
-  sqlx::query("UPDATE roles SET name=$1,description=$2,max_level=$3,token_scope=$4,token_max_level=$5,token_default_ttl_days=$6,token_max_ttl_days=$7,rank=$8,updated_at=$9 WHERE id=$10 AND builtin=0")
+) -> Result<bool, sqlx::Error> {
+  let updated = sqlx::query("UPDATE roles SET name=$1,description=$2,max_level=$3,token_scope=$4,token_max_level=$5,token_default_ttl_days=$6,token_max_ttl_days=$7,rank=$8,updated_at=$9 WHERE id=$10 AND builtin=0")
     .bind(role.name)
     .bind(role.description)
     .bind(role.max_level)
@@ -110,7 +110,7 @@ pub async fn update(
     .bind(id)
     .execute(conn)
     .await?;
-  Ok(())
+  Ok(updated.rows_affected() == 1)
 }
 
 pub async fn set_capabilities(
@@ -132,13 +132,14 @@ pub async fn set_capabilities(
   Ok(())
 }
 
+/// True when a row was deleted.
 pub async fn delete(
   conn: &mut SqliteConnection,
   id: &str,
-) -> Result<(), sqlx::Error> {
-  sqlx::query("DELETE FROM roles WHERE id = $1 AND builtin = 0")
+) -> Result<bool, sqlx::Error> {
+  let deleted = sqlx::query("DELETE FROM roles WHERE id = $1 AND builtin = 0")
     .bind(id)
     .execute(conn)
     .await?;
-  Ok(())
+  Ok(deleted.rows_affected() == 1)
 }

@@ -1,0 +1,308 @@
+import { createApp, h, nextTick, ref } from "vue";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import EnvFileEditor from "./EnvFileEditor.vue";
+
+let app: ReturnType<typeof createApp> | null = null;
+const content = ref("");
+
+afterEach(() => {
+  app?.unmount();
+  app = null;
+  document.body.replaceChildren();
+});
+
+function mount(
+  initial: string,
+  references = true,
+  extra: Record<string, unknown> = {},
+) {
+  content.value = initial;
+  const host = document.createElement("div");
+  document.body.append(host);
+  app = createApp({
+    render: () =>
+      h(EnvFileEditor, {
+        modelValue: content.value,
+        references,
+        environmentName: "prod",
+        "onUpdate:modelValue": (next: string) => {
+          content.value = next;
+        },
+        ...extra,
+      }),
+  });
+  app.mount(host);
+  return nextTick();
+}
+
+function input(): HTMLTextAreaElement {
+  return document.querySelector('[data-testid="env-editor-input"]')!;
+}
+
+async function type(text: string, caret = text.length): Promise<void> {
+  const el = input();
+  el.focus();
+  el.value = text;
+  el.setSelectionRange(caret, caret);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  await nextTick();
+}
+
+function coloured(): string[] {
+  return Array.from(document.querySelectorAll(".text-accent-strong"))
+    .map((node) => node.textContent ?? "")
+    .filter((text) => text.startsWith("${"));
+}
+
+function hints(): string[] {
+  return Array.from(
+    document.querySelectorAll('[data-testid="env-editor-reference-hints"] p'),
+  ).map((node) => node.textContent?.replace(/\s+/g, " ").trim() ?? "");
+}
+
+describe("EnvFileEditor with secret references", () => {
+  it("colours references to keys in the draft and notes the rest by line", async () => {
+    await mount(
+      "DB_USER=app\nDB_URL='pgsql://${DB_USER}:${DB_PASSWORD}@db'\nBACKUP=tar ${HOME}\n",
+    );
+    expect(coloured()).toEqual(["${DB_USER}"]);
+    const [password, home, ...rest] = hints();
+    expect(password).toMatch(/^Line 2: .*DB_PASSWORD/);
+    expect(home).toMatch(/^Line 3: .*HOME/);
+    expect(rest).toEqual([]);
+  });
+
+  it("follows the draft: a key added now is known, one deleted is not", async () => {
+    await mount("DB_URL=${DB_PASS}\n");
+    expect(hints()).toHaveLength(1);
+    await type("DB_PASS=s3cret\nDB_URL=${DB_PASS}\n");
+    expect(hints()).toEqual([]);
+    expect(coloured()).toEqual(["${DB_PASS}"]);
+    await type("DB_URL=${DB_PASS}\n");
+    expect(coloured()).toEqual([]);
+    expect(hints()).toHaveLength(1);
+  });
+
+  it("offers the closest key and rewrites the name", async () => {
+    await mount("DB_PASS=x\nDB_URL=${DB_PASSWORD}\n");
+    Array.from(document.querySelectorAll("button"))
+      .find((button) => button.textContent?.trim() === "Use DB_PASS")!
+      .click();
+    await nextTick();
+    expect(content.value).toBe("DB_PASS=x\nDB_URL=${DB_PASS}\n");
+  });
+
+  it("suggests the draft's keys after ${ and inserts the picked one", async () => {
+    await mount("");
+    await type("DB_USER=app\nDB_PASS=x\nDB_URL=${DB_");
+    const options = Array.from(
+      document.querySelectorAll('[role="option"]'),
+    ).map((option) => option.textContent?.trim());
+    // The line's own key isn't offered.
+    expect(options).toEqual(["DB_PASS", "DB_USER"]);
+    input().dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    await nextTick();
+    expect(content.value).toBe("DB_USER=app\nDB_PASS=x\nDB_URL=${DB_PASS}");
+  });
+
+  it("does none of this while references are off", async () => {
+    await mount("DB_URL=${DB_PASSWORD}\n", false);
+    expect(hints()).toEqual([]);
+    expect(coloured()).toEqual([]);
+    await type("DB_URL=${");
+    expect(document.querySelector('[role="option"]')).toBeNull();
+  });
+});
+
+describe("EnvFileEditor keys, issues and chrome", () => {
+  const onSave = vi.fn();
+
+  function mountPlain(
+    initial: string,
+    extra: Record<string, unknown> = {},
+  ): Promise<void> {
+    return mount(initial, true, { onSave, ...extra });
+  }
+
+  const key = (name: string, init: KeyboardEventInit = {}) =>
+    input().dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: name,
+        bubbles: true,
+        cancelable: true,
+        ...init,
+      }),
+    );
+  const options = () =>
+    Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'));
+
+  const draft = "A_ONE=1\nA_THREE=3\nA_TWO=2\nX=${A_";
+  const activeOption = () =>
+    input().getAttribute("aria-activedescendant")?.split("-").pop();
+
+  it("moves to the next suggestion on ArrowDown", async () => {
+    await mountPlain("");
+    await type(draft);
+
+    key("ArrowDown");
+    await nextTick();
+
+    expect(activeOption()).toBe("1");
+  });
+
+  it("wraps to the last suggestion on ArrowUp from the first", async () => {
+    await mountPlain("");
+    await type(draft);
+
+    key("ArrowUp");
+    await nextTick();
+
+    expect(activeOption()).toBe("2");
+  });
+
+  it("picks the active suggestion on Tab", async () => {
+    await mountPlain("");
+    await type(draft);
+    key("ArrowDown");
+    await nextTick();
+
+    key("Tab");
+    await nextTick();
+
+    expect(content.value).toBe("A_ONE=1\nA_THREE=3\nA_TWO=2\nX=${A_THREE}");
+  });
+
+  it("picks a suggestion with the mouse", async () => {
+    await mountPlain("");
+    await type(draft);
+
+    options()[2]!.click();
+    await nextTick();
+
+    expect(content.value).toBe("A_ONE=1\nA_THREE=3\nA_TWO=2\nX=${A_TWO}");
+  });
+
+  it("closes the suggestions on Escape", async () => {
+    await mountPlain("");
+    await type(draft);
+
+    key("Escape");
+    await nextTick();
+
+    expect(options()).toHaveLength(0);
+  });
+
+  it("splits the caret's line around the caret while suggestions show", async () => {
+    await mountPlain("");
+    await type("A_ONE=1\nX=${A_ tail", "A_ONE=1\nX=${A_".length);
+
+    const marker = document.querySelector('[data-testid="caret-marker"]')!;
+    const line = Array.from(marker.parentElement!.childNodes).filter(
+      (node) => node.nodeType !== Node.COMMENT_NODE,
+    );
+    const before = line
+      .slice(0, line.indexOf(marker))
+      .map((node) => node.textContent)
+      .join("");
+    expect([before, marker.parentElement!.textContent]).toEqual([
+      "X=${A_",
+      "X=${A_ tail",
+    ]);
+  });
+
+  it("closes the suggestions when the editor loses focus", async () => {
+    await mountPlain("");
+    await type("A_ONE=1\nX=${A_");
+
+    input().dispatchEvent(new Event("blur"));
+    await nextTick();
+
+    expect(options()).toHaveLength(0);
+  });
+
+  it("saves on Ctrl+S", async () => {
+    await mountPlain("A=1");
+
+    key("s", { ctrlKey: true });
+
+    expect(onSave).toHaveBeenCalledOnce();
+  });
+
+  it("indents on Tab", async () => {
+    await mountPlain("A=1");
+    input().setSelectionRange(0, 0);
+
+    key("Tab");
+
+    expect(content.value).toBe("  A=1");
+  });
+
+  it("doesn't indent on Tab while disabled", async () => {
+    await mountPlain("A=1", { disabled: true });
+    input().setSelectionRange(0, 0);
+
+    key("Tab");
+
+    expect(content.value).toBe("A=1");
+  });
+
+  it("shows the caret's line and column in the status bar", async () => {
+    await mountPlain("A=1\nB=22");
+    input().setSelectionRange("A=1\nB=".length, "A=1\nB=".length);
+
+    input().dispatchEvent(new Event("click"));
+    await nextTick();
+
+    expect(document.body.textContent).toContain("Ln 2, Col 3");
+  });
+
+  it("lists the first problems and counts the ones not shown", async () => {
+    const issues = Array.from({ length: 10 }, (_, index) => ({
+      line: index + 1,
+      message: "Missing =",
+    }));
+    await mountPlain("bad\n", { issues });
+
+    const strip = document.querySelector('[data-testid="env-editor-issues"]')!;
+    const shown = Array.from(strip.querySelectorAll("p")).map((line) =>
+      line.textContent?.trim(),
+    );
+    expect(shown.filter((line) => line?.startsWith("Line "))).toHaveLength(8);
+    expect(shown.at(-1)).toMatch(/^\+2 more/);
+  });
+
+  it("marks the tab while the draft has unsaved changes", async () => {
+    await mountPlain("A=1", { dirty: true });
+
+    expect(
+      document.querySelector('[data-testid="env-editor-dirty"]'),
+    ).toBeInstanceOf(HTMLElement);
+  });
+
+  it("leaves the tab unmarked when nothing has changed", async () => {
+    await mountPlain("A=1", { dirty: false });
+
+    expect(
+      document.querySelector('[data-testid="env-editor-dirty"]'),
+    ).toBeNull();
+  });
+
+  it("names what the file belongs to in its tab", async () => {
+    await mountPlain("A=1", { subtitle: "payments/prod" });
+
+    expect(document.body.textContent).toContain("payments/prod");
+  });
+
+  it("lets the parent put the caret in the editor", async () => {
+    let editor: { focus: () => void } | null = null;
+    await mountPlain("A=1", {
+      ref: (el: unknown) => (editor = el as { focus: () => void } | null),
+    });
+
+    editor!.focus();
+
+    expect(document.activeElement).toBe(input());
+  });
+});

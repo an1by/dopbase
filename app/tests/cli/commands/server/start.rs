@@ -1,11 +1,11 @@
 #![cfg(unix)]
 
-use super::{command, failure, setup::Running, success};
+use super::{command, failure, setup::Running};
 use app::{config::sqlite_url, services::db::DbClient};
 use serde_json::{Value, json};
 use std::{
   fs,
-  path::{Path, PathBuf},
+  path::Path,
   process::Stdio,
   time::{Duration, Instant},
 };
@@ -17,14 +17,6 @@ fn port() -> u16 {
     .local_addr()
     .unwrap()
     .port()
-}
-struct Background(PathBuf);
-impl Drop for Background {
-  fn drop(&mut self) {
-    let _ = command(&self.0)
-      .args(["server", "stop", "--timeout", "2"])
-      .output();
-  }
 }
 async fn healthy(
   base: &str,
@@ -53,117 +45,7 @@ async fn db(data: &Path) -> DbClient {
 }
 
 #[tokio::test]
-async fn background_initialization_returns_credentials_only_to_the_launcher_and_preserves_them() {
-  let directory = TempDir::new().unwrap();
-  let data = directory.path().join("instance with spaces");
-  let _cleanup = Background(data.clone());
-  let port = port().to_string();
-  let started = success(
-    command(&data)
-      .env("DOPBASE_ROOT_EMAIL", " ROOT@DOPBASE.COM ")
-      .args([
-        "--json",
-        "server",
-        "start",
-        "--background",
-        "--no-web-ui",
-        "--port",
-        &port,
-      ])
-      .output()
-      .unwrap(),
-  );
-  let setup = &started["setup"];
-  assert_eq!(setup["initialized"], true);
-  assert_eq!(setup["email"], "root@dopbase.com");
-  let password = setup["password"].as_str().unwrap();
-  let storage = db(&data).await;
-  let before: String = sqlx::query_scalar("SELECT password_hash FROM users")
-    .fetch_one(storage.pool())
-    .await
-    .unwrap();
-  let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
-    .fetch_one(storage.pool())
-    .await
-    .unwrap();
-  assert_eq!(sessions, 0);
-  storage.close().await;
-  let base = format!("http://127.0.0.1:{port}");
-  let client = crate::commands::support::http();
-  assert_eq!(
-    client.get(&base).send().await.unwrap().status().as_u16(),
-    404
-  );
-  assert!(
-    client
-      .post(format!("{base}/api/v1/auth/login"))
-      .json(&json!({"email":"root@dopbase.com","password":password,"sessionKind":"cli"}))
-      .send()
-      .await
-      .unwrap()
-      .status()
-      .is_success()
-  );
-  for file in ["serve.log", "dopbase.pid", "server.toml", "config.toml"] {
-    assert!(
-      !fs::read_to_string(data.join(file))
-        .unwrap()
-        .contains(password),
-      "password in {file}"
-    );
-  }
-  assert!(
-    !fs::read_to_string(data.join("dopbase.pid"))
-      .unwrap()
-      .contains("root@dopbase.com")
-  );
-  assert!(
-    !fs::read_to_string(data.join("serve.log"))
-      .unwrap()
-      .contains("Password (shown once)")
-  );
-  let restarted = success(
-    command(&data)
-      .args(["--json", "server", "restart"])
-      .output()
-      .unwrap(),
-  );
-  assert!(restarted.get("setup").is_none());
-  assert!(
-    command(&data)
-      .args(["server", "stop"])
-      .output()
-      .unwrap()
-      .status
-      .success()
-  );
-  let started = success(
-    command(&data)
-      .env("DOPBASE_ROOT_EMAIL", "invalid")
-      .args([
-        "--json",
-        "server",
-        "start",
-        "--background",
-        "--no-web-ui",
-        "--port",
-        &port,
-      ])
-      .output()
-      .unwrap(),
-  );
-  assert!(started.get("setup").is_none());
-  let storage = db(&data).await;
-  let after: String = sqlx::query_scalar("SELECT password_hash FROM users")
-    .fetch_one(storage.pool())
-    .await
-    .unwrap();
-  assert_eq!(before, after);
-  storage.close().await;
-}
-
-#[tokio::test]
-async fn foreground_initialization_prints_password_once_and_continues_serving() {
+async fn initialization_prints_the_password_once_and_later_starts_keep_it() {
   let directory = TempDir::new().unwrap();
   let data = directory.path().join("data");
   let output = directory.path().join("output");
@@ -205,69 +87,68 @@ async fn foreground_initialization_prints_password_once_and_continues_serving() 
     .await
     .unwrap();
   assert_eq!(status["data"]["state"], "ready");
-}
+  for file in ["server.toml", "dopbase.toml"] {
+    assert!(
+      !fs::read_to_string(data.join(file))
+        .unwrap()
+        .contains(password),
+      "password in {file}"
+    );
+  }
 
-#[tokio::test]
-async fn background_web_setup_relays_token_and_allows_claiming_without_restarting() {
-  let directory = TempDir::new().unwrap();
-  let _cleanup = Background(directory.path().to_path_buf());
-  let port = port().to_string();
-  let output = command(directory.path())
-    .args(["--json", "server", "start", "--background", "--port", &port])
-    .output()
-    .unwrap();
-  let notice = String::from_utf8(output.stderr.clone()).unwrap();
-  let started = success(output);
-  assert!(started.get("setup").is_none());
-  let token = notice
-    .lines()
-    .find(|line| line.starts_with("setup_"))
-    .unwrap();
-  assert!(notice.contains(&format!("/setup?token={token}")));
-  let base = format!("http://127.0.0.1:{port}");
-  let client = crate::commands::support::http();
-  let created = client
-    .post(format!("{base}/api/v1/bootstrap/admin"))
-    .json(&json!({"setupToken":token,"email":"root@dopbase.com","password":"fixture-password-123"}))
-    .send()
+  // A later start ignores DOPBASE_ROOT_EMAIL, even a bad one, and leaves
+  // the account as it is.
+  drop(running);
+  let storage = db(&data).await;
+  let before: String = sqlx::query_scalar("SELECT password_hash FROM users")
+    .fetch_one(storage.pool())
     .await
     .unwrap();
-  assert_eq!(created.status().as_u16(), 201);
-  assert!(created.headers().contains_key("set-cookie"));
-  assert!(
-    client
-      .get(format!("{base}/api/v1/health"))
-      .send()
-      .await
-      .unwrap()
-      .status()
-      .is_success()
+  storage.close().await;
+  let again = directory.path().join("again");
+  let mut running = Running(
+    command(&data)
+      .env("DOPBASE_ROOT_EMAIL", "invalid")
+      .args(["server", "start", "--port", &port])
+      .stdout(Stdio::from(fs::File::create(&again).unwrap()))
+      .stderr(Stdio::null())
+      .spawn()
+      .unwrap(),
   );
+  healthy(&base, &mut running).await;
+  assert!(
+    !fs::read_to_string(again)
+      .unwrap()
+      .contains("Password (shown once)")
+  );
+  drop(running);
+  let storage = db(&data).await;
+  let after: String = sqlx::query_scalar("SELECT password_hash FROM users")
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+  assert_eq!(before, after);
+  storage.close().await;
 }
 
 #[test]
 fn automatic_start_validates_email_and_failures_before_creating_an_account() {
-  for background in [false, true] {
-    for email in ["invalid", ""] {
-      let directory = TempDir::new().unwrap();
-      let data = directory.path().join("missing");
-      let mut cmd = command(&data);
-      cmd
+  for email in ["invalid", ""] {
+    let directory = TempDir::new().unwrap();
+    let data = directory.path().join("missing");
+    failure(
+      command(&data)
         .env("DOPBASE_ROOT_EMAIL", email)
-        .args(["server", "start", "--no-web-ui"]);
-      if background {
-        cmd.arg("--background");
-      }
-      failure(
-        cmd.output().unwrap(),
-        if email.is_empty() {
-          "dopbase server setup"
-        } else {
-          "DOPBASE_ROOT_EMAIL must contain a valid email address"
-        },
-      );
-      assert!(!data.exists());
-    }
+        .args(["server", "start", "--no-web-ui"])
+        .output()
+        .unwrap(),
+      if email.is_empty() {
+        "dopbase server setup"
+      } else {
+        "DOPBASE_ROOT_EMAIL must contain a valid email address"
+      },
+    );
+    assert!(!data.exists());
   }
   use std::os::unix::ffi::OsStringExt;
   let directory = TempDir::new().unwrap();
@@ -301,42 +182,115 @@ fn automatic_start_validates_email_and_failures_before_creating_an_account() {
 
 #[tokio::test]
 async fn failed_automatic_credential_delivery_preserves_initialization_and_stops_the_server() {
-  for background in [false, true] {
-    let directory = TempDir::new().unwrap();
-    let _cleanup = Background(directory.path().to_path_buf());
-    let port = port().to_string();
-    let (reader, writer) = nix::unistd::pipe().unwrap();
-    drop(reader);
-    let mut cmd = command(directory.path());
-    cmd
+  let directory = TempDir::new().unwrap();
+  let port = port().to_string();
+  let (reader, writer) = nix::unistd::pipe().unwrap();
+  drop(reader);
+  let output = command(directory.path())
+    .env("DOPBASE_ROOT_EMAIL", "root@dopbase.com")
+    .args(["server", "start", "--port", &port])
+    .stdout(Stdio::from(writer))
+    .stderr(Stdio::piped())
+    .output()
+    .unwrap();
+  assert_eq!(output.status.code(), Some(1));
+  let error = String::from_utf8(output.stderr).unwrap();
+  assert!(error.contains("dopbase admin reset-password"), "{error}");
+  let storage = db(directory.path()).await;
+  let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+  assert_eq!(count, 1);
+  storage.close().await;
+  assert!(
+    !app::server::InstanceLock::is_held(&sqlite_url(&directory.path().join("dopbase.db"))).unwrap()
+  );
+}
+
+// A stop signal sent as soon as the port accepts connections, before the
+// server has finished starting, still ends in a clean shutdown and not in
+// the default action that kills the process.
+#[tokio::test]
+async fn stop_signal_as_soon_as_the_port_opens_shuts_down_cleanly() {
+  let directory = TempDir::new().unwrap();
+  let data = directory.path().join("data");
+  let port = port().to_string();
+  let mut running = Running(
+    command(&data)
       .env("DOPBASE_ROOT_EMAIL", "root@dopbase.com")
-      .args(["server", "start", "--port", &port]);
-    if background {
-      cmd.args(["--background", "--json"]);
-    }
-    let output = cmd
-      .stdout(Stdio::from(writer))
-      .stderr(Stdio::piped())
-      .output()
-      .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("dopbase admin reset-password"), "{error}");
-    if background {
-      let error: Value = serde_json::from_str(&error).unwrap();
-      assert_eq!(error["initialized"], true);
-    }
-    let storage = db(directory.path()).await;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-      .fetch_one(storage.pool())
-      .await
-      .unwrap();
-    assert_eq!(count, 1);
-    storage.close().await;
+      .args(["server", "start", "--port", &port])
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .spawn()
+      .unwrap(),
+  );
+  let deadline = Instant::now() + Duration::from_secs(10);
+  while std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err() {
     assert!(
-      !app::server::InstanceLock::is_held(&sqlite_url(&directory.path().join("dopbase.db")))
-        .unwrap()
+      running.0.try_wait().unwrap().is_none(),
+      "server exited before it opened the port"
     );
-    assert!(!directory.path().join("dopbase.pid").exists());
+    assert!(Instant::now() < deadline, "server did not open the port");
+    std::thread::sleep(Duration::from_millis(1));
   }
+
+  nix::sys::signal::kill(
+    nix::unistd::Pid::from_raw(running.0.id() as i32),
+    nix::sys::signal::Signal::SIGTERM,
+  )
+  .unwrap();
+  let status = running.0.wait().unwrap();
+  assert!(status.success(), "{status}");
+}
+
+// `shutdown_grace_seconds` bounds the wait for open requests. A client that
+// sends half a request and stalls must not hold the server past it.
+#[tokio::test]
+async fn shutdown_stops_waiting_for_a_stalled_request_after_the_grace_period() {
+  use std::io::Write;
+
+  let directory = TempDir::new().unwrap();
+  let data = directory.path().join("data");
+  let port = port().to_string();
+  let mut running = Running(
+    command(&data)
+      .env("DOPBASE_ROOT_EMAIL", "root@dopbase.com")
+      .env("DOPBASE_SHUTDOWN_GRACE_SECONDS", "1")
+      .args(["server", "start", "--port", &port])
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .spawn()
+      .unwrap(),
+  );
+  let base = format!("http://127.0.0.1:{port}");
+  healthy(&base, &mut running).await;
+
+  // The whole head and one byte of a 64-byte body, then nothing.
+  let mut stalled = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+  stalled
+    .write_all(
+      b"POST /api/v1/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{",
+    )
+    .unwrap();
+  tokio::time::sleep(Duration::from_millis(200)).await;
+
+  nix::sys::signal::kill(
+    nix::unistd::Pid::from_raw(running.0.id() as i32),
+    nix::sys::signal::Signal::SIGTERM,
+  )
+  .unwrap();
+  let deadline = Instant::now() + Duration::from_secs(8);
+  let status = loop {
+    if let Some(status) = running.0.try_wait().unwrap() {
+      break status;
+    }
+    assert!(
+      Instant::now() < deadline,
+      "the server was still waiting for the stalled request"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  };
+  assert!(status.success(), "{status}");
+  drop(stalled);
 }

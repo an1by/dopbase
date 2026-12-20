@@ -2,6 +2,542 @@
 
 All notable changes to Dopbase are documented in this file.
 
+## Unreleased
+
+### Added
+
+- `npm install --global dopbase` installs the CLI on macOS, Linux and
+  Windows. npm downloads only the build for your machine and runs no install
+  script, so pnpm, Bun and `--ignore-scripts` work too. See the
+  [quick start](docs/guide/quick-start.md).
+- `dopbase update` tells a binary installed with npm to upgrade with
+  `npm install --global dopbase@latest` instead of the install script.
+
+## 0.2.5 - 2026-12-18
+
+[Dopbase](https://dopbase.com) 0.2.5 is a small release.
+`dopbase --json admin reset-password` sets a generated password without a
+terminal, root on Dopbase Cloud gets a link back to the Cloud console, and
+single sign-on works when a server answers on a second hostname. CLI errors
+without a terminal now say what to do next. 0.2.5 doesn't migrate the
+database.
+
+### Added
+
+- `dopbase --json admin reset-password EMAIL` sets a random password and
+  prints it once in the JSON. It asks nothing and needs no terminal, so it
+  works in scripts and `docker exec` without `-it`. See
+  [admin commands](docs/cli/commands.md#server-administration).
+- On Dopbase Cloud, root's account menu has a **Dopbase Cloud** link back to
+  the Cloud console, for the plan and billing. It shows only to root and only
+  on a `*.dopbase.dev` workspace, so self-hosted servers don't have it.
+- `dopbase backup --force` replaces an existing `--output` file, as
+  `export --force` does. `-o` now works for `--output` on `export`,
+  `secret get` and `audit export`, not only on `backup`.
+
+### Improvement
+
+- `dopbase server start` no longer prints the `Reporting:` line. Error
+  reporting works as before; the
+  [environment variables](docs/cli/environment-variables.md) page covers it.
+- Reading secret values without a terminal now names the token that works:
+  a personal token in `DOPBASE_TOKEN` for `secret get --reveal`, a runner or
+  personal token for `export`.
+- A refused credential now says which one was refused (`DOPBASE_TOKEN`, the
+  project's saved token or your saved login) and how to fix it. A token the
+  server doesn't know reads differently from a valid token that can't run
+  the command, such as a runner token on a command meant for a person.
+  `dopbase run` uses the same messages.
+
+### Fixed
+
+- A single sign-on started on a hostname other than the public URL now
+  moves to the public URL first. Before, the sign-in failed at the callback,
+  because the provider returns to the public URL and the browser's sign-in
+  cookie belonged to the other name. This happens when a server answers on
+  two names, such as a Dopbase Cloud vault on its own domain.
+- `dopbase backup --output FILE` told you to pass `--force` when FILE
+  existed, a flag it didn't have, and checked only after the server had
+  made the backup. `export --output` and `secret get --output` also checked
+  late, after the password prompt, and `secret get` after the value had been
+  revealed and logged. All three now refuse an existing file before they do
+  anything else.
+
+## 0.2.4 - 2026-12-12
+
+[Dopbase](https://dopbase.com) 0.2.4 runs on Windows x64 and has a PowerShell
+installer. A committed `dopbase.json` picks the server, project and environment
+for a repository, the server can generate secret values, and
+`dopbase export --only` sends just the keys you name. Release builds send
+errors, traces and logs to Dopbase unless `DOPBASE_ERROR_REPORTING=false`.
+Some CLI names changed, listed under **Note**. 0.2.4 doesn't migrate the
+database.
+
+### Added
+
+- `dopbase export --only API_KEY,DATABASE_URL` writes just those secrets, in
+  any format. A key that isn't stored stops the export before anything is
+  written; `--allow-missing` warns and exports the rest. Only those keys leave
+  the server, and the audit log records just them. The export API takes the
+  same list as `?keys=`. See
+  [import and export](docs/cli/commands.md#import-and-export).
+- `dopbase export --format shell` writes `export KEY='value'` lines that a
+  shell can `source` or `eval` without expanding `$` or running backticks in
+  values. Like `dopbase run`, it leaves out reserved names such as `PATH`, and
+  names that load code such as `PROMPT_COMMAND` unless `--only` names them.
+- The secrets API can make a value for you: send
+  `generate: { "format": "base62", "bytes": 32 }` in place of `value`. Formats
+  are Base62, hex, Base64 and Base64URL, with 16 to 1024 bytes of entropy.
+  The response never holds the value; reveal the secret to read it. See
+  [generating a value](docs/reference/api.md#generating-a-value).
+- `dopbase secret set ENV KEY --generate[=FORMAT[:BYTES]]` stores a random
+  value the server makes, `base62:32` by default, and never prints it. Run it
+  again to rotate the value.
+- The secret dialog in the Admin UI can generate a value: choose Text, then
+  Generate, and pick a kind such as Token or AES-256 key. Reveal the secret
+  to copy it. See
+  [generated values](docs/guide/projects-environments-secrets.md#generated-values).
+- Release binaries and Docker images send server and web UI errors, traces and
+  logs to Dopbase's Sentry projects. `DOPBASE_ERROR_REPORTING=false` turns it off;
+  builds from source never report. The web UI downloads the reporting code only
+  when reporting is on. See
+  [environment variables](docs/cli/environment-variables.md).
+- Windows x64 builds. Each release adds `dopbase_<version>_windows_amd64.zip`
+  with `dopbase.exe`. In PowerShell,
+  `irm https://dopbase.com/install.ps1 | iex` checks it against
+  `checksums.txt`, installs it and adds it to your `PATH`; see
+  [Quick start](docs/guide/quick-start.md). On Windows, `dopbase run` finds
+  `.cmd` programs such as `npm`, `--command` runs its string with `cmd /C`,
+  suggested commands are PowerShell, and Ctrl+C or Ctrl+Break stops the
+  server. A command started by `dopbase run` ends with Dopbase, also when the
+  console window closes, and `--mount` refuses keys named after a Windows
+  device such as `CON` or `NUL`. Ctrl+C can't end Dopbase before it deletes
+  the mounted files. The data folder and the `--mount` folder that Dopbase
+  creates are private to you, as on macOS and Linux. `dopbase env edit` isn't
+  available on Windows yet.
+- A committed `dopbase.json` or `dopbase.toml` picks the server, project and
+  environment for commands in that repository, with a `branches` map for git
+  branches. `dopbase init` writes one. A runner token ignores its environment
+  and runs its own. See
+  [Project file](docs/cli/configuration.md#project-file).
+- Dopbase asks once before it sends credentials to a server that only a
+  project file names, and warns first when it uses plain `http://`. Without a
+  terminal, the command stops instead. The server in your global file and the
+  one `dopbase init` linked count as trusted.
+- In a project folder, `dopbase login` can save a login or token for that
+  project only, the choice it offers first. It works only with the server it
+  was saved for. When the server refuses it, Dopbase falls back to your login.
+- `dopbase login --token` accepts personal tokens as well as runner tokens.
+- `dopbase connect --yes` switches servers without asking, so scripts and CI
+  can run it. Without a terminal, `connect` used to stop and suggest `--yes`,
+  which it didn't have.
+- `secret`, `import`, `export`, `env edit` and `env show` can leave out
+  `ENVIRONMENT_REF`, and `dopbase secret rollback API_KEY 3` works too.
+
+### Improvement
+
+- `dopbase env default` run against `--server` or `DOPBASE_SERVER` also saves
+  that server, because the default belongs to it. It saves the project and
+  environment by name, and refuses where a project file picks the server.
+- `dopbase run` names the server and where its environment came from, such as
+  `from argument` or the project file's path.
+- `dopbase status` shows the default environment as `project/environment` and
+  labels its files `Global config` and `Project config`.
+- `dopbase logout` with a saved runner or personal token no longer says the
+  token still works, since it may already be revoked. It names the command
+  that revokes that kind of token instead.
+- On the CLI approval page, **Close tab** replaces **Go back**, and the note
+  for when you didn't run `dopbase login` sits under **Deny** and **Approve**
+  instead of crowding the footer. When the browser won't let the page close
+  the tab, it says so.
+- When a server needs a newer CLI, it tells you to run `dopbase update`
+  instead of a `curl` install line that doesn't work on Windows.
+- The README has a table of contents, a three-step quick start from
+  install to a running app, and a Docker section.
+
+### Note
+
+- **Breaking:** `dopbase client connect` is now `dopbase connect`, and
+  `dopbase status` replaces `dopbase client status`. The old forms print the
+  new name and exit with 1. See [Connect](docs/cli/connect.md).
+- **Breaking:** `dopbase connect` keeps your login for each server
+  instead of deleting it. Its `--json` output has `logged_in` in place of
+  `session_removed`.
+- **Breaking:** `~/.dopbase/config.toml` is now `~/.dopbase/dopbase.toml`, with
+  `server` and `environment` keys. The old file isn't read, so run
+  `dopbase connect` and `dopbase env default` again after upgrading.
+- **Breaking:** `DOPBASE_URL` is now `DOPBASE_SERVER`. While the old name is
+  set, every client command stops and asks you to rename it. `--json` output
+  uses `server`, `previous_server` and `session_server` instead of
+  `server_url`, `previous_server_url` and `session_server_url`.
+
+### Fixed
+
+- `dopbase server start` also stops when its database file is replaced while
+  no connection is open. Before, the next connection opened the new file and
+  the server carried on.
+- In the Admin UI, a revealed value is hidden once you save a new value for
+  that key. Before, the old value stayed on screen next to the new version.
+
+## 0.2.3 - 2026-12-05
+
+[Dopbase](https://dopbase.com) 0.2.3 lets you set how often sensitive actions
+ask for your password, with `DOPBASE_REAUTH_INTERVAL_MINUTES`. The prompt is
+off by default now, so set it to `10` to keep 0.2.2's behavior. It also fixes
+single sign-on re-authentication and long CLI backups, and files personal
+token records in the audit log under their project, so readers outside it no
+longer see them. 0.2.3 doesn't migrate the database.
+
+### Added
+
+- `DOPBASE_REAUTH_INTERVAL_MINUTES` (or `reauth_interval_minutes`) asks for a
+  fresh password before sensitive actions, 1 to 1440 minutes; `0` turns it off.
+  See [Re-authentication interval](docs/self-hosting/operations.md#re-authentication-interval).
+
+### Improvement
+
+- A new project's setup list offers `local`, `stag` and `prod` instead of
+  `development`, `staging` and `production`, with `prod` protected. Existing
+  environments keep their names.
+- **Revert** and **Save** sit beside the **Table** and **Editor** switch, and
+  the secrets toolbar no longer wraps unevenly on phones.
+- Revealing, copying or downloading a secret, revealing an older version, and
+  turning on **Show references** show a spinner until the value arrives.
+  Before, a slow server looked like a click that did nothing.
+- Switches are rounded pills with a round knob, and the off track is lighter
+  so it stands out from the row behind it. While **Show references**
+  loads, its switch moves to on, outlined, with three dots pulsing in turn.
+- While **Editor** loads, it shows the editor's frame with placeholder lines
+  shaped like a `.env` file instead of a grey block, so nothing jumps when the
+  secrets arrive.
+- Update test app rust test coverage up to 95% plus.
+
+### Note
+
+- The password prompt before revealing secrets, minting tokens and backups is
+  off by default. Set `DOPBASE_REAUTH_INTERVAL_MINUTES=10` to keep 0.2.2's.
+  The CLI still asks for a password on every `export`, `secret get --reveal`,
+  `env edit` and `restore`.
+
+### Fixed
+
+- `dopbase server start` stops with exit code 1 when its database file is
+  deleted or replaced while it runs. Before, it kept answering with errors.
+- **Show references** says why a reference stays as written, such as two
+  secrets that refer to each other in a loop, and reveal returns it as
+  `unfilled`. Before, every case read "Nothing fills in".
+- A version revealed in a secret's **History** no longer shows a
+  **Show references** switch, which did nothing there.
+- When filling in references fails, the **Show references** switch stays off.
+  Before, it looked off but the next click did nothing.
+- Loading spinners in buttons and the account menu show at their small size
+  instead of 20px.
+- `dopbase server start` shuts down cleanly on SIGTERM or Ctrl+C that arrives
+  as soon as the port opens. Before, such a signal could kill the server.
+- Single sign-on re-authentication now opens in a normal browser tab instead of
+  a popup window, reports provider errors back to the dialog immediately while
+  keeping **Cancel** usable, and no longer fails on providers that omit
+  `auth_time` (such as Google and default Microsoft Entra ID). With those
+  providers, a live provider session can confirm without a new sign-in.
+- The older-version banner on the 0.1 docs is solid now, so the page no longer
+  shows through it as you scroll.
+- `dopbase backup` and `dopbase restore` wait up to 15 minutes for a backup to
+  download, upload or restore, as the server already does. Before, the CLI gave
+  up after 30 seconds and said to check the server's health. A server that
+  can't be reached still fails within 10 seconds.
+- When the CLI can't reach the server within 10 seconds, it says it could not
+  connect, not that the server did not respond within 30 seconds.
+
+### Security
+
+- A personal token made for one environment is recorded under that
+  environment's project in the audit log. Before, the record had no project,
+  so anyone with `audit.read` saw its name and owner whatever projects they
+  could reach. Records written before this release show only to readers of
+  the whole log and to the person who made the token.
+- Revoking a personal token for a project or an environment is recorded under
+  that project too, whether someone revoked it, a new token replaced it, or a
+  password change or reset revoked it. Revoke records written before this
+  release name no project, so everyone with `audit.read` still sees them.
+
+## 0.2.2 - 2026-11-29
+
+[Dopbase](https://dopbase.com) 0.2.2 adds `dopbase run --command` for shell
+strings, and secret references such as `${DB_PASS}`, which stay off until
+`DOPBASE_SECRET_REFERENCES=true`. The **Secrets** table can copy key names, and
+token names are optional. The server no longer runs in the background and the
+**Editor** view is off by default, both listed under **Note**. The database
+migrates on first start and 0.2.1 won't open it afterwards, so take a backup
+before you upgrade.
+
+### Added
+
+- `dopbase run --command '<command>'` (or `-c`) runs one string in your shell
+  with the secrets, so `$API_TOKEN`, `&&` and pipes work, as in
+  `dopbase run -c 'npm run migrate && npm start'`. Use single quotes. With no
+  terminal, as in CI, systemd or Kubernetes, a stop signal reaches every step
+  of the string, not only the shell. See
+  [Run a shell command](docs/guide/run-an-application.md#run-a-shell-command).
+- The **Secrets** table has a checkbox on each row, and the header box picks
+  every key the filter shows. **Copy names** copies just the picked names, one
+  per line, ready to paste into a chat with an AI.
+- A copy icon next to each key copies its name.
+- A secret's value can use another secret from the same environment: write
+  `${DB_PASS}` and `dopbase run` fills it in, so a password changed once
+  reaches every URL built from it. `${PORT:-5432}` falls back to 5432 when
+  `PORT` is missing or empty, and a name that matches no secret stays as text.
+  It is off until the server starts with `DOPBASE_SECRET_REFERENCES=true`. See
+  [Secret references](docs/guide/secret-references.md).
+- `dopbase export` writes the values apps get, and `--raw` writes them as
+  stored, with `${KEY}` left in place. **Export** in the web app has a
+  **Keep references** box for the same.
+- With references on, typing `${` in a value or in the `.env` editor lists the
+  keys of the environment, references are coloured, and a name that matches no
+  secret gets a note with the closest key. A revealed value that has references
+  gets a **Show references** switch; turn it on to see the value apps get.
+- Token names are optional. Leave the name empty in the web app, or leave out
+  `--name` in the CLI, and Dopbase picks one such as `token-7kq2mx`.
+- **Add secret** and **Edit value** have a **Trim whitespace** box, on by
+  default. It removes spaces and line breaks at the start and end of a typed
+  value when you save and leaves the spaces inside it alone. Untick it to keep
+  them.
+- `DOPBASE_SECRET_EDITOR` (or `secret_editor` in `server.toml`) turns on the
+  **Editor** view of an environment's secrets. While it's off, the page shows
+  the table only, with no **Table** and **Editor** switch and no **Paste .env**.
+  See [optional features](docs/self-hosting/operations.md#optional-features).
+
+### Improvement
+
+- Hovering a hidden value says a click reveals it for 30 seconds and logs it.
+  The countdown on a revealed value now reads **Hide in 28s**, and clicking it
+  hides the value.
+- `dopbase run` skips a stored secret named `ZDOTDIR` unless `--only` names
+  it, because zsh loads code from that folder.
+- With no terminal, `dopbase run --mount` sends a stop signal to the command's
+  whole process group, so a step that is still running doesn't outlive its
+  mounted files.
+- A page that takes a moment to load shows a thin bar along the top, and the
+  sidebar marks the item you clicked right away. Pages also download in the
+  background, so most clicks open at once.
+- When a page can't be downloaded, Dopbase reloads once, then says so with
+  **Try again** instead of doing nothing.
+- **Sign in** keeps spinning until the next page is on screen.
+- A long key name in the **Secrets** table ends in "…". Click it to see the
+  whole name, the way you click the dots to see a value. Only one opens at a
+  time, so revealing a value folds the name back.
+- The sign-in, setup and CLI approval pages have a new layout with a link to
+  the documentation. Each one ends with where the server runs and its version,
+  and **Dopbase** there links to dopbase.com.
+- The CLI approval code boxes fill the width of the form.
+- Token lists leave out tokens revoked or expired more than 30 days ago, so
+  they stay quick however often tokens rotate. The audit log keeps them.
+- Hints, warnings, errors and extra fields that appear while you type or
+  click now slide open and shut, so the content below moves smoothly. This
+  includes the password strength meter on setup, the **Secrets** selection
+  bar and revealed values, the `.env` editor's problem list, token expiry
+  fields, role settings, and the errors under fields and forms. With reduced
+  motion turned on in your system, they appear at once.
+- A session records its last use at most once a minute, as tokens do, so
+  page loads no longer queue for the database. An idle session can end up to
+  a minute early.
+- Audit retention removes at most 5,000 records per pass. A larger backlog is
+  archived as several files, each with its own `audit.pruned` record.
+- Writing a large backup and opening the **Status** page no longer hold up
+  other requests.
+
+### Fixed
+
+- A revoked or expired token no longer keeps its name, so a new token can use
+  it. An AI agent's replacement token can also take the old token's name.
+- The sign-in page no longer jumps when the form appears. The placeholder
+  shown while it loads now has the form's shape, and so does the recovery
+  key's placeholder on setup.
+- A factory reset that couldn't remove its marker file answered `200`, and the
+  next restart asked for setup again. It fails, and the server answers `503`
+  until `dopbase server setup` finishes the reset.
+- Renaming a custom role, or editing its description, removed capabilities
+  this version doesn't know.
+- Two deletes of the same custom role at once both answered `200` and
+  recorded `role.deleted` twice. The second answers `404`.
+- Restore during setup can be retried with the same file after a failed try,
+  and a backup of the same name already there no longer blocks it.
+- Restore during setup records its audit event together with the restore.
+  Before, a failed record left the data restored and setup still open.
+- Deleting a backup keeps the file when the deletion can't be recorded.
+- A secret with a damaged stored nonce answers `500`. Before, the request
+  was dropped.
+- `--help` for `dopbase import`, `export` and `secret get` matches what they do:
+  an import updates existing keys, and a token that reads values isn't prompted.
+- Shutdown waits for open requests for `shutdown_grace_seconds` at most, as the
+  setting says. Before, one stuck request held the server until it was killed.
+- A data directory with `?`, `#` or `%` in its path opened the wrong database
+  file.
+- `dopbase audit export --output` writes records as they arrive. Before, it
+  held the whole export in memory and refused an existing file only at the end.
+- `dopbase cache list` and `cache clean` say why a cache could not be read.
+- `dopbase env edit` no longer blames an old server for every reply it can't
+  read.
+- The `.env` editor marked a quoted value with a comment after it, as in
+  `A="x" # note` or `A='a' # don't`, or with spaces after it, as an error,
+  though it saves fine.
+- A wrong password in the **Confirm your password** dialog closed the dialog
+  and dropped what you were doing. It now stays open and says the password is
+  incorrect. When the server can't be reached or is rate limiting, it says
+  that instead of calling the password wrong, and one failed check no longer
+  ends the wait for single sign-on.
+- A link with `?sso_error=toString`, or an old project link ending in
+  `/constructor`, broke the page. Old environment links also keep the `#` part
+  of the address now.
+- **Edit value** refuses an empty value unless **Use empty value** is ticked,
+  as **Add secret** does, and the **Key** hint no longer says `-` is allowed.
+- Revoking a token on an AI agent's own page asks first, as the list does. On
+  a phone, a filter that matches no agent says so instead of showing nothing.
+- A role's real token level shows on its page, and **Write** can be picked.
+  Saving a role keeps a token lifetime set outside the editor, such as 7 days,
+  and one day reads "1 day".
+- The **Users** list stays when a refresh fails, and "Could not reload" on a
+  person's or a group's page clears once **Try again** works.
+- On the **Audit** page, a chain check that fails replaces the earlier
+  "Chain verified" line, and events newer than the last check no longer read
+  as verified.
+- **Import** shows why **Validate** failed, and asks for a new preview when
+  the secrets changed. A file that couldn't open the review no longer stays
+  waiting for the next import. The project switcher says when the project list failed
+  to load and offers **Try again**.
+- The environment and project name errors state the real rule: lowercase
+  letters, numbers and single hyphens.
+- Before deleting a project or environment, a count that failed to load is
+  left out instead of reading as 0.
+- **Give access** can pick the same person again after their role failed to
+  load.
+- Setup accepts a backup named `BACKUP.DOP`, and asks for the setup token
+  again when the server refuses the one from the link.
+- The upgrade summary after a restore says "1 row" and "1 value", and a file
+  just over the size limit no longer reads as the limit itself.
+- Exporting without files, and paging through a secret's versions, work in
+  browsers older than Safari 17.
+- On the **Audit** page, when the next page of events fails to load, the
+  message now says so and the events already shown stay.
+- **Give access** named two or more protected environments and then said to
+  give access to them "on its own". It now says "each one on its own".
+
+### Security
+
+- Changing secrets, environments or projects, and creating a runner token,
+  check the caller's access in the same transaction as the write. Before, a
+  grant removed at that moment still allowed one write.
+- The first sign-in for an unknown email is hashed in the same worker pool as
+  every other sign-in.
+- Passcode sign-in, single sign-on callbacks, and the caps on sign-ins and CLI
+  logins in progress count an IPv6 client per /64, as password sign-in does.
+
+### Note
+
+- **Breaking:** 0.2.2 migrates the database when it starts, and 0.2.1 won't
+  start on it afterwards. Take a backup before you upgrade.
+- **Breaking:** Dopbase no longer runs the server in the background.
+  `server start --background`, `server stop`, `server restart` and
+  `server logs` print what to use instead and exit 1. Run `dopbase server start`
+  under Docker or systemd. See
+  [Removed commands](docs/cli/serve.md#removed-commands).
+- **Breaking:** Stop a background server with `dopbase server stop` before you
+  upgrade. If you already upgraded, `dopbase server status` shows its PID.
+- **Breaking:** `server status --json` has only `status`, `mode` and
+  `data_dir`. `client connect` no longer stops a local server, and its JSON has
+  no `background_server_stopped`.
+- **Breaking:** The **Editor** view is off by default. If your team edits
+  secrets as a `.env` file in the web app, set `DOPBASE_SECRET_EDITOR=true`
+  before upgrading.
+
+## 0.2.1 - 2026-11-22
+
+[Dopbase](https://dopbase.com) 0.2.1 can store a file such as a `.pem` key as a
+secret, and `dopbase run --mount` hands it to a command as a temporary file.
+Wrong passwords count per email and client address, and five of them pause
+sign-in for 5 minutes. This release also fixes backups, sign-in and several CLI errors.
+The database migrates on first start and 0.2.0 won't open it afterwards, so
+take a backup before you upgrade.
+
+### Added
+
+- Secrets can hold files such as `.pem` or `.jks`. Upload one in **Add secret**
+  or with `dopbase secret set --file`, and get it back with **Download file**
+  or `secret get --reveal --output`. Names are saved in lower case with `-`
+  for spaces. See [Files](docs/guide/projects-environments-secrets.md#files).
+- `dopbase run --mount <KEY>` gives a command a secret as a temporary file, as
+  in `dopbase run ops/prod --mount SSH_KEY -- ssh -i {SSH_KEY} host`.
+- API: a file secret returns `file` (name, encoding, size), and `PUT` takes
+  one. See [File secrets](docs/reference/api.md#file-secrets).
+- The 0.1 docs stay online at
+  [docs.dopbase.com/v0.1](https://docs.dopbase.com/v0.1/).
+
+### Improvement
+
+- The **Secrets** table shows a revealed value inside its own row, and
+  **Updated** reads like `v2 2m` with the full date on hover.
+- The **.env** view of the **Secrets** tab is now called **Editor**.
+- The **Editor** view and `dopbase env edit` leave file secrets out and keep
+  them when you save.
+- The **Editor** view and `dopbase env edit` show a value with line breaks
+  over several lines inside quotes, and JSON in single quotes. Imports read
+  both.
+- Five wrong tries pause sign-in for 5 minutes, down from 15. Password
+  confirmation, setup tokens and the other rate limits follow.
+
+### Fixed
+
+- **Set a password** kept loading when the sign-in was over ten minutes old.
+  It asks you to confirm first.
+- **Change password** and **Set a password** say when the session ended or
+  there were too many tries. An ended session read as a wrong password.
+- Switching environment while the **Editor** view was open left the
+  **Secrets** tab blank. It goes back to **Table**.
+- The **Editor** view changed a value holding a backslash before `n`, `r` or
+  `t`, such as a Google service account key or `C:\new`, when you saved.
+- The **Editor** view and the import dialog report a quote that is never
+  closed. Before, the quote was saved as part of the value.
+- Dropping a file that isn't a `.env` file on an empty environment says so.
+  Before, nothing was shown.
+- Creating a backup of a database over 250 MB fails with
+  `BACKUP_DATABASE_TOO_LARGE`. Before, the backup was written and could never
+  be restored.
+- A factory reset that couldn't write to the data directory left every route
+  answering `503` until a restart. It now fails once and the server keeps
+  working.
+- The access report and passcode sign-in could time out on a busy server.
+  Each held a database connection while it waited for a second one.
+- Restoring a damaged 0.1.x backup says the upgrade failed. Before, the
+  request crashed.
+- `dopbase` says when the server is down or failing. Before, it said the
+  credential was invalid or expired, or asked for a password.
+- `dopbase export --stdout` piped into a command that stops reading early,
+  such as `head`, crashed with exit code 101.
+- `dopbase access` showed an audit token as reaching all projects. It reads
+  only the audit log.
+
+### Security
+
+- Wrong passwords count per email and client address, so knowing an email no
+  longer locks its owner out. All addresses share 50 per email. See
+  [Failed attempt limits](docs/reference/security.md#failed-attempt-limits).
+- A paused sign-in answers `429` with a `Retry-After` header.
+- `GET /api/v1/environments/{id}/secrets/runtime` asks a browser session to
+  confirm its password, like reveal and export. `dopbase run` is unchanged.
+- Updated `utoipa-swagger-ui` to 10 and `utoipa` to 6, which drops a
+  build-only `zip` 3.0.0 with three known CVEs.
+- A backup upload checks the caller's role before it reads the file. Before,
+  any signed-in account could make the server hold up to 250 MB per request.
+- Backup routes other than upload take at most 3 MB, like the rest of the
+  API.
+- The CLI encodes the names and ids it puts in a request path, and refuses a
+  path the server would read differently. A name such as `app#old` could
+  reach another project.
+
+### Note
+
+- **Breaking:** 0.2.1 migrates the database when it starts, and 0.2.0 won't
+  start on it afterwards. Take a backup before you upgrade.
+
 ## 0.2.0 - 2026-11-15
 
 [Dopbase](https://dopbase.com) 0.2.0 adds roles, grants and groups for access
@@ -137,7 +673,7 @@ are listed under **Note**.
   `sso_login.failed` audit event carry `account_disabled`.
 - `dopbase client connect local` no longer needs the local server running, and
   follows the instance's public URL. See
-  [client connect](docs/cli/client-connect.md#return-to-the-local-server).
+  [client connect](docs/cli/connect.md#return-to-the-local-server).
 - `dopbase admin reset-password` works with the server running or stopped,
   and prints the data directory it changed.
 - Timestamps in API responses look like `2026-11-08T09:30:00.000Z`, with
@@ -257,7 +793,7 @@ are listed under **Note**.
 ### Fixed
 
 - `dopbase client connect local` works while `dopbase server start` runs in
-  the foreground. See [client connect](docs/cli/client-connect.md).
+  the foreground. See [client connect](docs/cli/connect.md).
 - `dopbase admin reset-password` and `dopbase admin factory-reset` refuse
   while the CLI is connected to a different server, instead of changing the
   local instance.

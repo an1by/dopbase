@@ -179,6 +179,40 @@ async fn inspect_names_the_client_and_how_long_the_session_lasts() {
   }
 }
 
+// The pending cap counts an IPv6 client per /64, but the approval page
+// still shows the address the login really came from.
+#[tokio::test]
+async fn inspect_shows_the_full_address_of_an_ipv6_client() {
+  let (_dir, state, router) = test_app().await;
+  bootstrap_admin(&state, &router).await;
+  let (cookie, csrf) = browser_login(&router).await;
+  let mut request = Request::builder()
+    .method("POST")
+    .uri("/api/v1/auth/cli/device")
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Body::from("{}"))
+    .unwrap();
+  request.extensions_mut().insert(axum::extract::ConnectInfo(
+    "[2001:db8:1:2::abcd]:4000"
+      .parse::<std::net::SocketAddr>()
+      .unwrap(),
+  ));
+  let response = router.clone().oneshot(request).await.unwrap();
+  assert_eq!(response.status().as_u16(), 201);
+  let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+  let device: Value = serde_json::from_slice(&bytes).unwrap();
+  let (status, details) = browser_call(
+    &router,
+    "/api/v1/auth/cli/inspect",
+    &cookie,
+    Some(&csrf),
+    json!({"userCode":device["data"]["userCode"]}),
+  )
+  .await;
+  assert_eq!(status, 200, "{details}");
+  assert_eq!(details["data"]["ipAddress"], "2001:db8:1:2::abcd");
+}
+
 #[tokio::test]
 async fn polling_faster_than_the_interval_slows_down() {
   let (_dir, state, router) = test_app().await;
@@ -358,7 +392,10 @@ async fn a_confirmation_refreshes_the_cli_session_that_asked_for_it() {
   assert_eq!(status, 403, "a confirmation needs a CLI session");
 
   sqlx::query("UPDATE sessions SET recent_auth_at=? WHERE kind='cli'")
-    .bind((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339())
+    .bind(
+      (chrono::Utc::now() - state.config.reauth_interval().unwrap() - chrono::Duration::minutes(1))
+        .to_rfc3339(),
+    )
     .execute(state.db.pool())
     .await
     .unwrap();

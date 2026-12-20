@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useId } from "vue";
 import { EyeIcon, EyeOffIcon, LockIcon } from "~/assets/icons";
+import DbExpand from "./DbExpand.vue";
 
 /**
  * DbInput — labeled text input with inline validation and hint slots.
@@ -141,12 +142,14 @@ function toggleReveal(): void {
         </button>
       </div>
     </div>
-    <p v-if="error" :id="`${id}-error`" class="text-xs text-crit">
-      {{ error }}
-    </p>
-    <p v-else-if="hint" class="text-xs text-ink-muted">
-      {{ hint }}
-    </p>
+    <DbExpand gap="0.375rem">
+      <p v-if="error" :id="`${id}-error`" class="text-xs text-crit">
+        {{ error }}
+      </p>
+      <p v-else-if="hint" class="text-xs text-ink-muted">
+        {{ hint }}
+      </p>
+    </DbExpand>
   </div>
 </template>
 

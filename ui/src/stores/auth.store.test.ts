@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useQuery, useQueryCache } from "@pinia/colada";
 import { useAuthStore } from "./auth.store";
 import * as authApi from "~/services/auth.api";
@@ -14,6 +14,10 @@ vi.mock("~/services/bootstrap.api");
 
 beforeEach(() => {
   sessionStorage.clear();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe("auth store", () => {
@@ -143,17 +147,22 @@ describe("auth store", () => {
     expect(store.csrfToken).toBe("csrf_1");
   });
 
-  it("loadBootstrapStatus normalizes the public state", async () => {
-    vi.mocked(bootstrapApi.fetchBootstrapStatus).mockResolvedValueOnce({
-      state: "setupRequired",
-    });
-    const store = useAuthStore();
-    await expect(store.loadBootstrapStatus()).resolves.toBe("setupRequired");
-    vi.mocked(bootstrapApi.fetchBootstrapStatus).mockResolvedValueOnce({
-      state: "ready",
-    });
-    await expect(store.loadBootstrapStatus()).resolves.toBe("ready");
-  });
+  it.each([
+    ["setupRequired", "setupRequired"],
+    ["ready", "ready"],
+    ["maintenance", "ready"],
+  ])(
+    "loadBootstrapStatus reads the public state %s as %s",
+    async (state, expected) => {
+      vi.mocked(bootstrapApi.fetchBootstrapStatus).mockResolvedValueOnce({
+        state,
+      });
+      const store = useAuthStore();
+
+      await expect(store.loadBootstrapStatus()).resolves.toBe(expected);
+      expect(store.bootstrapState).toBe(expected);
+    },
+  );
 
   it("loadBootstrapStatus survives a network failure", async () => {
     vi.mocked(bootstrapApi.fetchBootstrapStatus).mockRejectedValueOnce(
@@ -177,6 +186,18 @@ describe("auth store", () => {
       maxUsers: null,
       lastLoginAt: null,
     });
+  });
+
+  it("fetchSession keeps the people limit the server sends", async () => {
+    vi.mocked(authApi.fetchSession).mockResolvedValueOnce({
+      ...browserSessionInfo(),
+      maxUsers: 5,
+    });
+    const store = useAuthStore();
+
+    await store.fetchSession();
+
+    expect(store.session?.maxUsers).toBe(5);
   });
 
   it("fetchSession gives a tab opened later its own CSRF token", async () => {
@@ -215,25 +236,33 @@ describe("auth store", () => {
 });
 
 describe("auth store features", () => {
-  it("lets root do everything until the session says what is off", () => {
+  const rootSession = {
+    adminId: "usr_root",
+    email: "root@dopbase.com",
+    sessionKind: "browser",
+    recentAuthentication: true,
+    role: "root",
+  } as const;
+
+  it("lets root hold every capability until the session lists them", () => {
     const store = useAuthStore();
-    store.session = {
-      adminId: "usr_root",
-      email: "root@dopbase.com",
-      sessionKind: "browser",
-      recentAuthentication: true,
-      role: "root",
-    };
+    store.session = { ...rootSession };
     expect(store.can("sso.manage")).toBe(true);
-    expect(store.hasFeature("sso")).toBe(true);
 
     store.session = {
-      ...store.session,
+      ...rootSession,
       capabilities: ["users.manage", "users.view"],
-      features: ["rbac"],
     };
     expect(store.can("sso.manage")).toBe(false);
     expect(store.can("users.manage")).toBe(true);
+  });
+
+  it("counts every feature on until the session lists them", () => {
+    const store = useAuthStore();
+    store.session = { ...rootSession };
+    expect(store.hasFeature("sso")).toBe(true);
+
+    store.session = { ...rootSession, features: ["rbac"] };
     expect(store.hasFeature("sso")).toBe(false);
     expect(store.hasFeature("rbac")).toBe(true);
   });
@@ -242,13 +271,11 @@ describe("auth store features", () => {
     vi.mocked(authApi.fetchSession).mockResolvedValueOnce({
       ...browserSessionInfo(),
       features: ["sso"],
-      maxUsers: 5,
     });
     const store = useAuthStore();
     await store.fetchSession();
     expect(store.session?.features).toEqual(["sso"]);
     expect(store.hasFeature("rbac.roles")).toBe(false);
-    expect(store.session?.maxUsers).toBe(5);
   });
 });
 
@@ -346,7 +373,6 @@ describe("auth store and the query cache", () => {
     await end(store);
     expect(store.session).toBeNull();
     expect(cached()).toEqual([]);
-    vi.unstubAllGlobals();
   });
 
   it.each([
@@ -472,5 +498,42 @@ describe("auth store and the query cache", () => {
     vi.mocked(authApi.logout).mockResolvedValueOnce();
     await store.logout();
     expect(controller.data.value).toEqual({ password: true });
+  });
+});
+
+describe("auth store launch and storage", () => {
+  it("signs in with a launch passcode even when the session read fails", async () => {
+    vi.mocked(authApi.launch).mockResolvedValueOnce(browserSession());
+    vi.mocked(authApi.fetchSession).mockRejectedValueOnce(new Error("down"));
+    const store = useAuthStore();
+
+    await expect(
+      store.completeLaunch("root@dopbase.com", "123456"),
+    ).resolves.toBeUndefined();
+    expect(store.isAuthenticated).toBe(true);
+  });
+
+  it("stores no CSRF token when a launch sends an empty one", async () => {
+    vi.mocked(authApi.launch).mockResolvedValueOnce(
+      browserSession({ csrfToken: "" }),
+    );
+    vi.mocked(authApi.fetchSession).mockRejectedValueOnce(new Error("down"));
+    const store = useAuthStore();
+
+    await store.completeLaunch("root@dopbase.com", "123456");
+
+    expect(store.csrfToken).toBeNull();
+  });
+
+  it("starts without a CSRF token when session storage is blocked", () => {
+    // A stub that missed would read this token back instead of null.
+    sessionStorage.setItem("dopbase.csrf", "csrf_1");
+    vi.stubGlobal("sessionStorage", {
+      getItem: () => {
+        throw new Error("blocked");
+      },
+    });
+
+    expect(useAuthStore().csrfToken).toBeNull();
   });
 });

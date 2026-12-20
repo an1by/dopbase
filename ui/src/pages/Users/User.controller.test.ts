@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { freshPinia } from "~/tests/pinia";
 import { nextTick } from "vue";
 import { useUserController } from "./User.controller";
@@ -12,6 +12,7 @@ import * as auditApi from "~/services/audit.api";
 import * as projectsApi from "~/services/projects.api";
 import * as environmentsApi from "~/services/environments.api";
 import { ApiError } from "~/services/http.client";
+import { formatDate, formatDateTime } from "~/utils/format";
 import { mountController } from "~/tests/mount-controller";
 import { useAuthStore } from "~/stores/auth.store";
 import {
@@ -116,15 +117,8 @@ async function open(
 
 describe("useUserController", () => {
   describe("loading", () => {
-    it("loads the account, its access, roles and sign-in methods", async () => {
-      vi.mocked(authApi.fetchAuthMethods).mockResolvedValue({
-        password: true,
-        passwordForm: true,
-        sso: { name: "Okta" },
-        cliBrowser: true,
-      });
-      const c = await open();
-
+    it("asks for the account and its access by the id in the address", async () => {
+      await open();
       expect(usersApi.fetchUser).toHaveBeenCalledWith(
         "usr_maya",
         expect.any(AbortSignal),
@@ -133,10 +127,33 @@ describe("useUserController", () => {
         "usr_maya",
         expect.any(AbortSignal),
       );
-      expect(c.user.value).toStrictEqual(maya);
+    });
+
+    it("finds the account's role in the role list", async () => {
+      const c = await open();
       expect(c.role.value).toStrictEqual(memberRole);
+    });
+
+    it("knows when single sign-on is on", async () => {
+      vi.mocked(authApi.fetchAuthMethods).mockResolvedValue({
+        password: true,
+        passwordForm: true,
+        sso: { name: "Okta" },
+        cliBrowser: true,
+      });
+      const c = await open();
       expect(c.ssoEnabled.value).toBe(true);
-      expect(c.created.value).not.toBe("");
+    });
+
+    it("dates the account from when it was created", async () => {
+      vi.mocked(usersApi.fetchUser).mockResolvedValue(
+        userFixture({
+          createdAt: "2026-03-14T12:00:00Z",
+          updatedAt: "2026-10-01T12:00:00Z",
+        }),
+      );
+      const c = await open();
+      expect(c.created.value).toBe(formatDate("2026-03-14T12:00:00Z"));
     });
 
     it("sends an AI agent's old link to its own page", async () => {
@@ -215,6 +232,44 @@ describe("useUserController", () => {
     });
   });
 
+  describe("before an account loads", () => {
+    it("shows nothing while the account is still loading", async () => {
+      vi.mocked(usersApi.fetchUser).mockReturnValue(new Promise(() => {}));
+      const c = await open();
+
+      expect(c.user.value).toBeNull();
+      expect(c.role.value).toBeNull();
+      expect(c.subtitle.value).toBe("");
+      expect(c.accessSummary.value).toBe("");
+      expect(c.principal.value.label).toBe("");
+      expect(c.created.value).toBe("");
+    });
+
+    it("stays put when an AI agent resolves after the page moved on", async () => {
+      vi.mocked(usersApi.fetchUser).mockImplementation(async (id) => {
+        if (id === "usr_bot")
+          throw new ApiError(404, { USER_NOT_FOUND: "No account." });
+        return maya;
+      });
+      let finishAgent!: () => void;
+      vi.mocked(agentsApi.fetchAgent).mockImplementation(
+        () =>
+          new Promise((resolve) => (finishAgent = () => resolve(reviewBot))),
+      );
+      route.params = { userId: "usr_bot" };
+      const c = await open();
+      await settle();
+
+      route.params = { userId: "usr_maya" };
+      await settle();
+      finishAgent();
+      await settle();
+
+      expect(replace).not.toHaveBeenCalled();
+      expect(c.user.value?.id).toBe("usr_maya");
+    });
+  });
+
   describe("with a people limit", () => {
     /** A disabled person, with `active` other people holding spots. */
     async function openDisabled(active: number) {
@@ -261,7 +316,7 @@ describe("useUserController", () => {
       expect(c.subtitle.value).toBe("Member · password · last sign-in 3h ago");
     });
 
-    it("names single sign-on and accounts not set up yet", async () => {
+    it("names single sign-on, and the fixed role when the account names none", async () => {
       vi.mocked(usersApi.fetchUser).mockResolvedValue(
         userFixture({
           hasPassword: false,
@@ -269,14 +324,16 @@ describe("useUserController", () => {
           roleName: undefined,
         }),
       );
-      const sso = await open();
-      expect(sso.subtitle.value).toBe("member · sso · never signed in");
+      const c = await open();
+      expect(c.subtitle.value).toBe("member · sso · never signed in");
+    });
 
+    it("says an account with no way to sign in is not set up yet", async () => {
       vi.mocked(usersApi.fetchUser).mockResolvedValue(
         userFixture({ hasPassword: false }),
       );
-      await sso.load();
-      expect(sso.subtitle.value).toBe("Member · not set up · never signed in");
+      const c = await open();
+      expect(c.subtitle.value).toBe("Member · not set up · never signed in");
     });
   });
 
@@ -299,15 +356,12 @@ describe("useUserController", () => {
 
     it("links every tab to this account", async () => {
       const c = await open();
-      expect(c.tabs.value.map((tab) => [tab.label, tab.to])).toEqual([
-        ["Overview", { name: "user", params: { userId: "usr_maya" } }],
-        ["Access", { name: "user-access", params: { userId: "usr_maya" } }],
-        ["Groups", { name: "user-groups", params: { userId: "usr_maya" } }],
-        ["Tokens", { name: "user-tokens", params: { userId: "usr_maya" } }],
-        [
-          "Danger zone",
-          { name: "user-danger", params: { userId: "usr_maya" } },
-        ],
+      expect(c.tabs.value.map((tab) => [tab.key, tab.to])).toEqual([
+        ["overview", { name: "user", params: { userId: "usr_maya" } }],
+        ["access", { name: "user-access", params: { userId: "usr_maya" } }],
+        ["groups", { name: "user-groups", params: { userId: "usr_maya" } }],
+        ["tokens", { name: "user-tokens", params: { userId: "usr_maya" } }],
+        ["danger", { name: "user-danger", params: { userId: "usr_maya" } }],
       ]);
     });
 
@@ -383,6 +437,39 @@ describe("useUserController", () => {
       });
     });
 
+    it("clears the reload error once their access reloads", async () => {
+      const c = await open();
+      vi.mocked(accessApi.fetchUserAccess).mockRejectedValueOnce(new Error(""));
+      await c.reloadAccess();
+      await c.reloadAccess();
+      expect(c.loadError.value).toBeNull();
+    });
+
+    it("clears the reload error when trying again works", async () => {
+      const c = await open();
+      vi.mocked(accessApi.fetchUserAccess).mockRejectedValueOnce(new Error(""));
+      await c.reloadAccess();
+      await c.load();
+      expect(c.loadError.value).toBeNull();
+    });
+
+    it("keeps the reload error when trying again fails too", async () => {
+      const c = await open();
+      vi.mocked(accessApi.fetchUserAccess).mockRejectedValue(new Error(""));
+      await c.reloadAccess();
+      await c.load();
+      expect(c.loadError.value).toBe("Could not reload their access.");
+    });
+
+    it("doesn't carry a reload error to the next account", async () => {
+      const c = await open();
+      vi.mocked(accessApi.fetchUserAccess).mockRejectedValueOnce(new Error(""));
+      await c.reloadAccess();
+      route.params = { userId: "usr_sam" };
+      await settle();
+      expect(c.loadError.value).toBeNull();
+    });
+
     it("says so when their access can't reload", async () => {
       const c = await open();
       vi.mocked(accessApi.fetchUserAccess).mockRejectedValue(new Error(""));
@@ -436,11 +523,11 @@ describe("useUserController", () => {
       expect(accessApi.fetchGroups).not.toHaveBeenCalled();
     });
 
-    it("offers nothing when the group list fails", async () => {
+    it("says so when the group list can't load", async () => {
       route.name = "user-groups";
       vi.mocked(accessApi.fetchGroups).mockRejectedValue(new Error("down"));
       const c = await open();
-      expect(c.joinable.value).toEqual([]);
+      expect(c.groupsError.value).toBe("Could not load groups.");
     });
 
     it("adds them to a group and shows their new access", async () => {
@@ -471,19 +558,40 @@ describe("useUserController", () => {
       expect(accessApi.fetchUserAccess).toHaveBeenCalledTimes(2);
     });
 
-    it("shows why a group change failed", async () => {
+    it("shows the server's reason when joining a group fails", async () => {
       const c = await open();
       vi.mocked(accessApi.addGroupMember).mockRejectedValue(
         new ApiError(409, { ALREADY_MEMBER: "They're already in that group." }),
       );
       await c.joinGroup("grp_backend");
       expect(c.groupsError.value).toBe("They're already in that group.");
+    });
 
+    it("says leaving a group failed when the failure gives no reason", async () => {
+      const c = await open();
       vi.mocked(accessApi.removeGroupMember).mockRejectedValue("boom");
       await c.leaveGroup("grp_backend");
       expect(c.groupsError.value).toBe(
         "Could not take them out of that group.",
       );
+    });
+
+    it("says nothing when joining is cancelled at reauthentication", async () => {
+      const c = await open();
+      vi.mocked(accessApi.addGroupMember).mockRejectedValue(
+        new DOMException("Cancelled.", "AbortError"),
+      );
+      await c.joinGroup("grp_backend");
+      expect(c.groupsError.value).toBeNull();
+    });
+
+    it("says nothing when leaving is cancelled at reauthentication", async () => {
+      const c = await open();
+      vi.mocked(accessApi.removeGroupMember).mockRejectedValue(
+        new DOMException("Cancelled.", "AbortError"),
+      );
+      await c.leaveGroup("grp_backend");
+      expect(c.groupsError.value).toBeNull();
     });
   });
 
@@ -545,17 +653,43 @@ describe("useUserController", () => {
       expect(rolesApi.fetchRoles).not.toHaveBeenCalled();
     });
 
-    it("lists root's last five events for whoever reads the whole audit log", async () => {
-      const c = await openRoot();
+    it("asks for root's last five events", async () => {
+      await openRoot();
       expect(auditApi.listAuditEvents).toHaveBeenCalledWith(
         { actor: "usr_root", limit: 5 },
         expect.any(AbortSignal),
       );
+    });
+
+    it("shows root's activity to whoever reads the whole audit log", async () => {
+      const c = await openRoot();
       expect(c.canSeeActivity.value).toBe(true);
-      expect(c.activity.value?.map((row) => row.event.action)).toEqual([
-        "login.succeeded",
+    });
+
+    it("dates each event relative to now and in full", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-04T12:12:00Z"));
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const c = await openRoot();
+      expect(
+        c.activity.value?.map(({ event, when, at }) => ({
+          action: event.action,
+          when,
+          at,
+        })),
+      ).toEqual([
+        {
+          action: "login.succeeded",
+          when: "3h ago",
+          at: formatDateTime("2026-11-04T09:12:00Z"),
+        },
       ]);
-      expect(c.activity.value?.[0]?.when).not.toBe("");
+    });
+
+    it("links to root's events in the audit log", async () => {
+      const c = await openRoot();
       expect(c.auditLink.value).toEqual({
         name: "audit",
         query: { actor: "usr_root" },
@@ -643,8 +777,15 @@ describe("useUserController", () => {
         lastSignInAt: "2026-11-04T09:12:00Z",
       });
       route.params = { userId: "usr_root" };
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-04T12:12:00Z"));
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
       const c = await open();
-      expect(c.lastSignIn.value).toContain(" · ");
+      expect(c.lastSignIn.value).toBe(
+        `3h ago · ${formatDateTime("2026-11-04T09:12:00Z")}`,
+      );
     });
   });
 
@@ -682,6 +823,11 @@ describe("useUserController", () => {
     });
 
     it("describes each token's scope, state, expiry and last use", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-28T12:00:00Z"));
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
       route.name = "user-tokens";
       vi.mocked(tokensApi.listPersonalTokens).mockResolvedValue([
         tokenFixture({ id: "pat_all", userId: "usr_maya", expiresAt: null }),
@@ -690,7 +836,7 @@ describe("useUserController", () => {
           userId: "usr_maya",
           scopeType: "project",
           scopeLabel: "payments",
-          lastUsedAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+          lastUsedAt: "2026-11-28T11:55:00Z",
         }),
         tokenFixture({
           id: "pat_old",
@@ -700,7 +846,7 @@ describe("useUserController", () => {
         tokenFixture({
           id: "pat_late",
           userId: "usr_maya",
-          expiresAt: "2026-01-01T00:00:00Z",
+          expiresAt: "2026-11-28T11:59:00Z",
         }),
       ]);
       const c = await open();
@@ -725,11 +871,23 @@ describe("useUserController", () => {
           id: "pat_pay",
           scope: "payments",
           state: "active",
-          expires: expect.not.stringMatching(/^Never$/),
+          expires: formatDate("2099-01-01T00:00:00Z"),
           lastUsed: "5m ago",
         },
-        expect.objectContaining({ id: "pat_old", state: "revoked" }),
-        expect.objectContaining({ id: "pat_late", state: "expired" }),
+        {
+          id: "pat_old",
+          scope: "All projects they reach",
+          state: "revoked",
+          expires: formatDate("2099-01-01T00:00:00Z"),
+          lastUsed: "Never",
+        },
+        {
+          id: "pat_late",
+          scope: "All projects they reach",
+          state: "expired",
+          expires: formatDate("2026-11-28T11:59:00Z"),
+          lastUsed: "Never",
+        },
       ]);
     });
 
@@ -765,6 +923,16 @@ describe("useUserController", () => {
       const c = await open();
       await c.revokeToken(tokenFixture());
       expect(c.tokensError.value).toBe("That token is already revoked.");
+    });
+
+    it("leaves revoking quietly when the reauthentication is cancelled", async () => {
+      route.name = "user-tokens";
+      vi.mocked(tokensApi.revokePersonalToken).mockRejectedValue(
+        new DOMException("Cancelled.", "AbortError"),
+      );
+      const c = await open();
+      await c.revokeToken(tokenFixture());
+      expect(c.tokensError.value).toBeNull();
     });
 
     it("shows an empty list with a reason when tokens can't load", async () => {

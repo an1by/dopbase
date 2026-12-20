@@ -79,30 +79,52 @@ async function approveWithClock() {
 }
 
 describe("code helpers", () => {
-  it("reads a code however it was typed", () => {
-    expect(normalizeCode("wdjb-mjht")).toBe("WDJBMJHT");
-    expect(normalizeCode(" WDJB MJHT ")).toBe("WDJBMJHT");
+  it.each([
+    ["wdjb-mjht", "WDJBMJHT"],
+    [" WDJB MJHT ", "WDJBMJHT"],
     // Vowels and digits are not in the alphabet.
-    expect(normalizeCode("AEIO-1234")).toBe("");
-    expect(normalizeCode(undefined)).toBe("");
+    ["AEIO-1234", ""],
+    ["WDJB-MJHT-X", "WDJBMJHT"],
+    [undefined, ""],
+  ])("reads %j as %j", (typed, code) => {
+    expect(normalizeCode(typed)).toBe(code);
+  });
+
+  it("puts a dash between the two halves of a code", () => {
     expect(displayCode("WDJBMJHT")).toBe("WDJB-MJHT");
   });
 });
 
 describe("useCliApproveController", () => {
-  it("uses the browser's session and says who is signed in", async () => {
+  it("checks the session before showing anything", () => {
     query.value = { code: "wdjb-mjht" };
     vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
     const { controller: c } = mountController(useCliApproveController);
     expect(c.step.value).toBe("checking");
+  });
+
+  it("uses the session this browser already has", async () => {
+    query.value = { code: "wdjb-mjht" };
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
+    mountController(useCliApproveController);
     await settle();
     // The tab came from the terminal, so its CSRF token comes from here.
     expect(useAuthStore().csrfToken).toBe("csrf_tab");
-    expect(authApi.inspectCliLogin).toHaveBeenCalledWith("WDJBMJHT");
     expect(authApi.logout).not.toHaveBeenCalled();
+  });
+
+  it("looks up the code from the link, however it was typed", async () => {
+    query.value = { code: "wdjb-mjht" };
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
+    expect(authApi.inspectCliLogin).toHaveBeenCalledWith("WDJBMJHT");
     expect(c.step.value).toBe("review");
-    expect(c.request.value).toEqual(pending);
-    expect(c.isConfirmation.value).toBe(false);
+  });
+
+  it("says who is signed in, with their role", async () => {
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
     expect(c.account.value).toEqual({
       email: "dev@dopbase.com",
       role: "Administrator",
@@ -110,15 +132,37 @@ describe("useCliApproveController", () => {
     });
   });
 
-  it("asks for the whole code and explains a wrong one", async () => {
+  it.each([
+    ["login", false],
+    ["reauth", true],
+  ] as const)(
+    "marks a %s request as a confirmation: %s",
+    async (purpose, confirmation) => {
+      query.value = { code: "WDJB-MJHT" };
+      vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce({
+        ...pending,
+        purpose,
+      });
+      const { controller: c } = mountController(useCliApproveController);
+      await settle();
+      expect(c.isConfirmation.value).toBe(confirmation);
+    },
+  );
+
+  it("asks for all 8 characters before looking a code up", async () => {
     const { controller: c } = mountController(useCliApproveController);
     await settle();
-    expect(c.step.value).toBe("enter");
     c.code.value = "WDJB";
     await c.lookUp();
-    expect(c.codeError.value).toContain("all 8 characters");
+    expect(c.codeError.value).toBe(
+      "Enter all 8 characters shown in your terminal.",
+    );
     expect(authApi.inspectCliLogin).not.toHaveBeenCalled();
+  });
 
+  it("says when a typed code is wrong or expired", async () => {
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
     c.code.value = "BCDFGHJK";
     vi.mocked(authApi.inspectCliLogin).mockRejectedValueOnce(
       new ApiError(404, { DEVICE_CODE_INVALID: "invalid" }),
@@ -126,7 +170,12 @@ describe("useCliApproveController", () => {
     await c.lookUp();
     expect(c.step.value).toBe("enter");
     expect(c.codeError.value).toContain("wrong or has expired");
+  });
 
+  it("says to wait after too many wrong codes", async () => {
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
+    c.code.value = "BCDFGHJK";
     vi.mocked(authApi.inspectCliLogin).mockRejectedValueOnce(
       new ApiError(429, { RATE_LIMITED: "slow down" }),
     );
@@ -266,33 +315,44 @@ describe("useCliApproveController", () => {
     expect(c.deciding.value).toBeNull();
   });
 
-  it("denies the reviewed request and can start over", async () => {
+  it("denies the reviewed request and keeps the tab open", async () => {
     query.value = { code: "WDJB-MJHT" };
-    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce({
-      ...pending,
-      purpose: "reauth",
-    });
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
     vi.mocked(authApi.denyCliLogin).mockResolvedValueOnce();
     const { controller: c } = mountController(useCliApproveController);
     await settle();
-    expect(c.isConfirmation.value).toBe(true);
     await c.deny();
     expect(authApi.denyCliLogin).toHaveBeenCalledWith("WDJBMJHT");
     expect(c.step.value).toBe("denied");
     expect(c.closingIn.value).toBeNull();
-    c.startOver();
-    expect(c.step.value).toBe("enter");
-    expect(c.code.value).toBe("");
-    expect(c.request.value).toBeNull();
   });
 
-  it("goes back to the dashboard without deciding anything", async () => {
+  it("closes the tab on request without deciding anything", async () => {
+    const close = vi.spyOn(window, "close").mockImplementation(() => {});
+    onTestFinished(() => close.mockRestore());
     const { controller: c } = mountController(useCliApproveController);
     await settle();
-    await c.goBack();
-    expect(routerPush).toHaveBeenCalledWith({ path: "/" });
+    c.closeTab();
+    expect(close).toHaveBeenCalledOnce();
     expect(authApi.denyCliLogin).not.toHaveBeenCalled();
     expect(authApi.logout).not.toHaveBeenCalled();
+  });
+
+  it("forgets a tab the browser kept open once a code is looked up", async () => {
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
+    vi.useFakeTimers();
+    const close = vi.spyOn(window, "close").mockImplementation(() => {});
+    onTestFinished(() => close.mockRestore());
+    c.closeTab();
+    vi.advanceTimersByTime(300);
+    expect(c.closeBlocked.value).toBe(true);
+
+    c.code.value = "WDJBMJHT";
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
+    await c.lookUp();
+
+    expect(c.closeBlocked.value).toBe(false);
   });
 
   it("keeps the review open when the code expired meanwhile", async () => {
@@ -324,39 +384,35 @@ describe("useCliApproveController", () => {
     expect(c.closeBlocked.value).toBe(true);
   });
 
-  it("stops the countdown when asked, starting over, or leaving", async () => {
-    const kept = await approveWithClock();
-    kept.controller.keepOpen();
-    expect(kept.controller.closingIn.value).toBeNull();
+  it("keeps the tab open when asked", async () => {
+    const { controller: c, close } = await approveWithClock();
+    c.keepOpen();
+    expect(c.closingIn.value).toBeNull();
     vi.advanceTimersByTime(10_000);
-    expect(kept.close).not.toHaveBeenCalled();
-    expect(kept.controller.closeBlocked.value).toBe(false);
-    vi.useRealTimers();
-
-    const restarted = await approveWithClock();
-    restarted.controller.startOver();
-    vi.advanceTimersByTime(10_000);
-    expect(restarted.close).not.toHaveBeenCalled();
-    vi.useRealTimers();
-
-    const left = await approveWithClock();
-    left.unmount();
-    vi.advanceTimersByTime(10_000);
-    expect(left.close).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(c.closeBlocked.value).toBe(false);
   });
 
-  it("names the client and how long the session lasts", async () => {
+  it("stops the countdown when starting over", async () => {
+    const { controller: c, close } = await approveWithClock();
+    c.startOver();
+    vi.advanceTimersByTime(10_000);
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("stops the countdown when the page is left", async () => {
+    const { unmount, close } = await approveWithClock();
+    unmount();
+    vi.advanceTimersByTime(10_000);
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("names the machine after the request's host name", async () => {
     query.value = { code: "WDJB-MJHT" };
-    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce({
-      ...pending,
-      client: "dopbase 0.2.0 on macOS",
-      sessionDays: 30,
-    });
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
     const { controller } = mountController(useCliApproveController);
     await settle();
-    expect(controller.request.value?.client).toBe("dopbase 0.2.0 on macOS");
     expect(controller.machine.value).toBe("dev-box");
-    expect(controller.sessionDays.value).toBe(30);
   });
 
   it("assumes the usual session length when an older server doesn't say", async () => {
@@ -365,6 +421,26 @@ describe("useCliApproveController", () => {
     const { controller } = mountController(useCliApproveController);
     await settle();
     expect(controller.sessionDays.value).toBe(DEFAULT_SESSION_DAYS);
+  });
+
+  it("defaults reauthIntervalMinutes to 10 when the server omits it", async () => {
+    query.value = { code: "WDJB-MJHT" };
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
+    const { controller } = mountController(useCliApproveController);
+    await settle();
+    expect(controller.reauthIntervalMinutes.value).toBe(10);
+  });
+
+  it("uses reauthIntervalMinutes from the inspected request", async () => {
+    query.value = { code: "WDJB-MJHT" };
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce({
+      ...pending,
+      purpose: "reauth",
+      reauthIntervalMinutes: 120,
+    });
+    const { controller } = mountController(useCliApproveController);
+    await settle();
+    expect(controller.reauthIntervalMinutes.value).toBe(120);
   });
 
   it("counts down to expiry and stops offering approval at zero", async () => {
@@ -392,7 +468,7 @@ describe("useCliApproveController", () => {
     expect(controller.expiresIn.value).toBe("10:00");
   });
 
-  it("starting over clears the countdown", async () => {
+  it("starting over clears the code, the request and the countdown", async () => {
     query.value = { code: "WDJB-MJHT" };
     vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
     const { controller } = mountController(useCliApproveController);
@@ -401,6 +477,8 @@ describe("useCliApproveController", () => {
     controller.startOver();
     expect(controller.secondsLeft.value).toBeNull();
     expect(controller.step.value).toBe("enter");
+    expect(controller.code.value).toBe("");
+    expect(controller.request.value).toBeNull();
   });
 });
 
@@ -409,5 +487,113 @@ describe("formatCountdown", () => {
     expect(formatCountdown(272)).toBe("4:32");
     expect(formatCountdown(5)).toBe("0:05");
     expect(formatCountdown(-3)).toBe("0:00");
+  });
+});
+
+describe("useCliApproveController failure paths", () => {
+  it("says the server can't be reached when the session check fails oddly", async () => {
+    vi.mocked(authApi.fetchSession).mockRejectedValueOnce(new Error("offline"));
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
+    expect(c.step.value).toBe("enter");
+    expect(c.codeError.value).toContain("Could not reach the server");
+  });
+
+  it.each([
+    ["a network error", new Error("x")],
+    ["an unknown server error", new ApiError(500, { INTERNAL_ERROR: "broke" })],
+  ])(
+    "falls back to a plain message when a look-up fails with %s",
+    async (_, failure) => {
+      const { controller: c } = mountController(useCliApproveController);
+      await settle();
+      c.code.value = "BCDFGHJK";
+      vi.mocked(authApi.inspectCliLogin).mockRejectedValueOnce(failure);
+      await c.lookUp();
+      expect(c.codeError.value).toBe("Could not look up this code.");
+    },
+  );
+
+  it("shows no countdown when the request's dates can't be read", async () => {
+    query.value = { code: "WDJB-MJHT" };
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce({
+      ...pending,
+      createdAt: "not a date",
+    });
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
+    expect(c.step.value).toBe("review");
+    expect(c.expiresIn.value).toBe("");
+  });
+
+  it("falls back to a plain message when a denial fails", async () => {
+    query.value = { code: "WDJB-MJHT" };
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
+    vi.mocked(authApi.denyCliLogin).mockRejectedValueOnce(new Error("x"));
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
+    await c.deny();
+    expect(c.formError.value).toBe("Could not deny it.");
+  });
+
+  it("expires a request that sits on screen past its lifetime", async () => {
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
+    vi.useFakeTimers();
+    c.code.value = "BCDFGHJK";
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce({
+      ...pending,
+      purpose: "reauth",
+    });
+    await c.lookUp();
+    expect(c.step.value).toBe("review");
+    expect(c.isConfirmation.value).toBe(true);
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000 + 1000);
+    expect(c.step.value).toBe("expired");
+    expect(c.secondsLeft.value).toBe(0);
+  });
+});
+
+describe("useCliApproveController edges", () => {
+  it("names no machine or account while signed out", async () => {
+    vi.mocked(authApi.fetchSession).mockRejectedValueOnce(
+      new ApiError(401, { AUTHENTICATION_REQUIRED: "sign in" }),
+    );
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
+    expect(c.account.value).toBeNull();
+    expect(c.machine.value).toBeNull();
+  });
+
+  it("leaves the code screen alone when an older request runs out", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    vi.setSystemTime(new Date("2026-10-24T10:09:57Z"));
+    query.value = { code: "WDJB-MJHT" };
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce(pending);
+    const { controller: c } = mountController(useCliApproveController);
+    await vi.waitFor(() => expect(c.step.value).toBe("review"));
+    vi.mocked(authApi.inspectCliLogin).mockRejectedValueOnce(new Error("x"));
+    await c.lookUp();
+    vi.advanceTimersByTime(3000);
+    expect(c.step.value).toBe("enter");
+  });
+
+  it("asks to confirm before a terminal can show secrets", async () => {
+    query.value = { code: "WDJB-MJHT" };
+    vi.mocked(authApi.inspectCliLogin).mockResolvedValueOnce({
+      ...pending,
+      purpose: "reauth",
+    });
+    vi.mocked(authApi.approveCliLogin).mockRejectedValueOnce(
+      new ApiError(403, { RECENT_AUTHENTICATION_REQUIRED: "confirm" }),
+    );
+    const { controller: c } = mountController(useCliApproveController);
+    await settle();
+    const reauth = useReauthentication();
+    const approving = c.approve();
+    await settle();
+    expect(reauth.reason.value).toContain("show secrets");
+    reauth.dismiss();
+    await approving;
   });
 });

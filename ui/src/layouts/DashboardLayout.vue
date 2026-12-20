@@ -18,7 +18,10 @@ const {
   roleName,
   sections,
   activePage,
+  pendingPage,
+  prefetch,
   showPersonalTokens,
+  cloudConsoleUrl,
   sessionExpired,
   loggingOut,
   navOpen,
@@ -49,11 +52,14 @@ const {
       <DashboardNav
         :sections="sections"
         :active-page="activePage"
+        :pending-page="pendingPage"
         :email="email"
         :role-name="roleName"
         :show-personal-tokens="showPersonalTokens"
+        :cloud-console-url="cloudConsoleUrl"
         :logging-out="loggingOut"
-        @logout="logout" />
+        @logout="logout"
+        @prefetch="prefetch" />
     </DbSheet>
 
     <!-- Wide screens: fixed sidebar -->
@@ -78,11 +84,14 @@ const {
       <DashboardNav
         :sections="sections"
         :active-page="activePage"
+        :pending-page="pendingPage"
         :email="email"
         :role-name="roleName"
         :show-personal-tokens="showPersonalTokens"
+        :cloud-console-url="cloudConsoleUrl"
         :logging-out="loggingOut"
-        @logout="logout" />
+        @logout="logout"
+        @prefetch="prefetch" />
     </aside>
 
     <main class="min-w-0 flex-1">

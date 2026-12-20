@@ -4,17 +4,19 @@ use axum::{
   extract::FromRequestParts,
   http::{HeaderMap, header, request::Parts},
 };
-use chrono::{Duration, Utc};
+use chrono::Utc;
 
 use crate::{
   constants::{
     errors::{AUTHORIZATION_DENIED, CSRF_REQUIRED_MESSAGE},
-    limits::RECENT_AUTHENTICATION_MINUTES,
     tokens::CSRF_TOKEN_PREFIX,
   },
   http::HttpError,
   models::{AuthIdentity, SessionKind},
-  services::{authx::Capability, token},
+  services::{
+    authx::{Access, Capability},
+    token,
+  },
   state::AppState,
 };
 
@@ -28,34 +30,58 @@ impl FromRequestParts<AppState> for AuthIdentity {
     let (raw_token, cookie_auth) = credential(&parts.headers).ok_or_else(|| {
       HttpError::unauthorized("AUTHENTICATION_REQUIRED", "Please log in to continue.")
     })?;
-    crate::services::credentials::resolve(state, &raw_token, cookie_auth).await
+    crate::services::credentials::resolve(state, raw_token, cookie_auth).await
   }
 }
 
-fn credential(headers: &HeaderMap) -> Option<(String, bool)> {
+/// The bearer or session token, borrowed from the request headers, and
+/// whether it came from the cookie.
+fn credential(headers: &HeaderMap) -> Option<(&str, bool)> {
   if let Some(value) = headers
     .get(header::AUTHORIZATION)
     .and_then(|value| value.to_str().ok())
     && let Some(value) = value.strip_prefix("Bearer ")
   {
-    return Some((value.to_owned(), false));
+    return Some((value, false));
   }
   let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
   cookies.split(';').map(str::trim).find_map(|cookie| {
     cookie
       .strip_prefix("dopbase_session=")
-      .map(|value| (value.to_owned(), true))
+      .map(|value| (value, true))
   })
 }
 
 /// Any person signed in with a session, whatever their role. Tokens are
 /// not people.
 pub fn require_person(identity: &AuthIdentity) -> Result<(&str, &str), HttpError> {
+  require_session(identity).map(|session| (session.admin_id, session.email))
+}
+
+/// What a session-bound action needs from a signed-in person.
+pub struct PersonSession<'a> {
+  pub admin_id: &'a str,
+  pub email: &'a str,
+  pub session_id: &'a str,
+  pub access: &'a Access,
+}
+
+/// [`require_person`], for actions that also touch the session itself.
+pub fn require_session(identity: &AuthIdentity) -> Result<PersonSession<'_>, HttpError> {
   match identity {
     AuthIdentity::Admin {
-      admin_id, email, ..
-    } => Ok((admin_id, email)),
-    _ => Err(HttpError::forbidden(
+      admin_id,
+      email,
+      session_id,
+      access,
+      ..
+    } => Ok(PersonSession {
+      admin_id,
+      email,
+      session_id,
+      access,
+    }),
+    AuthIdentity::Runner { .. } | AuthIdentity::Token { .. } => Err(HttpError::forbidden(
       AUTHORIZATION_DENIED,
       "This operation requires a signed-in account.",
     )),
@@ -169,8 +195,9 @@ pub fn require_mutation(
     let expected = csrf_hash
       .as_ref()
       .ok_or_else(|| HttpError::forbidden(AUTHORIZATION_DENIED, CSRF_REQUIRED_MESSAGE))?;
+    let expected = expected.as_bytes();
     let tab = token::tab_csrf(CSRF_TOKEN_PREFIX, expected);
-    if token::hash(provided) != *expected && !token::constant_time_eq(provided, &tab) {
+    if token::hash(provided) != expected && !token::constant_time_eq(provided, &tab) {
       return Err(HttpError::forbidden(
         AUTHORIZATION_DENIED,
         CSRF_REQUIRED_MESSAGE,
@@ -180,13 +207,17 @@ pub fn require_mutation(
   Ok(())
 }
 
-pub fn require_recent_browser_auth(identity: &AuthIdentity) -> Result<(), HttpError> {
-  if let AuthIdentity::Admin {
-    kind: SessionKind::Browser,
-    recent_auth_at,
-    ..
-  } = identity
-    && Utc::now() - *recent_auth_at > Duration::minutes(RECENT_AUTHENTICATION_MINUTES)
+pub fn require_recent_browser_auth(
+  state: &AppState,
+  identity: &AuthIdentity,
+) -> Result<(), HttpError> {
+  if let Some(window) = state.config.reauth_interval()
+    && let AuthIdentity::Admin {
+      kind: SessionKind::Browser,
+      recent_auth_at,
+      ..
+    } = identity
+    && Utc::now() - *recent_auth_at > window
   {
     return Err(HttpError::forbidden(
       "RECENT_AUTHENTICATION_REQUIRED",
@@ -200,9 +231,13 @@ pub fn require_recent_browser_auth(identity: &AuthIdentity) -> Result<(), HttpEr
 /// that hand out or replace everything (the master key, a restore), a
 /// stolen CLI token must not be enough: the CLI confirms its session first,
 /// which sets the same time the browser's confirmation does.
-pub fn require_recent_auth(identity: &AuthIdentity) -> Result<(), HttpError> {
-  if let AuthIdentity::Admin { recent_auth_at, .. } = identity
-    && Utc::now() - *recent_auth_at > Duration::minutes(RECENT_AUTHENTICATION_MINUTES)
+pub fn require_recent_auth(
+  state: &AppState,
+  identity: &AuthIdentity,
+) -> Result<(), HttpError> {
+  if let Some(window) = state.config.reauth_interval()
+    && let AuthIdentity::Admin { recent_auth_at, .. } = identity
+    && Utc::now() - *recent_auth_at > window
   {
     return Err(HttpError::forbidden(
       "RECENT_AUTHENTICATION_REQUIRED",

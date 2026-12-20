@@ -176,3 +176,154 @@ async fn agent_metadata_requests_skip_the_human_session_preflight() {
   assert_eq!(success(&result)[0]["name"], "fixture");
   assert_eq!(*requests.lock().unwrap(), ["projects"]);
 }
+
+// Production review, must fix 6: `project delete 'app#old'` sent
+// `/projects/app#old`, and the server deleted the project `app`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_with_url_syntax_reaches_no_other_project() {
+  let fixture = Fixture::new().await;
+  fixture.json(&["project", "create", "app"]).await;
+  for name in ["app#old", "app?force=1", "app/environments"] {
+    let result = fixture.run(&["project", "delete", name, "--yes"]).await;
+    failure(&result, "PROJECT_NOT_FOUND");
+  }
+  let listed = fixture.json(&["project", "list"]).await;
+  assert_eq!(listed[0]["name"], "app", "{listed}");
+}
+
+/// A server whose session route answers `status`, for the credential check
+/// every person's command makes first.
+async fn session_answers(status: axum::http::StatusCode) -> (String, tokio::task::JoinHandle<()>) {
+  use super::support::serve;
+  use axum::{Json, Router, routing::get};
+  let router = Router::new().route(
+    "/api/v1/auth/session",
+    get(move || async move {
+      (
+        status,
+        Json(serde_json::json!({"error":{"SERVER_FAILED":"The server failed."}})),
+      )
+    }),
+  );
+  serve(router).await
+}
+
+// Production review, must fix 7: any failed session check meant "not
+// signed in", so an outage read as a bad credential or a password prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_server_is_reported_as_that_and_not_as_a_bad_credential() {
+  use super::support::{command, output};
+  use axum::http::StatusCode;
+  let directory = tempfile::TempDir::new().unwrap();
+  let run = |url: String| {
+    let mut cmd = command(directory.path());
+    cmd
+      .env("DOPBASE_TOKEN", "dbc_fixture_session")
+      .args(["--server", &url, "project", "list"]);
+    output(cmd, None)
+  };
+
+  let (url, server) = session_answers(StatusCode::INTERNAL_SERVER_ERROR).await;
+  let result = run(url).await;
+  server.abort();
+  failure(&result, "SERVER_FAILED: The server failed.");
+  assert!(!String::from_utf8_lossy(&result.stderr).contains("the token in DOPBASE_TOKEN"));
+
+  let result = run("http://127.0.0.1:1".into()).await;
+  failure(
+    &result,
+    "Could not connect to Dopbase at http://127.0.0.1:1",
+  );
+  assert!(!String::from_utf8_lossy(&result.stderr).contains("the token in DOPBASE_TOKEN"));
+
+  // A credential the server refuses still reads as one, and an unknown
+  // token reads differently from one that can't act for a person.
+  for (status, expected) in [
+    (
+      StatusCode::UNAUTHORIZED,
+      "the token in DOPBASE_TOKEN is invalid, expired or revoked",
+    ),
+    (
+      StatusCode::FORBIDDEN,
+      "the token in DOPBASE_TOKEN can't run this command",
+    ),
+  ] {
+    let (url, server) = session_answers(status).await;
+    let result = run(url).await;
+    server.abort();
+    failure(&result, expected);
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_list_prints_a_row_per_project() {
+  use super::support::row;
+  let fixture = Fixture::new().await;
+  let billing = fixture.json(&["project", "create", "billing"]).await;
+  let search = fixture.json(&["project", "create", "search"]).await;
+  let listed = fixture.run(&["project", "list"]).await;
+  assert!(listed.status.success());
+  for project in [billing, search] {
+    let cells = row(&listed.stdout, project["id"].as_str().unwrap());
+    assert_eq!(cells[0], project["name"]);
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_show_prints_the_project_s_name_and_id() {
+  use super::support::field;
+  let fixture = Fixture::new().await;
+  let created = fixture.json(&["project", "create", "billing"]).await;
+  let shown = fixture.run(&["project", "show", "billing"]).await;
+  assert!(shown.status.success());
+  assert_eq!(field(&shown.stdout, "Name:"), "billing");
+  assert_eq!(field(&shown.stdout, "ID:"), created["id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_rename_reports_the_new_name_and_keeps_the_id() {
+  let fixture = Fixture::new().await;
+  let created = fixture.json(&["project", "create", "billing"]).await;
+  let id = created["id"].as_str().unwrap();
+  let renamed = fixture
+    .run(&["project", "rename", "billing", "payments"])
+    .await;
+  assert!(renamed.status.success());
+  let text = String::from_utf8_lossy(&renamed.stdout);
+  assert!(text.contains(&format!("payments ({id})")), "{text}");
+  assert_eq!(
+    fixture.json(&["project", "show", id]).await["name"],
+    "payments"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_delete_counts_what_it_removed() {
+  use super::support::field;
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  for key in ["FIRST", "SECOND"] {
+    fixture
+      .request(
+        Method::PUT,
+        &format!("/api/v1/environments/{id}/secrets/{key}"),
+        Some(serde_json::json!({"value":"private"})),
+      )
+      .await;
+  }
+  fixture
+    .json(&["token", "create", &id, "--name", "deploy"])
+    .await;
+  let deleted = fixture
+    .run(&["project", "delete", "fixture", "--yes"])
+    .await;
+  assert!(deleted.status.success());
+  for (label, count) in [
+    ("Projects:", "1"),
+    ("Environments:", "1"),
+    ("Secrets:", "2"),
+    ("Tokens:", "1"),
+  ] {
+    assert_eq!(field(&deleted.stdout, label), count, "{label}");
+  }
+}

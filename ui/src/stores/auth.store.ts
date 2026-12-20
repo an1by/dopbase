@@ -15,7 +15,7 @@ export interface AdminSession {
   adminId: string;
   email: string;
   sessionKind: SessionKind;
-  /** True when the password was confirmed within the last ten minutes. */
+  /** True while the last password or SSO confirmation is still within the server's window. */
   recentAuthentication: boolean;
   role: AccountRole;
   roleName?: string;
@@ -125,6 +125,22 @@ export const useAuthStore = defineStore("auth", () => {
     const features = session.value?.features;
     return features === undefined || features.includes(feature);
   }
+
+  /**
+   * Whether the server fills in `${KEY}` references. Unknown counts as off,
+   * so a server that doesn't list features gets no reference helpers.
+   */
+  const secretReferences = computed(
+    () => session.value?.features?.includes("secret_references") === true,
+  );
+
+  /**
+   * Whether the Secrets page offers the Editor view. Off unless the server
+   * lists it, like references.
+   */
+  const secretEditor = computed(
+    () => session.value?.features?.includes("secret_editor") === true,
+  );
 
   function setCsrf(token: string | null): void {
     csrfToken.value = token;
@@ -281,7 +297,7 @@ export const useAuthStore = defineStore("auth", () => {
     sessionExpired.value = false;
   }
 
-  /** Confirms the password, enabling reveal/export for ten minutes. */
+  /** Confirms the password, restarting the re-authentication interval. */
   async function reauthenticate(password: string): Promise<void> {
     await authApi.reauthenticate(password);
     if (session.value) {
@@ -313,6 +329,8 @@ export const useAuthStore = defineStore("auth", () => {
     isAdmin,
     can,
     hasFeature,
+    secretReferences,
+    secretEditor,
     setCsrf,
     loadBootstrapStatus,
     completeSso,

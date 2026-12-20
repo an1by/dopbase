@@ -95,10 +95,19 @@ describe("useActivityPanelController", () => {
         expect.any(AbortSignal),
       ),
     );
+  });
+
+  it("links to the audit log with the same filters", () => {
+    const c = panel();
+
+    c.action.value = "secret.updated";
+    c.actor.value = " lead@dopbase.com ";
+
     expect(c.auditLink.value).toEqual({
       name: "audit",
       query: {
         projectId: "prj_pay",
+        environmentId: "env_prod",
         action: "secret.updated",
         actor: "lead@dopbase.com",
       },
@@ -172,5 +181,78 @@ describe("useActivityPanelController", () => {
     await vi.waitFor(() =>
       expect(c.loadError.value).toBe("Could not load the activity."),
     );
+  });
+  it("tries again with load", async () => {
+    const c = panel();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(1));
+
+    await c.load();
+
+    expect(auditApi.listAuditEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends no request without a project, not even on load", async () => {
+    const none = mountController(() =>
+      useActivityPanelController(ref(null), ref(null), ref([])),
+    ).controller;
+
+    await none.load();
+
+    expect(auditApi.listAuditEvents).not.toHaveBeenCalled();
+  });
+
+  it("links to the whole audit log without a project", () => {
+    const none = mountController(() =>
+      useActivityPanelController(ref(null), ref(null), ref([])),
+    ).controller;
+
+    expect(none.auditLink.value).toEqual({ name: "audit", query: {} });
+  });
+
+  it("keeps the rows shown when Load more fails", async () => {
+    vi.mocked(auditApi.listAuditEvents)
+      .mockResolvedValueOnce({ items: [event({})], nextCursor: "c2" })
+      .mockRejectedValueOnce(new Error("boom"));
+    const c = panel();
+    await vi.waitFor(() => expect(c.nextCursor.value).toBe("c2"));
+
+    await c.loadMore();
+
+    expect(c.loadError.value).toBe("boom");
+    expect(c.rows.value).toHaveLength(1);
+  });
+
+  async function describedAs(overrides: Partial<AuditEvent>) {
+    vi.mocked(auditApi.listAuditEvents).mockResolvedValue({
+      items: [event(overrides)],
+      nextCursor: null,
+    });
+    const c = panel();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(1));
+    return c.rows.value[0]!;
+  }
+
+  it("describes an event by its metadata first", async () => {
+    const row = await describedAs({ metadata: { email: "lead@dopbase.com" } });
+
+    expect(row.details).toBe("lead@dopbase.com");
+  });
+
+  it("describes an event by its resource when the metadata says nothing", async () => {
+    const row = await describedAs({ metadata: { email: "" } });
+
+    expect(row.details).toBe("STRIPE_WEBHOOK_SECRET");
+  });
+
+  it("leaves the details empty with neither metadata nor a resource", async () => {
+    const row = await describedAs({ metadata: {}, resourceId: null });
+
+    expect(row.details).toBe("");
+  });
+
+  it("names the actor by its type when it has no label", async () => {
+    const row = await describedAs({ actorLabel: null, actorType: "runner" });
+
+    expect(row.actor).toBe("runner");
   });
 });

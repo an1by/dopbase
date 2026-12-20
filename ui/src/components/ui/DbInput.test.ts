@@ -1,4 +1,4 @@
-import { createApp, h } from "vue";
+import { createApp, h, nextTick } from "vue";
 import { afterEach, describe, expect, it } from "vitest";
 import DbInput from "./DbInput.vue";
 
@@ -35,5 +35,18 @@ describe("DbInput", () => {
     expect(host.querySelector("input")!.readOnly).toBe(false);
     expect(host.querySelector("[data-readonly]")).toBeNull();
     expect(host.querySelector(".bg-raised")).not.toBeNull();
+  });
+  it("shows and hides a password", async () => {
+    const host = mountInput({ label: "Password", type: "password" });
+    const toggle = host.querySelector<HTMLButtonElement>("button")!;
+    toggle.click();
+    await nextTick();
+    expect(host.querySelector("input")!.type).toBe("text");
+    expect(toggle.getAttribute("aria-label")).toBe("Hide password");
+
+    toggle.click();
+    await nextTick();
+    expect(host.querySelector("input")!.type).toBe("password");
+    expect(toggle.getAttribute("aria-label")).toBe("Show password");
   });
 });

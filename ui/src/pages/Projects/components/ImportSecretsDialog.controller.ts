@@ -1,9 +1,19 @@
 import { ref, watch, type Ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { parseEnvFile } from "~/utils/env-file";
+import { decodeText } from "~/utils/file-secret";
 import { useImportStore } from "~/stores/import.store";
 
-/** Owns local .env parsing and navigation to the import review screen. */
+/** Said when a certificate, keystore or other non-.env file is given. */
+export function notEnvFileMessage(fileName: string): string {
+  return `${fileName} isn't a .env file. To store it as a secret, use Add secret.`;
+}
+
+/**
+ * Owns local .env parsing and navigation to the import review screen. A
+ * file that is binary, or has no `KEY=value` line at all, is refused with
+ * a pointer to Add secret, where a file becomes one secret.
+ */
 export function useImportSecretsDialogController(
   environmentId: Ref<string>,
   environmentName: Ref<string>,
@@ -34,9 +44,13 @@ export function useImportSecretsDialogController(
       environmentName: environmentName.value,
     };
     try {
-      const parsed = parseEnvFile(await file.text());
-      if (parsed.entries.length === 0 && parsed.errors.length > 0) {
-        parseErrors.value = parsed.errors;
+      const text = decodeText(new Uint8Array(await file.arrayBuffer()));
+      const parsed = text === null ? null : parseEnvFile(text);
+      if (
+        parsed === null ||
+        (parsed.entries.length === 0 && parsed.errors.length > 0)
+      ) {
+        fileError.value = notEnvFileMessage(file.name);
         return false;
       }
       importStore.begin({
@@ -60,6 +74,9 @@ export function useImportSecretsDialogController(
       }
       return true;
     } catch {
+      // A navigation guard that throws lands here too, after the file was
+      // staged, and the review screen never opened.
+      importStore.clear();
       fileError.value = "The file could not be read.";
       return false;
     } finally {

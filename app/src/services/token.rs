@@ -73,3 +73,22 @@ pub fn constant_time_eq(
 pub fn public_id(prefix: &str) -> String {
   format!("{prefix}{}", ulid::Ulid::new())
 }
+
+/// Starts the name given to a token created without one.
+pub const RANDOM_NAME_PREFIX: &str = "token-";
+/// Lowercase Crockford base32: no i, l, o or u to misread.
+const RANDOM_NAME_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+const RANDOM_NAME_LENGTH: usize = 6;
+
+/// A name for a token created without one, such as `token-7kq2mx`. It is a
+/// valid slug, so it passes the same rule as a name someone types. It only
+/// labels the token, so it needs no cryptographic randomness.
+pub fn random_name() -> String {
+  let bytes = ulid::Ulid::new().random().to_le_bytes();
+  let mut name = String::with_capacity(RANDOM_NAME_PREFIX.len() + RANDOM_NAME_LENGTH);
+  name.push_str(RANDOM_NAME_PREFIX);
+  for byte in &bytes[..RANDOM_NAME_LENGTH] {
+    name.push(char::from(RANDOM_NAME_ALPHABET[usize::from(byte & 31)]));
+  }
+  name
+}

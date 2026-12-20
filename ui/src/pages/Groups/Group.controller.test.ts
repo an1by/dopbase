@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { freshPinia } from "~/tests/pinia";
 import { addedLabel, useGroupController } from "./Group.controller";
+import { formatDate } from "~/utils/format";
 import * as accessApi from "~/services/access.api";
 import * as usersApi from "~/services/users.api";
 import * as agentsApi from "~/services/agents.api";
@@ -75,8 +76,18 @@ describe("addedLabel", () => {
     expect(addedLabel(memberFixture())).toMatch(/ by lead$/);
   });
 
+  it("keeps the whole email when nothing comes before the @", () => {
+    expect(
+      addedLabel(
+        memberFixture({ addedBy: { id: "usr_odd", email: "@dopbase.com" } }),
+      ),
+    ).toMatch(/ by @dopbase\.com$/);
+  });
+
   it("drops the name when the account that added them is gone", () => {
-    expect(addedLabel(memberFixture({ addedBy: null }))).not.toContain(" by ");
+    expect(addedLabel(memberFixture({ addedBy: null }))).toBe(
+      formatDate("2026-10-20T09:00:00Z"),
+    );
   });
 });
 
@@ -147,10 +158,16 @@ describe("useGroupController", () => {
       "access",
       "danger",
     ]);
-    expect(viewer.tabs.value[1]?.to).toEqual({
-      name: "group-access",
-      params: { groupId: "grp_backend" },
-    });
+  });
+
+  it("links each tab to its route for this group", () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupController);
+    expect(controller.tabs.value.map((tab) => tab.to)).toEqual([
+      { name: "group", params: { groupId: "grp_backend" } },
+      { name: "group-access", params: { groupId: "grp_backend" } },
+      { name: "group-danger", params: { groupId: "grp_backend" } },
+    ]);
   });
 
   it("picks the tab from the route", async () => {
@@ -164,7 +181,7 @@ describe("useGroupController", () => {
     expect(controller.activeTab.value).toBe("danger");
   });
 
-  it("gives access as the group and says members stay capped by their role", async () => {
+  it("gives access as the group", async () => {
     signInAs(["groups.manage"]);
     const { controller } = mountController(useGroupController);
     await settle();
@@ -173,9 +190,13 @@ describe("useGroupController", () => {
       id: "grp_backend",
       label: "Backend",
     });
-    expect(controller.accessSummary.value).toContain(
-      "never more than their own role allows",
-    );
+  });
+
+  it("says everyone in the group gets the access, capped by their role", async () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupController);
+    await settle();
+    expect(controller.accessSummary.value).toContain("Everyone in Backend");
   });
 
   it("says why it couldn't load the group", async () => {
@@ -304,5 +325,154 @@ describe("useGroupController", () => {
     expect(controller.deleteOpen.value).toBe(true);
     expect(controller.deleteError.value).toBe("You can't delete groups.");
     expect(router.push).not.toHaveBeenCalled();
+  });
+  it("opens on Members for a route that isn't one of the tabs", async () => {
+    (await liveRoute()).name = "somewhere-else";
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupController);
+    expect(controller.activeTab.value).toBe("members");
+  });
+
+  it("leaves the role blank for an agent the list doesn't have", async () => {
+    vi.mocked(agentsApi.fetchAgents).mockResolvedValue([]);
+    signInAs(["users.view", "agents.view_all"]);
+    const { controller } = mountController(useGroupController);
+    await settle();
+    expect(controller.memberRows.value[1]?.role).toBe("");
+  });
+
+  it("shows the plain role for a person whose role has no name", async () => {
+    vi.mocked(usersApi.fetchUsers).mockResolvedValue([
+      { ...maya, roleName: undefined },
+    ]);
+    signInAs(["users.view", "agents.view_all"]);
+    const { controller } = mountController(useGroupController);
+    await settle();
+    expect(controller.memberRows.value[0]?.role).toBe("member");
+  });
+
+  it("says nothing when sign-in is cancelled while removing a member", async () => {
+    signInAs(["groups.manage"]);
+    vi.mocked(accessApi.removeGroupMember).mockRejectedValueOnce(
+      new DOMException("cancelled", "AbortError"),
+    );
+    const { controller } = mountController(useGroupController);
+    await settle();
+    await controller.removeMember(detail.members[0]!);
+    expect(controller.membersError.value).toBeNull();
+  });
+
+  it("says nothing when sign-in is cancelled while deleting", async () => {
+    signInAs(["groups.manage"]);
+    vi.mocked(accessApi.deleteGroup).mockRejectedValueOnce(
+      new DOMException("cancelled", "AbortError"),
+    );
+    const { controller } = mountController(useGroupController);
+    await settle();
+    controller.askDelete();
+    await controller.confirmDelete();
+    expect(controller.deleteError.value).toBeNull();
+    expect(controller.deleteBusy.value).toBe(false);
+  });
+
+  it("says the group didn't reload after a change", async () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupController);
+    await settle();
+    vi.mocked(accessApi.fetchGroup).mockRejectedValue(new Error("down"));
+    await controller.reload();
+    await settle();
+    expect(controller.loadError.value).toBe("Could not reload the group.");
+  });
+
+  it("clears the reload error once Try again loads the group", async () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupController);
+    await settle();
+    vi.mocked(accessApi.fetchGroup).mockRejectedValueOnce(new Error("down"));
+    await controller.reload();
+    await settle();
+
+    await controller.load();
+
+    expect(controller.loadError.value).toBeNull();
+  });
+
+  it("keeps the reload error when Try again fails too", async () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupController);
+    await settle();
+    vi.mocked(accessApi.fetchGroup).mockRejectedValue(new Error("down"));
+    await controller.reload();
+    await settle();
+
+    await controller.load();
+
+    expect(controller.loadError.value).toBe("Could not reload the group.");
+  });
+
+  it("drops the reload error when the route moves to another group", async () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupController);
+    await settle();
+    vi.mocked(accessApi.fetchGroup).mockRejectedValueOnce(new Error("down"));
+    await controller.reload();
+    await settle();
+
+    vi.mocked(accessApi.fetchGroup).mockResolvedValue(
+      groupDetailFixture({
+        group: { ...detail.group, id: "grp_data", name: "Data" },
+      }),
+    );
+    (await liveRoute()).params = { groupId: "grp_data" };
+    await settle();
+
+    expect(controller.loadError.value).toBeNull();
+  });
+
+  it("shows nothing while there is no group id", async () => {
+    (await liveRoute()).params = {};
+    const { controller } = mountController(useGroupController);
+    await settle();
+    expect(accessApi.fetchGroup).not.toHaveBeenCalled();
+    expect(controller.subtitle.value).toBe("");
+    expect(controller.memberRows.value).toEqual([]);
+    expect(controller.principal.value.label).toBe("");
+    expect(controller.accessSummary.value).toBe("");
+  });
+
+  it("opens no Add members dialog while there is no group", async () => {
+    (await liveRoute()).params = {};
+    const { controller } = mountController(useGroupController);
+    await settle();
+    controller.openMembers();
+    expect(controller.membersTarget.value).toBeNull();
+  });
+
+  it("leaves the description out of the subtitle when there is none", async () => {
+    vi.mocked(accessApi.fetchGroup).mockResolvedValue({
+      ...detail,
+      group: { ...detail.group, description: "" },
+    });
+    const { controller } = mountController(useGroupController);
+    await settle();
+    expect(controller.subtitle.value).toBe("2 members");
+  });
+
+  it("keeps the delete dialog open on cancel while it deletes", async () => {
+    signInAs(["groups.manage"]);
+    let finish!: () => void;
+    vi.mocked(accessApi.deleteGroup).mockReturnValueOnce(
+      new Promise((resolve) => (finish = () => resolve())),
+    );
+    const { controller } = mountController(useGroupController);
+    await settle();
+    controller.askDelete();
+    const deleting = controller.confirmDelete();
+    controller.cancelDelete();
+    expect(controller.deleteOpen.value).toBe(true);
+    finish();
+    await deleting;
+    expect(controller.deleteOpen.value).toBe(false);
   });
 });

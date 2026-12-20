@@ -12,6 +12,7 @@ import {
   DbBadge,
   DbButton,
   DbEmptyState,
+  DbExpand,
   DbMenu,
   DbMenuItem,
   DbSearchField,
@@ -27,6 +28,7 @@ import {
 } from "~/assets/icons";
 import type { Environment } from "~/services";
 import { formatList } from "~/utils/format";
+import type { SecretFileDraft } from "~/utils/file-secret";
 
 /**
  * ComparePanel — the project page's Compare tab. The environment open in
@@ -104,6 +106,9 @@ function setChoice(choice: string): void {
 }
 function setValue(value: string): void {
   if (fillDialog.value) fillDialog.value.value = value;
+}
+function setFile(file: SecretFileDraft | null): void {
+  if (fillDialog.value) fillDialog.value.file = file;
 }
 
 const fillLabel = (key: string, environment: string) =>
@@ -248,9 +253,11 @@ const columnIcon = (column: CompareColumn) =>
       </div>
 
       <DbAlert v-if="namesOnlyNote" tone="info">{{ namesOnlyNote }}</DbAlert>
-      <DbAlert v-if="filled" tone="success" data-testid="compare-filled">
-        {{ filled }}
-      </DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="filled" tone="success" data-testid="compare-filled">
+          {{ filled }}
+        </DbAlert>
+      </DbExpand>
 
       <div v-if="loadError" class="flex flex-col items-start gap-3">
         <DbAlert>{{ loadError }}</DbAlert>
@@ -466,6 +473,7 @@ const columnIcon = (column: CompareColumn) =>
       :error="fillError"
       @update:choice="setChoice"
       @update:value="setValue"
+      @update:file="setFile"
       @confirm="controller.confirmFill"
       @close="controller.cancelFill" />
   </div>

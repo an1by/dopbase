@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { ApiClient } from "../harness/api.ts";
 import {
   about,
@@ -174,7 +176,7 @@ test(
   {
     tag: "@smoke",
     annotation: about(
-      "An unclaimed server takes a backup from another 0.2.0 server with its setup token and master key; afterwards that server's root, project and secret value are there.",
+      "An unclaimed server takes a backup from another 0.2.0 server with its setup token and master key; its copy steps around a backup of the same name, and afterwards that server's root, project and secret value are there.",
     ),
   },
   async () => {
@@ -223,6 +225,11 @@ test(
           );
         },
       );
+      await step("A backup named seed.dop is already there", async () => {
+        const folder = join(target.dataDir, "backups");
+        await mkdir(folder, { recursive: true });
+        await writeFile(join(folder, "seed.dop"), "an older backup");
+      });
       await step(
         "POST /bootstrap/restore with token, file and key",
         async () => {
@@ -239,6 +246,8 @@ test(
             }),
           );
           expect(restored.restored).toBe(true);
+          // The copy takes a free name instead of failing on the old one.
+          expect(restored.key).toBe("seed_1.dop");
         },
       );
       await step("Bootstrap status is ready", async () => {

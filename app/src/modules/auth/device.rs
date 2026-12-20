@@ -163,7 +163,8 @@ pub async fn start(
   let expires_at = now + Duration::minutes(CLI_DEVICE_CODE_MINUTES);
   let hostname = sanitize_hostname(request.hostname.as_deref());
   let client = sanitize_client(request.client.as_deref());
-  let ip_address = client_ip::current().map(|address| address.to_string());
+  let address = client_ip::current();
+  let ip_address = address.map(|address| address.to_string());
   let device_code = token::generate(DEVICE_CODE_PREFIX).map_err(|_| HttpError::internal())?;
 
   let now_text = now.stamp();
@@ -171,10 +172,10 @@ pub async fn start(
   // Expired rows stay for an hour so a late poll still reads "expired"
   // rather than "invalid", then this recurring path removes them.
   repository::delete_stale_device_requests(&mut tx, &(now - Duration::hours(1)).stamp()).await?;
-  let (pending, pending_here) =
-    repository::pending_device_requests(&mut tx, ip_address.as_deref(), &now_text).await?;
-  if pending >= MAX_PENDING_CLI_DEVICE_REQUESTS
-    || pending_here >= MAX_PENDING_CLI_DEVICE_REQUESTS_PER_CLIENT
+  let stored = repository::pending_device_clients(&mut tx, &now_text).await?;
+  let pending = client_ip::pending_from(address, &stored);
+  if pending.total >= MAX_PENDING_CLI_DEVICE_REQUESTS
+    || pending.here >= MAX_PENDING_CLI_DEVICE_REQUESTS_PER_CLIENT
   {
     return Err(rate_limited());
   }
@@ -398,6 +399,7 @@ pub async fn inspect(
     },
     // The same limit `issue_session` gives a CLI session.
     session_days: u32::try_from(CLI_SESSION_ABSOLUTE_DAYS).map_err(|_| HttpError::internal())?,
+    reauth_interval_minutes: state.config.reauth_interval_minutes,
   })
 }
 
@@ -409,7 +411,7 @@ pub async fn decide(
 ) -> Result<(), HttpError> {
   let (admin_id, email, session_id) = require_browser_human(identity)?;
   if approve {
-    require_recent_browser_auth(identity)?;
+    require_recent_browser_auth(state, identity)?;
   }
   let (attempt, hash) = user_code_hash(state, session_id, user_code).await?;
   let now = Utc::now().stamp();

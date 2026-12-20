@@ -255,7 +255,8 @@ pub async fn access(
 
 /// List an AI agent's tokens
 ///
-/// Needs agents.view_all, or agents.view when you own the agent.
+/// Needs agents.view_all, or agents.view when you own the agent. Tokens
+/// revoked or expired more than 30 days ago are left out.
 #[utoipa::path(
   get,
   path = crate::constants::api::agents::TOKENS,

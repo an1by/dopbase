@@ -34,6 +34,12 @@ const LAYERS: Layer[] = [
   },
   { name: "UI unit", command: "bun run test:ui", args: ["run", "test:ui"] },
   { name: "Rust unit", command: "bun run test:app", args: ["run", "test:app"] },
+  {
+    name: "Docs Test",
+    command: "bun run test:docs",
+    args: ["run", "test:docs"],
+  },
+  { name: "Coverage", command: "bun run coverage", args: ["run", "coverage"] },
 ];
 
 const results: Result[] = LAYERS.map((layer) => ({

@@ -3,16 +3,21 @@ import { createMemoryHistory, createRouter } from "vue-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { installRouterGuards } from "./router.guards";
 
-const { capabilities } = vi.hoisted(() => ({
-  capabilities: new Set<string>(),
-}));
-
-vi.mock("~/stores/auth.store", () => ({
-  useAuthStore: () => ({
+const { capabilities, store } = vi.hoisted(() => {
+  const capabilities = new Set<string>();
+  const store = {
     bootstrapState: "ready",
     isAuthenticated: true,
+    loadBootstrapStatus: async () => {},
+    fetchSession: async () => {},
     can: (...needed: string[]) => needed.some((cap) => capabilities.has(cap)),
-  }),
+    hasFeature: () => true,
+  };
+  return { capabilities, store };
+});
+
+vi.mock("~/stores/auth.store", () => ({
+  useAuthStore: () => store,
 }));
 
 const Page = defineComponent({ render: () => null });
@@ -22,6 +27,18 @@ function makeRouter() {
     history: createMemoryHistory(),
     routes: [
       { path: "/projects", name: "projects", component: Page },
+      {
+        path: "/setup",
+        name: "setup",
+        component: Page,
+        meta: { public: true, setupOnly: true },
+      },
+      {
+        path: "/login",
+        name: "login",
+        component: Page,
+        meta: { public: true, guestOnly: true },
+      },
       { path: "/backups", name: "backups", component: Page },
       { path: "/users", name: "users", component: Page },
       {
@@ -45,6 +62,10 @@ function makeRouter() {
 
 beforeEach(() => {
   capabilities.clear();
+  store.bootstrapState = "ready";
+  store.isAuthenticated = true;
+  store.loadBootstrapStatus = async () => {};
+  store.fetchSession = async () => {};
 });
 
 describe("installRouterGuards", () => {
@@ -93,5 +114,71 @@ describe("installRouterGuards", () => {
     capabilities.add("users.view");
     await router.push("/users/usr_2");
     expect(router.currentRoute.value.name).toBe("user");
+  });
+
+  it("loads the bootstrap status only once", async () => {
+    store.bootstrapState = "unknown";
+    const load = vi.fn(async () => {
+      store.bootstrapState = "ready";
+    });
+    store.loadBootstrapStatus = load;
+    const router = makeRouter();
+
+    await router.push("/projects");
+    await router.push("/users");
+
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends a fresh server to setup", async () => {
+    store.bootstrapState = "unknown";
+    store.loadBootstrapStatus = async () => {
+      store.bootstrapState = "setupRequired";
+    };
+    const router = makeRouter();
+
+    await router.push("/projects");
+    expect(router.currentRoute.value.name).toBe("setup");
+  });
+
+  it("keeps setup closed once the server is set up", async () => {
+    const router = makeRouter();
+
+    await router.push("/setup");
+    expect(router.currentRoute.value.name).toBe("projects");
+  });
+
+  it("sends a visitor without a session to sign in, keeping the address", async () => {
+    store.isAuthenticated = false;
+    store.fetchSession = async () => {
+      throw new Error("401");
+    };
+    const router = makeRouter();
+
+    await router.push("/projects?tab=1");
+    expect(router.currentRoute.value.name).toBe("login");
+    expect(router.currentRoute.value.query.redirect).toBe("/projects?tab=1");
+  });
+
+  it("restores a session from the cookie before opening the page", async () => {
+    store.isAuthenticated = false;
+    const restore = vi.fn(async () => {
+      store.isAuthenticated = true;
+    });
+    store.fetchSession = restore;
+    const router = makeRouter();
+
+    await router.push("/projects");
+
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(router.currentRoute.value.name).toBe("projects");
+  });
+
+  it("keeps signed-in people off login", async () => {
+    const router = makeRouter();
+
+    await router.push("/login");
+
+    expect(router.currentRoute.value.name).toBe("projects");
   });
 });

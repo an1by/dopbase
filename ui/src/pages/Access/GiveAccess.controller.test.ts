@@ -28,6 +28,7 @@ import {
   root,
   settle,
   signInAs,
+  userFixture,
 } from "~/tests/people";
 
 const { route, push } = await vi.hoisted(async () => {
@@ -138,7 +139,7 @@ async function open() {
 }
 
 describe("useGiveAccessController", () => {
-  it("offers only projects you manage, with what they hold directly", async () => {
+  it("gives access to the person on the route, capped by their role", async () => {
     const page = await open();
     expect(page.principal.value).toEqual({
       type: "user",
@@ -146,6 +147,10 @@ describe("useGiveAccessController", () => {
       label: "maya@dopbase.com",
       maxLevel: "project_manager",
     });
+  });
+
+  it("offers only projects you manage, with what they hold directly", async () => {
+    const page = await open();
     expect(
       page.manageable.value.map((choice) => [
         choice.project.name,
@@ -156,12 +161,23 @@ describe("useGiveAccessController", () => {
       ["data", 1, null],
       ["payments", 3, "write"],
     ]);
-    // Nothing is chosen until you pick, unless there is only one.
+  });
+
+  it("chooses no project until you pick one of several", async () => {
+    const page = await open();
     expect(page.projectId.value).toBe("");
+  });
+
+  it("filters projects by name", async () => {
+    const page = await open();
     page.projectFilter.value = "pay";
     expect(page.visibleProjects.value.map((c) => c.project.name)).toEqual([
       "payments",
     ]);
+  });
+
+  it("describes each project by its environments and what they hold now", async () => {
+    const page = await open();
     expect(page.manageable.value.map(projectMeta)).toEqual([
       "1 environment",
       "3 environments · has Write now",
@@ -216,9 +232,6 @@ describe("useGiveAccessController", () => {
       ["payments / prod", "metadata"],
       ["payments / staging", null],
     ]);
-    expect(page.summary.value).toBe(
-      "maya@dopbase.com will be able to read secrets in payments / prod and staging.",
-    );
     expect(await page.submit()).toBe(true);
     expect(
       vi
@@ -227,7 +240,19 @@ describe("useGiveAccessController", () => {
     ).toEqual(["env_prod", "env_staging"]);
   });
 
-  it("filters environments, and clears the choice and filter when the project changes", async () => {
+  it("sums up several environments in one sentence", async () => {
+    const page = await open();
+    page.chooseProject("prj_pay");
+    page.where.value = "environment";
+    page.toggleEnvironment("env_staging", true);
+    page.toggleEnvironment("env_prod", true);
+    page.level.value = "read";
+    expect(page.summary.value).toBe(
+      "maya@dopbase.com will be able to read secrets in payments / prod and staging.",
+    );
+  });
+
+  it("filters environments by name", async () => {
     const page = await open();
     page.chooseProject("prj_pay");
     page.where.value = "environment";
@@ -235,12 +260,26 @@ describe("useGiveAccessController", () => {
     expect(
       page.visibleEnvironments.value.map((c) => c.environment.name),
     ).toEqual(["qa"]);
+  });
+
+  it("clears the environment choice and filter when the project changes", async () => {
+    const page = await open();
+    page.chooseProject("prj_pay");
+    page.where.value = "environment";
+    page.environmentFilter.value = "Q";
     page.toggleEnvironment("env_qa", true);
     page.chooseProject("prj_data");
     expect(page.environmentIds.value).toEqual([]);
     expect(page.environmentFilter.value).toBe("");
+  });
+
+  it("asks for at least one environment before saving", async () => {
+    const page = await open();
+    page.chooseProject("prj_pay");
+    page.where.value = "environment";
     expect(await page.submit()).toBe(false);
     expect(page.error.value).toBe("Choose at least one environment.");
+    expect(accessApi.setGrant).not.toHaveBeenCalled();
   });
 
   it("swaps Project manager for Manage on environments, and None back on a project", async () => {
@@ -284,6 +323,12 @@ describe("useGiveAccessController", () => {
     expect(await page.submit()).toBe(false);
     expect(page.error.value).toBe("Their role allows up to Read.");
     expect(accessApi.setGrant).not.toHaveBeenCalled();
+  });
+
+  it("goes back to the agent's page on cancel", async () => {
+    route.name = "agent-access-give";
+    route.params = { agentId: "usr_bot" };
+    const page = await open();
     page.cancel();
     expect(push).toHaveBeenCalledWith({
       name: "agent",
@@ -364,7 +409,11 @@ describe("useGiveAccessController", () => {
         "You can give up to Read here, your own level.",
       );
       expect(accessApi.setGrant).not.toHaveBeenCalled();
+    });
 
+    it("gives your agent up to your own level", async () => {
+      const page = await open();
+      page.chooseProject("prj_search");
       page.level.value = "read";
       expect(await page.submit()).toBe(true);
       expect(accessApi.setGrant).toHaveBeenCalledWith({
@@ -398,6 +447,23 @@ describe("useGiveAccessController", () => {
 
       expect(page.forOwnAgent.value).toBe(false);
       expect(page.manageable.value).toEqual([]);
+    });
+
+    it("caps by your highest environment until you choose some, then by the lowest chosen", async () => {
+      vi.mocked(projectsApi.listProjects).mockResolvedValueOnce([
+        project({ level: undefined }),
+      ]);
+      vi.mocked(environmentsApi.listEnvironments).mockResolvedValueOnce([
+        environment({ level: "write" }),
+        environment({ id: "env_qa", name: "qa", level: "read" }),
+        environment({ id: "env_zz", name: "zz", level: undefined }),
+      ]);
+      const page = await open();
+      expect(page.project.value?.name).toBe("payments");
+      page.where.value = "environment";
+      expect(page.ownerCap.value).toBe("write");
+      page.toggleEnvironment("env_zz", true);
+      expect(page.ownerCap.value).toBe("none");
     });
 
     it("keeps to projects you manage when your role can't run agents", async () => {
@@ -586,26 +652,32 @@ describe("useGiveAccessController from a project", () => {
     ]);
   });
 
-  it("lists only what you may give access to: people with users.view, agents with agents.manage", async () => {
+  it("lists groups and people, but no AI agents, without agents.manage", async () => {
     signInAs(["users.view", "groups.manage"]);
-    let page = await open();
+    const page = await open();
     expect(page.principals.value.map((choice) => choice.label)).toEqual([
       "Backend",
       "maya@dopbase.com",
       "reader@dopbase.com",
     ]);
+  });
 
+  it("lists only AI agents with agents.manage but no users.view", async () => {
     signInAs(["agents.view_all", "agents.manage"]);
-    page = await open();
+    const page = await open();
     expect(page.principals.value.map((choice) => choice.label)).toEqual([
       "review-bot",
     ]);
   });
 
-  it("lists groups, people, then AI agents with what they hold here, never root or you", async () => {
+  it("takes the project from the route without listing projects", async () => {
     const page = await open();
     expect(projectsApi.listProjects).not.toHaveBeenCalled();
-    expect(page.project.value?.name).toBe("payments");
+    expect(page.project.value?.id).toBe("prj_pay");
+  });
+
+  it("lists groups, people, then AI agents with what they hold here, never root or you", async () => {
+    const page = await open();
     expect(
       page.principals.value.map((choice) => [
         choice.label,
@@ -618,6 +690,10 @@ describe("useGiveAccessController from a project", () => {
       ["reader@dopbase.com", "people", "Viewer"],
       ["review-bot", "agents", "AI agent · has 1 environment"],
     ]);
+  });
+
+  it("filters who gets access by name", async () => {
+    const page = await open();
     page.principalFilter.value = "REV";
     expect(page.visiblePrincipals.value.map((c) => c.label)).toEqual([
       "review-bot",
@@ -633,31 +709,45 @@ describe("useGiveAccessController from a project", () => {
     expect(page.principals.value).toEqual([]);
   });
 
-  it("caps levels at the chosen person's role and goes back to the project", async () => {
+  it("asks who gets access before saving", async () => {
+    const page = await open();
+    expect(await page.submit()).toBe(false);
+    expect(page.error.value).toBe("Choose who gets access.");
+    expect(accessApi.setGrant).not.toHaveBeenCalled();
+  });
+
+  it("caps levels at the chosen person's role", async () => {
     vi.mocked(accessApi.fetchUserAccess).mockResolvedValueOnce(
       accessFixture({ maxLevel: "manage" }),
     );
     const page = await open();
-    expect(await page.submit()).toBe(false);
-    expect(page.error.value).toBe("Choose who gets access.");
-
     await page.choosePrincipal("user:usr_maya");
-    expect(accessApi.fetchUserAccess).toHaveBeenCalledWith(
-      "usr_maya",
-      expect.any(AbortSignal),
-    );
-    expect(page.principal.value?.maxLevel).toBe("manage");
-    expect(
-      page.levels.value.find((choice) => choice.level === "project_manager")
-        ?.disabled,
-    ).toBe(true);
+    const disabled = (level: string) =>
+      page.levels.value.find((choice) => choice.level === level)?.disabled;
+    expect(disabled("manage")).toBe(false);
+    expect(disabled("project_manager")).toBe(true);
+  });
 
+  it("says what each environment grant replaces for the chosen person", async () => {
+    const page = await open();
+    await page.choosePrincipal("user:usr_maya");
+    page.where.value = "environment";
+    page.toggleEnvironment("env_prod", true);
+    page.toggleEnvironment("env_staging", true);
+    expect(
+      page.planned.value.map((grant) => [grant.label, grant.replaces]),
+    ).toEqual([
+      ["payments / prod", "metadata"],
+      ["payments / staging", null],
+    ]);
+  });
+
+  it("gives the chosen person access and goes back to the project", async () => {
+    const page = await open();
+    await page.choosePrincipal("user:usr_maya");
     page.where.value = "environment";
     page.toggleEnvironment("env_prod", true);
     page.level.value = "read";
-    expect(
-      page.planned.value.map((grant) => [grant.label, grant.replaces]),
-    ).toEqual([["payments / prod", "metadata"]]);
     expect(await page.submit()).toBe(true);
     expect(accessApi.setGrant).toHaveBeenCalledWith({
       principalType: "user",
@@ -670,7 +760,13 @@ describe("useGiveAccessController from a project", () => {
       name: "project-access",
       params: { projectRef: "payments" },
     });
-    // The Access tab it goes back to reads the project's access fresh.
+  });
+
+  it("has the Access tab read the project's access fresh after saving", async () => {
+    const page = await open();
+    await page.choosePrincipal("user:usr_maya");
+    page.level.value = "read";
+    expect(await page.submit()).toBe(true);
     expect(
       useQueryCache()
         .getEntries({ key: keys.access.project("payments") })
@@ -733,5 +829,235 @@ describe("useGiveAccessController from a project", () => {
     expect(page.loadError.value).toBe(
       "Could not load who has access to this project.",
     );
+  });
+
+  it("keeps the chosen person while the same pick repeats", async () => {
+    const page = await open();
+    await page.choosePrincipal("user:usr_maya");
+
+    const again = page.choosePrincipal("user:usr_maya");
+
+    expect(page.principal.value?.id).toBe("usr_maya");
+    await again;
+  });
+
+  it("chooses nobody for a pick that isn't in the list", async () => {
+    const page = await open();
+    await page.choosePrincipal("group:grp_backend");
+
+    await page.choosePrincipal("user:usr_gone");
+
+    expect(page.principal.value).toBeNull();
+  });
+
+  it("says when a person's role won't load", async () => {
+    vi.mocked(accessApi.fetchUserAccess).mockRejectedValueOnce(new Error(""));
+    const page = await open();
+
+    await page.choosePrincipal("user:usr_maya");
+
+    expect(page.error.value).toBe("Could not load their role.");
+  });
+
+  it("loads the role again when the same person is picked after it failed", async () => {
+    vi.mocked(accessApi.fetchUserAccess).mockRejectedValueOnce(new Error(""));
+    const page = await open();
+    await page.choosePrincipal("user:usr_maya");
+
+    await page.choosePrincipal("user:usr_maya");
+
+    expect(page.principal.value?.id).toBe("usr_maya");
+    expect(page.error.value).toBeNull();
+  });
+
+  it("lists nobody from lists that fail to load", async () => {
+    vi.mocked(usersApi.fetchUsers).mockRejectedValueOnce(new Error(""));
+    vi.mocked(agentsApi.fetchAgents).mockRejectedValueOnce(new Error(""));
+    vi.mocked(accessApi.fetchGroups).mockRejectedValueOnce(new Error(""));
+    const page = await open();
+    expect(page.loadError.value).toBeNull();
+    expect(page.principals.value).toEqual([]);
+  });
+
+  it("lists only your own AI agents without agents.manage", async () => {
+    signInAs(["users.view", "agents.view"]);
+    vi.mocked(usersApi.fetchUsers).mockResolvedValueOnce([
+      userFixture({ id: "usr_x", email: "x@dopbase.com", roleName: undefined }),
+    ]);
+    vi.mocked(agentsApi.fetchAgents).mockResolvedValueOnce([
+      reviewBot,
+      agentFixture({ id: "agt_lead", name: "lead-bot", ownerId: "usr_lead" }),
+    ]);
+    vi.mocked(accessApi.fetchGroups).mockResolvedValueOnce([
+      groupSummaryFixture({ memberCount: 2 }),
+    ]);
+    const page = await open();
+    expect(
+      page.principals.value.map((choice) => [choice.label, choice.detail]),
+    ).toEqual([
+      ["Backend", "2 members"],
+      ["x@dopbase.com", ""],
+      ["lead-bot", "AI agent"],
+    ]);
+  });
+
+  it("drops a role error once a later pick wins", async () => {
+    let failMaya: (cause: Error) => void = () => {};
+    vi.mocked(accessApi.fetchUserAccess).mockImplementationOnce(
+      () => new Promise((_, reject) => (failMaya = reject)),
+    );
+    const page = await open();
+    const first = page.choosePrincipal("user:usr_maya");
+    await page.choosePrincipal("group:grp_backend");
+    failMaya(new Error("late"));
+    await first;
+    expect(page.error.value).toBeNull();
+    expect(page.principal.value?.type).toBe("group");
+  });
+
+  it("keeps the breadcrumb at Projects while the project loads", async () => {
+    vi.mocked(accessApi.fetchProjectAccess).mockReturnValueOnce(
+      new Promise(() => {}),
+    );
+    const page = await open();
+    expect(page.breadcrumbs.value).toEqual([
+      { label: "Projects", to: { name: "projects" } },
+    ]);
+  });
+
+  /** Picks the Backend group for prod and staging at Read. */
+  async function planTwoGrants() {
+    const page = await open();
+    await page.choosePrincipal("group:grp_backend");
+    page.where.value = "environment";
+    page.toggleEnvironment("env_prod", true);
+    page.toggleEnvironment("env_staging", true);
+    page.level.value = "read";
+    return page;
+  }
+
+  it("reloads the project after a partial save", async () => {
+    vi.mocked(accessApi.setGrant)
+      .mockResolvedValueOnce(grantFixture())
+      .mockRejectedValueOnce(new Error("nope"));
+    const page = await planTwoGrants();
+
+    expect(await page.submit()).toBe(false);
+
+    expect(page.error.value).toMatch(/^Saved 1 of 2\./);
+    expect(accessApi.fetchProjectAccess).toHaveBeenCalledTimes(2);
+  });
+
+  it("says where to look when access is given but the page can't go back", async () => {
+    push.mockRejectedValueOnce(new Error("guard"));
+    const page = await planTwoGrants();
+
+    expect(await page.submit()).toBe(true);
+
+    expect(page.error.value).toContain("Open the project's Access tab");
+  });
+});
+
+describe("useGiveAccessController edge cases", () => {
+  it("says when the group won't load", async () => {
+    route.name = "group-access-give";
+    route.params = { groupId: "grp_backend" };
+    vi.mocked(accessApi.fetchGroup)
+      .mockReset()
+      .mockRejectedValue(new Error(""));
+    const page = await open();
+    await settle();
+    expect(page.loadError.value).toBe("Could not load the group.");
+  });
+
+  it("keeps the chosen environments when the same project is picked again", async () => {
+    const page = await open();
+    page.chooseProject("prj_pay");
+    page.where.value = "environment";
+    page.toggleEnvironment("env_qa", true);
+    page.chooseProject("prj_pay");
+    expect(page.environmentIds.value).toEqual(["env_qa"]);
+  });
+
+  it("counts several environment grants in plural", () => {
+    expect(
+      principalMeta({
+        type: "agent",
+        id: "usr_bot",
+        label: "review-bot",
+        group: "agents",
+        detail: "AI agent",
+        current: null,
+        environmentGrants: 2,
+      }),
+    ).toBe("AI agent · has 2 environments");
+  });
+
+  it("shows only the group's own grants on its page", async () => {
+    route.name = "group-access-give";
+    route.params = { groupId: "grp_backend" };
+    vi.mocked(accessApi.fetchGroup).mockResolvedValueOnce(
+      groupDetailFixture({
+        grants: [
+          grantFixture({
+            principalType: "group",
+            principalId: "grp_backend",
+            scopeId: "prj_data",
+            projectId: "prj_data",
+          }),
+          grantFixture({ principalType: "group", principalId: "grp_other" }),
+          grantFixture(),
+        ],
+      }),
+    );
+    const page = await open();
+    expect(
+      page.manageable.value.map((choice) => [
+        choice.project.name,
+        choice.current,
+      ]),
+    ).toEqual([
+      ["data", "write"],
+      ["payments", null],
+    ]);
+  });
+
+  it("offers a project whose level is unknown as one you manage", async () => {
+    vi.mocked(projectsApi.listProjects).mockResolvedValueOnce([
+      project({ level: undefined }),
+    ]);
+    const page = await open();
+    expect(page.project.value?.name).toBe("payments");
+  });
+
+  it("keeps the level when the role allows none, and has no summary yet", async () => {
+    vi.mocked(accessApi.fetchUserAccess).mockResolvedValueOnce(
+      accessFixture({ maxLevel: "none", grants: [] }),
+    );
+    const page = await open();
+    expect(page.level.value).toBe("read");
+    expect(page.summary.value).toBe("");
+  });
+
+  it("names several protected environments together", async () => {
+    vi.mocked(environmentsApi.listEnvironments).mockResolvedValueOnce([
+      environment({ id: "env_prod", name: "prod", protected: true }),
+      environment({ id: "env_dr", name: "dr", protected: true }),
+    ]);
+    const page = await open();
+    page.chooseProject("prj_pay");
+    page.level.value = "read";
+    expect(page.protectedNote.value).toBe(
+      "dr and prod are protected, so this grant doesn't reach them. Give access to each one on its own.",
+    );
+  });
+
+  it("says why when the first grant is refused, without reloading", async () => {
+    vi.mocked(accessApi.setGrant).mockRejectedValueOnce(new Error("nope"));
+    const page = await open();
+    page.chooseProject("prj_pay");
+    expect(await page.submit()).toBe(false);
+    expect(page.error.value).toBe("nope");
+    expect(accessApi.fetchUserAccess).toHaveBeenCalledOnce();
   });
 });

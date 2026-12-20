@@ -218,8 +218,8 @@ export function useProjectsController() {
           label: "Environment name",
           initialName: "",
           submitLabel: "Create",
-          hint: "Example: development, staging, production",
-          placeholder: "e.g. production",
+          hint: "Example: local, stag, prod",
+          placeholder: "e.g. prod",
         };
       case "rename-environment":
         return {
@@ -228,7 +228,7 @@ export function useProjectsController() {
           initialName: dialog.environment.name,
           submitLabel: "Rename",
           hint: "Links to the old name stop working.",
-          placeholder: "e.g. production",
+          placeholder: "e.g. prod",
         };
       default:
         return {

@@ -196,3 +196,28 @@ pub fn bucket(address: Option<IpAddr>) -> String {
     },
   }
 }
+
+/// Stored client addresses: how many there are, and how many share the
+/// rate-limit bucket of one address.
+pub struct Pending {
+  pub total: usize,
+  pub here: usize,
+}
+
+/// Counts `stored` against the bucket of `address`. The rows keep the full
+/// address, since the CLI login approval page shows it.
+pub fn pending_from(
+  address: Option<IpAddr>,
+  stored: &[Option<String>],
+) -> Pending {
+  let here = bucket(address);
+  let same_bucket = |stored: &&Option<String>| {
+    // Rows are written from `IpAddr::to_string`. One that does not parse
+    // counts with the clients that have no address.
+    bucket(stored.as_deref().and_then(|text| text.parse().ok())) == here
+  };
+  Pending {
+    total: stored.len(),
+    here: stored.iter().filter(same_bucket).count(),
+  }
+}

@@ -141,7 +141,8 @@ export function useTokensPanelController(environmentId: Ref<string>) {
         // Show the plaintext even if the environment changed meanwhile: the
         // token exists, and this is the only time it can be seen.
         created.value = await tokensApi.createToken(target, {
-          name,
+          // Empty asks the server for a random name.
+          name: name || undefined,
           role: "runner",
           expiresIn,
         });
@@ -154,7 +155,8 @@ export function useTokensPanelController(environmentId: Ref<string>) {
         throw cause;
       }
       if (cause instanceof ApiError && cause.status === 409) {
-        actionError.value = "A token with this name already exists.";
+        actionError.value =
+          "A live token already has this name. Revoke it or pick another name.";
       } else {
         actionError.value = "Could not create the token.";
       }

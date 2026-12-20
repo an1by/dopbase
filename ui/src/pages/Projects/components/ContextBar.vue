@@ -46,6 +46,8 @@ const props = defineProps<{
   showRun: boolean;
   /** Offer New environment in the environment switcher. */
   canCreateEnvironment?: boolean;
+  /** The project list failed to load; the project switcher offers Try again. */
+  projectsFailed?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -53,6 +55,7 @@ const emit = defineEmits<{
   "switch-environment": [environment: Environment];
   run: [];
   "new-environment": [];
+  "retry-projects": [];
 }>();
 
 const projectTrigger = ref<HTMLButtonElement | null>(null);
@@ -157,8 +160,18 @@ defineExpose({ openEnvironmentMenu });
               <CheckIcon class="h-4 w-4 text-accent-strong" />
             </template>
           </DbMenuItem>
+          <template v-if="projectsFailed && !projects?.length">
+            <p class="px-2.5 py-2 text-sm text-ink-muted">
+              Could not load projects.
+            </p>
+            <DbMenuItem
+              data-testid="retry-projects"
+              @select="emit('retry-projects')">
+              Try again
+            </DbMenuItem>
+          </template>
           <p
-            v-if="!projects || projects.length === 0"
+            v-else-if="!projects || projects.length === 0"
             class="px-2.5 py-2 text-sm text-ink-muted">
             Loading projects…
           </p>

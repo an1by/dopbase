@@ -475,11 +475,12 @@ async fn replacing_an_agent_s_token_revokes_its_other_live_tokens_in_one_step() 
   };
   assert_eq!(projects(&old[0].1).await, 200);
 
+  // The new token may take the name of one it replaces.
   let (status, body) = token(
     &router,
     &owner,
     &agent,
-    json!({"name":"rotated","level":"read","replaceExisting":true}),
+    json!({"name":"first","level":"read","replaceExisting":true}),
   )
   .await;
   assert_eq!(status, 201, "{body}");
@@ -523,6 +524,82 @@ async fn replacing_an_agent_s_token_revokes_its_other_live_tokens_in_one_step() 
   assert_eq!(status, 422, "{body}");
   assert!(body["error"]["TOKEN_REPLACE_INVALID"].is_string(), "{body}");
   assert_eq!(projects(&laptop).await, 200);
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn a_personal_token_name_is_taken_only_while_its_token_is_live() {
+  let (_dir, state, router) = test_app().await;
+  let (root, _) = instance(&state, &router).await;
+  let member = person(&router, &root, "member@dopbase.com", "member").await;
+  let laptop = json!({"name":"laptop","level":"read"});
+  let (status, first) = token(&router, &member, "me", laptop.clone()).await;
+  assert_eq!(status, 201, "{first}");
+  let first = first["data"]["token"]["id"].as_str().unwrap().to_owned();
+  let (status, body) = token(&router, &member, "me", laptop.clone()).await;
+  assert_eq!(status, 409, "{body}");
+  assert!(body["error"]["TOKEN_ALREADY_EXISTS"].is_string(), "{body}");
+
+  let (status, body) = send(
+    &router,
+    "POST",
+    &format!("/api/v1/users/me/tokens/{first}/revoke"),
+    member.browser(),
+    None,
+  )
+  .await;
+  assert_eq!(status, 200, "{body}");
+  let (status, body) = token(&router, &member, "me", laptop).await;
+  assert_eq!(status, 201, "{body}");
+
+  // Left out or empty, the name is picked for you.
+  for body in [json!({"level":"read"}), json!({"name":" ","level":"read"})] {
+    let (status, created) = token(&router, &member, "me", body).await;
+    assert_eq!(status, 201, "{created}");
+    let name = created["data"]["token"]["name"].as_str().unwrap();
+    assert!(name.starts_with("token-"), "{name}");
+  }
+
+  // The revoked laptop token stays listed for 30 days, then only the audit
+  // log has it.
+  let ids = |list: &Value| -> Vec<String> {
+    list["data"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|token| token["id"].as_str().unwrap().to_owned())
+      .collect()
+  };
+  let (status, list) = send(
+    &router,
+    "GET",
+    "/api/v1/users/me/tokens",
+    member.browser(),
+    None,
+  )
+  .await;
+  assert_eq!(status, 200, "{list}");
+  assert!(ids(&list).contains(&first), "{list}");
+  sqlx::query("UPDATE personal_tokens SET revoked_at = ? WHERE id = ?")
+    .bind(app::utils::time::Stamp::stamp(
+      &(chrono::Utc::now() - chrono::Duration::days(31)),
+    ))
+    .bind(&first)
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+  let (status, list) = send(
+    &router,
+    "GET",
+    "/api/v1/users/me/tokens",
+    member.browser(),
+    None,
+  )
+  .await;
+  assert_eq!(status, 200, "{list}");
+  let after = ids(&list);
+  assert!(!after.contains(&first), "{after:?}");
+  assert_eq!(after.len(), 3, "{after:?}");
   state.db.close().await;
 }
 
@@ -793,4 +870,102 @@ async fn a_new_password_ends_the_tokens_made_under_the_old_one() {
   assert_eq!(status, 200, "{body}");
   let (status, _) = send(&router, "GET", "/api/v1/projects", As::Token(&raw), None).await;
   assert_eq!(status, 401);
+}
+
+/// Holds SQLite's write lock, runs `request` against it, and after 200 ms
+/// (time for the request to queue on its own write) runs `change` inside
+/// the held transaction and commits. Returns what the request answered.
+async fn while_the_write_waits<F>(
+  state: &app::state::AppState,
+  request: F,
+  change: &str,
+  bind: &str,
+) -> F::Output
+where
+  F: std::future::Future,
+{
+  let mut held = state.db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+  let interfere = async {
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    sqlx::query(change)
+      .bind(bind)
+      .execute(&mut *held)
+      .await
+      .unwrap();
+    held.commit().await.unwrap();
+  };
+  let (answer, ()) = tokio::join!(request, interfere);
+  answer
+}
+
+#[tokio::test]
+async fn a_grant_revoked_while_a_write_waits_stops_that_write() {
+  let (_dir, state, router) = test_app().await;
+  let (root, env) = instance(&state, &router).await;
+  let member = person(&router, &root, "member@dopbase.com", "member").await;
+  let dev = &env["payments/dev"];
+  grant(
+    &router,
+    &root,
+    ("user", &member.id),
+    ("project", Some("payments")),
+    "write",
+  )
+  .await;
+  let (_, body) = token(&router, &member, "me", json!({"name":"ci","level":"write"})).await;
+  let ci = plaintext(&body);
+  // Used once, so signing in with it writes nothing for a minute.
+  let (status, _) = send(&router, "GET", "/api/v1/projects", As::Token(&ci), None).await;
+  assert_eq!(status, 200);
+
+  let path = format!("/api/v1/environments/{dev}/secrets/LATE_WRITE");
+  let (status, body) = while_the_write_waits(
+    &state,
+    send(
+      &router,
+      "PUT",
+      &path,
+      As::Token(&ci),
+      Some(json!({"value":"should-not-land"})),
+    ),
+    "DELETE FROM grants WHERE account_id = $1",
+    &member.id,
+  )
+  .await;
+  assert_ne!(status, 200, "{body}");
+  let written: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets WHERE key = 'LATE_WRITE'")
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+  assert_eq!(written, 0);
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn an_ai_agent_handed_over_during_a_delete_still_holds_its_owner_back() {
+  let (_dir, state, router) = test_app().await;
+  let (root, _) = instance(&state, &router).await;
+  let owner = person(&router, &root, "lead@dopbase.com", "admin").await;
+  let leaving = person(&router, &root, "leaving@dopbase.com", "member").await;
+  let (status, body) = send(
+    &router,
+    "POST",
+    "/api/v1/agents",
+    owner.browser(),
+    Some(json!({"name":"review-bot"})),
+  )
+  .await;
+  assert_eq!(status, 201, "{body}");
+
+  let path = format!("/api/v1/users/{}", leaving.id);
+  let (status, body) = while_the_write_waits(
+    &state,
+    send(&router, "DELETE", &path, root.browser(), None),
+    "UPDATE agents SET owner_id = $1",
+    &leaving.id,
+  )
+  .await;
+  assert_eq!(status, 409, "{body}");
+  assert!(body["error"]["OWNS_AI_AGENTS"].is_string(), "{body}");
+  state.db.close().await;
 }

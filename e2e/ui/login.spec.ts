@@ -66,11 +66,11 @@ test(
   {
     tag: "@auth",
     annotation: about(
-      "Wrong passwords for one email say how many tries are left before a 15-minute pause, and typing with Caps Lock on shows a warning that leaving the field hides.",
+      "Wrong passwords for one email say how many tries are left before a 5-minute pause, and typing with Caps Lock on shows a warning that leaving the field hides.",
     ),
   },
   async ({ page }) => {
-    // The limit is counted per email. An email nobody has keeps root clear
+    // The limit is counted per email and address. An email nobody has keeps root clear
     // of it, and the server answers it the same way as a real account.
     const email = `${app.uniq("nobody")}@dopbase.com`;
     await step("Open the login page", async () => {
@@ -101,7 +101,7 @@ test(
       await password.fill("wrong-password-2");
       await page.getByRole("button", { name: "Sign in" }).click();
       await expect(page.getByTestId("login-error")).toContainText(
-        "3 more tries, then a 15-minute pause.",
+        "3 more tries, then a 5-minute pause.",
       );
     });
   },
@@ -197,5 +197,56 @@ test(
       await page.getByRole("link", { name: "Back to sign in" }).click();
       await expect(page).toHaveURL(/\/login$/);
     });
+  },
+);
+
+test(
+  "the sign-in pages show where Dopbase runs and link to dopbase.com",
+  {
+    tag: "@auth",
+    annotation: about(
+      "Login, Login help and CLI approval share one split layout: the turning dial, a Documentation link and the headline on the right, and a footer naming the hosting and version, with Dopbase linking to dopbase.com.",
+    ),
+  },
+  async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const footer = () => page.getByTestId("auth-version");
+
+    await step("Open the login page", async () => {
+      await page.goto("/login");
+      await expect(
+        page.getByRole("heading", { name: "Sign in", exact: true }),
+      ).toBeVisible();
+    });
+    await step("The right side shows the headline and docs link", async () => {
+      await expect(page.getByTestId("auth-artwork")).toBeAttached();
+      await expect(
+        page.getByRole("link", { name: "Documentation" }),
+      ).toHaveAttribute("href", "https://docs.dopbase.com");
+    });
+    await step("The footer names the server and its version", async () => {
+      await expect(footer()).toHaveText(/^Self-hosted, Dopbase \d+\.\d+\.\d+/);
+      await expect(page.getByText("Trouble signing in?")).toBeVisible();
+    });
+    await step("Dopbase in the footer links to dopbase.com", async () => {
+      const link = footer().getByRole("link", { name: "Dopbase" });
+      await expect(link).toHaveAttribute("href", "https://dopbase.com");
+      await expect(link).not.toHaveAttribute("rel", /nofollow/);
+    });
+    await step("Login help shows the same footer", async () => {
+      await page.getByText("Trouble signing in?").click();
+      await expect(page).toHaveURL(/\/login\/help$/);
+      await expect(footer()).toHaveText(/^Self-hosted, Dopbase \d/);
+    });
+    await step(
+      "CLI approval shows the same footer, with nothing before it",
+      async () => {
+        await app.signIn(page);
+        await page.goto("/cli/approve");
+        await expect(page.getByTestId("auth-footer")).toHaveText(
+          /^Self-hosted, Dopbase \d/,
+        );
+      },
+    );
   },
 );

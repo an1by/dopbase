@@ -10,13 +10,17 @@ use crate::{
     limits::{MAX_SECRET_COLLECTION_BYTES, MAX_SECRETS_PER_ENVIRONMENT},
   },
   models::SecretInput,
+  modules::secrets::model::SecretFile,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashSet, time::Duration};
+use std::{
+  collections::{BTreeMap, HashSet},
+  time::Duration,
+};
 
 const LIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The cache alias a runner token's environment is stored under, so a run
@@ -50,6 +54,9 @@ pub struct RuntimeLoad {
   pub environment: String,
   pub environment_id: String,
   pub entries: Vec<SecretInput>,
+  /// Which entries are files, by key. `run --mount` reads it to decode a
+  /// binary file and to name the file it writes.
+  pub files: BTreeMap<String, SecretFile>,
   pub source: RuntimeSource,
 }
 
@@ -60,6 +67,9 @@ struct RuntimeResponse {
   environment: String,
   environment_id: String,
   entries: Vec<SecretInput>,
+  /// Absent from a server older than file secrets.
+  #[serde(default)]
+  files: BTreeMap<String, SecretFile>,
 }
 
 pub async fn load(
@@ -80,24 +90,34 @@ async fn load_aliased(
   let live = tokio::time::timeout(LIVE_TIMEOUT, fetch_live(api, reference)).await;
   match live {
     Ok(Ok(runtime)) => {
+      // Moved, not copied: the cache borrows the values to write them and
+      // the caller gets them back below.
       let cached = CachedRuntime {
-        project: runtime.project.clone(),
-        environment: runtime.environment.clone(),
-        environment_id: runtime.environment_id.clone(),
-        aliases,
-        fetched_at: Utc::now(),
-        entries: runtime.entries.clone(),
-      };
-      let cache_warning = store::save(server, api.credential_token()?, reference, &cached)
-        .err()
-        .map(|error| {
-          format!("live secrets were loaded, but the encrypted cache was not updated: {error}")
-        });
-      Ok(RuntimeLoad {
         project: runtime.project,
         environment: runtime.environment,
         environment_id: runtime.environment_id,
+        aliases,
+        fetched_at: Utc::now(),
         entries: runtime.entries,
+        files: runtime.files,
+      };
+      let cache_warning = store::save(
+        server,
+        api.credential_token()?,
+        api.cache_slot(),
+        reference,
+        &cached,
+      )
+      .err()
+      .map(|error| {
+        format!("live secrets were loaded, but the encrypted cache was not updated: {error:#}")
+      });
+      Ok(RuntimeLoad {
+        project: cached.project,
+        environment: cached.environment,
+        environment_id: cached.environment_id,
+        entries: cached.entries,
+        files: cached.files,
         source: RuntimeSource::Live { cache_warning },
       })
     }
@@ -154,6 +174,9 @@ struct RunnerResponse {
   environment: String,
   environment_id: String,
   entries: Vec<SecretInput>,
+  /// Absent from a server older than file secrets.
+  #[serde(default)]
+  files: BTreeMap<String, SecretFile>,
 }
 
 /// Loads the runner token's own environment. `expected` is the reference
@@ -170,7 +193,7 @@ pub async fn load_runner(
     (Err(error), Some(expected))
       if client::coded_message(&error, TOKEN_SCOPE_INVALID).is_some() =>
     {
-      bail!(scope_refused(expected))
+      Err(ScopeRefused(expected.to_owned()).into())
     }
     (loaded, _) => loaded,
   }
@@ -186,24 +209,34 @@ async fn load_runner_live(
     Ok(Ok(runtime)) => {
       // `store::save` adds the environment ID and `project/environment`.
       let aliases = vec![format!("{}/{}", runtime.project_id, runtime.environment)];
+      // Moved, not copied: the cache borrows the values to write them and
+      // the caller gets them back below.
       let cached = CachedRuntime {
-        project: runtime.project.clone(),
-        environment: runtime.environment.clone(),
-        environment_id: runtime.environment_id.clone(),
-        aliases,
-        fetched_at: Utc::now(),
-        entries: runtime.entries.clone(),
-      };
-      let cache_warning = store::save(server, api.credential_token()?, RUNNER_ALIAS, &cached)
-        .err()
-        .map(|error| {
-          format!("live secrets were loaded, but the encrypted cache was not updated: {error}")
-        });
-      Ok(RuntimeLoad {
         project: runtime.project,
         environment: runtime.environment,
         environment_id: runtime.environment_id,
+        aliases,
+        fetched_at: Utc::now(),
         entries: runtime.entries,
+        files: runtime.files,
+      };
+      let cache_warning = store::save(
+        server,
+        api.credential_token()?,
+        api.cache_slot(),
+        RUNNER_ALIAS,
+        &cached,
+      )
+      .err()
+      .map(|error| {
+        format!("live secrets were loaded, but the encrypted cache was not updated: {error:#}")
+      });
+      Ok(RuntimeLoad {
+        project: cached.project,
+        environment: cached.environment,
+        environment_id: cached.environment_id,
+        entries: cached.entries,
+        files: cached.files,
         source: RuntimeSource::Live { cache_warning },
       })
     }
@@ -259,19 +292,32 @@ fn ensure_runner_environment(
 ) -> Result<()> {
   match expected {
     Some(expected) if !aliases.iter().any(|alias| alias == expected) => {
-      bail!(scope_refused(expected))
+      Err(ScopeRefused(expected.to_owned()).into())
     }
     _ => Ok(()),
   }
 }
 
-/// The refusal names only what the caller asked for, never the token's own
+/// A runner token asked for an environment it can't read. The refusal
+/// names only what the caller asked for, never the token's own
 /// environment, since it is printed wherever the run's output goes.
-fn scope_refused(expected: &str) -> String {
-  format!(
-    "The runner token cannot access {expected}. Drop the environment reference to run the token's own environment, or use a token made for {expected}."
-  )
+#[derive(Debug)]
+pub(crate) struct ScopeRefused(pub String);
+
+impl std::fmt::Display for ScopeRefused {
+  fn fmt(
+    &self,
+    formatter: &mut std::fmt::Formatter<'_>,
+  ) -> std::fmt::Result {
+    let expected = &self.0;
+    write!(
+      formatter,
+      "The runner token cannot access {expected}. Drop the environment reference to run the token's own environment, or use a token made for {expected}."
+    )
+  }
 }
+
+impl std::error::Error for ScopeRefused {}
 
 fn load_runner_after_failure(
   server: &ResolvedServer,
@@ -281,9 +327,9 @@ fn load_runner_after_failure(
 ) -> Result<RuntimeLoad> {
   let token = api.credential_token()?;
   // An entry an older CLI saved has no runner alias, only the reference.
-  let cached = store::load(server, token, RUNNER_ALIAS)
+  let cached = store::load(server, token, api.cache_slot(), RUNNER_ALIAS)
     .or_else(|error| match expected {
-      Some(reference) => store::load(server, token, reference),
+      Some(reference) => store::load(server, token, api.cache_slot(), reference),
       None => Err(error),
     })
     .with_context(|| {
@@ -330,7 +376,7 @@ fn load_after_failure(
   reference: &str,
   reason: String,
 ) -> Result<RuntimeLoad> {
-  let cached = store::load(server, api.credential_token()?, reference).with_context(|| {
+  let cached = store::load(server, api.credential_token()?, api.cache_slot(), reference).with_context(|| {
     format!(
       "{reason}. \nEnvironment variables were not injected, and the child was not started because no usable encrypted cache is available for {reference}"
     )
@@ -350,6 +396,7 @@ fn cached_load(
     environment: cached.environment,
     environment_id: cached.environment_id,
     entries: cached.entries,
+    files: cached.files,
     source: RuntimeSource::Cache {
       fetched_at,
       age,

@@ -1,18 +1,73 @@
 import { apiRequest } from "./http.client";
 import type { SecretEntry } from "./projects.api";
 
+/** How a file secret's value holds the file: as it is, or base64 for binary. */
+export type SecretFileEncoding = "text" | "base64";
+
+/** Set on a version that was stored from a file. */
+export interface SecretFile {
+  name: string;
+  encoding: SecretFileEncoding;
+  /** The file's own size in bytes, before any base64. */
+  size: number;
+}
+
+/** What a client sends with a value that came from a file. */
+export type SecretFileInput = Pick<SecretFile, "name" | "encoding">;
+
+/** How the server encodes a value it generates. */
+export type GenerateFormat = "base62" | "hex" | "base64" | "base64url";
+
+/** A value for the server to make: a format and the bytes of entropy. */
+export interface GenerateSpec {
+  format: GenerateFormat;
+  bytes: number;
+}
+
 /** Metadata only — secret values are never part of a listing. */
 export interface SecretMetadata {
   key: string;
   version: number;
   createdAt: string;
   updatedAt: string;
+  /** Present when the current version was stored from a file. */
+  file?: SecretFile;
 }
 
 export interface RevealedSecret {
   key: string;
   value: string;
   version: number;
+  /** Present when this version was stored from a file. */
+  file?: SecretFile;
+  /**
+   * Filled-in reveals only: each reference still in `value` and why
+   * nothing filled it in. Left out when there are none.
+   */
+  unfilled?: UnfilledReference[];
+}
+
+/** A reference left as written in a filled-in value, and why. */
+export type UnfilledReference = {
+  /** The reference as written, `$` to `}`. */
+  reference: string;
+} & (
+  | {
+      reason:
+        | "missing"
+        | "file"
+        | "tooLarge"
+        | "valueTooLarge"
+        | "environmentTooLarge";
+    }
+  /** `keys`: every secret in the loop, sorted. */
+  | { reason: "loop"; keys: string[] }
+);
+
+/** A value filled in the way apps get it, and the references left in it. */
+export interface FilledInValue {
+  value: string;
+  unfilled: UnfilledReference[];
 }
 
 export type ImportMode = "merge" | "replace";
@@ -28,6 +83,11 @@ export interface ImportSecretsRequest {
   envLayout?: string;
   /** Revision returned by the dry run being confirmed. */
   expectedRevision?: string;
+  /**
+   * Set by the `.env` editor, which never shows file secrets: a replace
+   * keeps them, and an entry that names one is refused.
+   */
+  keepFiles?: boolean;
 }
 
 export interface ImportSecretsResponse {
@@ -37,6 +97,8 @@ export interface ImportSecretsResponse {
   deletedKeys: string[];
   dryRun: boolean;
   revision: string;
+  /** Updated or deleted keys that hold a file. An older server omits it. */
+  fileKeys?: string[];
 }
 
 export interface CopySecretsResponse {
@@ -50,6 +112,8 @@ export interface ExportSecretsResponse {
   entries: SecretEntry[];
   revision: string;
   envLayout: string | null;
+  /** Which exported keys are files. An older server omits it. */
+  files?: Record<string, SecretFile>;
 }
 
 const base = (environmentId: string): string =>
@@ -78,20 +142,44 @@ export async function getSecret(
 /**
  * Creates or updates a secret. With `createOnly`, the server refuses with
  * `SECRET_VERSION_CONFLICT` (409) when the key exists by then, instead of
- * overwriting a value set meanwhile.
+ * overwriting a value set meanwhile. With `file`, the value is that file's
+ * content (base64 when binary) and the version is tagged with its name.
  */
 export async function setSecret(
   environmentId: string,
   key: string,
   value: string,
-  { createOnly = false }: { createOnly?: boolean } = {},
+  {
+    createOnly = false,
+    file,
+  }: { createOnly?: boolean; file?: SecretFileInput } = {},
 ): Promise<SecretMetadata> {
   const { data } = await apiRequest<SecretMetadata>(
     `${base(environmentId)}/${encodeURIComponent(key)}`,
     {
       method: "PUT",
-      body: createOnly ? { value, createOnly } : { value },
+      body: {
+        value,
+        ...(createOnly ? { createOnly } : {}),
+        ...(file ? { file } : {}),
+      },
     },
+  );
+  return data;
+}
+
+/**
+ * Has the server make a random value and store it as the next version. The
+ * response is metadata only: reveal the secret to read the value.
+ */
+export async function generateSecret(
+  environmentId: string,
+  key: string,
+  generate: GenerateSpec,
+): Promise<SecretMetadata> {
+  const { data } = await apiRequest<SecretMetadata>(
+    `${base(environmentId)}/${encodeURIComponent(key)}`,
+    { method: "PUT", body: { generate } },
   );
   return data;
 }
@@ -105,13 +193,19 @@ export async function deleteSecret(
   });
 }
 
-/** Reveals one plaintext value. Requires recent password authentication. */
+/**
+ * Reveals one plaintext value. Requires recent password authentication.
+ * With `resolve`, its `${KEY}` references come back filled in, as an app
+ * gets them, while secret references are on.
+ */
 export async function revealSecret(
   environmentId: string,
   key: string,
+  { resolve = false }: { resolve?: boolean } = {},
 ): Promise<RevealedSecret> {
+  const query = resolve ? "?references=resolve" : "";
   const { data } = await apiRequest<RevealedSecret>(
-    `${base(environmentId)}/${encodeURIComponent(key)}/reveal`,
+    `${base(environmentId)}/${encodeURIComponent(key)}/reveal${query}`,
     { method: "POST" },
   );
   return data;
@@ -151,12 +245,23 @@ export async function importSecrets(
   return data;
 }
 
-/** Exports every secret plaintext. Requires recent password authentication. */
+/**
+ * Exports every secret plaintext. Requires recent password authentication.
+ * With `files: "exclude"`, file secrets are left out, for the `.env` editor.
+ * With `references: "resolve"`, `${KEY}` references are filled in the way
+ * an app gets them, when the server has them on. Without it values come
+ * back as stored, which is what anything that saves them back needs.
+ */
 export async function exportSecrets(
   environmentId: string,
+  { files, references }: { files?: "exclude"; references?: "resolve" } = {},
 ): Promise<ExportSecretsResponse> {
+  const query = new URLSearchParams();
+  if (files) query.set("files", files);
+  if (references) query.set("references", references);
+  const search = query.toString();
   const { data } = await apiRequest<ExportSecretsResponse>(
-    `${base(environmentId)}/export`,
+    `${base(environmentId)}/export${search ? `?${search}` : ""}`,
     { method: "POST" },
   );
   return data;
@@ -177,6 +282,8 @@ export interface SecretVersion {
   current: boolean;
   /** False once retention has removed the value. */
   restorable: boolean;
+  /** Present when this version was stored from a file. */
+  file?: SecretFile;
 }
 
 export interface SecretVersionPage {
@@ -206,9 +313,9 @@ export async function listSecretVersions(
   if (options.limit !== undefined) params.set("limit", String(options.limit));
   if (options.before !== undefined)
     params.set("before", String(options.before));
-  const query = params.size > 0 ? `?${params.toString()}` : "";
+  const search = params.toString();
   const { data } = await apiRequest<SecretVersionPage>(
-    `${base(environmentId)}/${encodeURIComponent(key)}/versions${query}`,
+    `${base(environmentId)}/${encodeURIComponent(key)}/versions${search ? `?${search}` : ""}`,
     { signal: options.signal },
   );
   return data;

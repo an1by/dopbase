@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatAge,
   formatBytes,
   formatDateTime,
+  formatDays,
   formatDuration,
   formatHosting,
   formatRelativeTime,
@@ -33,6 +35,33 @@ describe("formatRelativeTime", () => {
   });
 });
 
+describe("formatAge", () => {
+  it("says now under a minute", () => {
+    expect(formatAge("2026-08-28T12:00:00Z", NOW)).toBe("now");
+    expect(formatAge("2026-08-28T11:59:01Z", NOW)).toBe("now");
+  });
+
+  it("uses one unit, changing at each edge", () => {
+    expect(formatAge("2026-08-28T11:59:00Z", NOW)).toBe("1m");
+    expect(formatAge("2026-08-28T11:00:01Z", NOW)).toBe("59m");
+    expect(formatAge("2026-08-28T11:00:00Z", NOW)).toBe("1h");
+    expect(formatAge("2026-08-27T12:00:01Z", NOW)).toBe("23h");
+    expect(formatAge("2026-08-27T12:00:00Z", NOW)).toBe("1d");
+  });
+
+  it("counts days up to a year, with no month unit", () => {
+    expect(formatAge("2026-05-01T12:00:00Z", NOW)).toBe("119d");
+    expect(formatAge("2025-08-29T12:00:00Z", NOW)).toBe("364d");
+    expect(formatAge("2025-08-28T12:00:00Z", NOW)).toBe("1y");
+    expect(formatAge("2023-08-01T12:00:00Z", NOW)).toBe("3y");
+  });
+
+  it("treats a time in the future as now and bad input as a dash", () => {
+    expect(formatAge("2026-08-28T12:05:00Z", NOW)).toBe("now");
+    expect(formatAge("not-a-date", NOW)).toBe("—");
+  });
+});
+
 describe("formatDateTime", () => {
   it("returns the raw input when unparseable", () => {
     expect(formatDateTime("not-a-date")).toBe("not-a-date");
@@ -50,6 +79,32 @@ describe("formatBytes", () => {
     expect(formatBytes(1024)).toBe("1.0 KB");
     expect(formatBytes(20480)).toBe("20 KB");
     expect(formatBytes(1572864)).toBe("1.5 MB");
+  });
+
+  it("moves to the next unit when rounding reaches 1024", () => {
+    expect(formatBytes(1048575)).toBe("1.0 MB");
+  });
+
+  it("stays in terabytes past the last unit", () => {
+    expect(formatBytes(1024 ** 5)).toBe("1024 TB");
+  });
+
+  it("can round up, so a size over a limit never reads as the limit", () => {
+    expect(formatBytes(64 * 1024 + 1, { roundUp: true })).toBe("65 KB");
+    expect(formatBytes(1536 + 1, { roundUp: true })).toBe("1.6 KB");
+  });
+});
+
+describe("formatDays", () => {
+  it("says day for one", () => {
+    expect(formatDays(1)).toBe("1 day");
+  });
+
+  it.each([
+    [7, "7 days"],
+    [365, "365 days"],
+  ])("says days for %i", (days, text) => {
+    expect(formatDays(days)).toBe(text);
   });
 });
 

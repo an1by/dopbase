@@ -380,3 +380,40 @@ test(
     );
   },
 );
+
+test(
+  "the access report keeps answering under load",
+  {
+    tag: "@people",
+    annotation: about(
+      "Forty access reports at once all answer 200. Each one used to hold a database connection while it waited for a second, so a burst emptied the pool of 10 and the rest failed with 500 after 5 seconds.",
+    ),
+  },
+  async () => {
+    const member = await app.make.user({ role: "Member" });
+    const project = await app.make.project();
+    await grant(app, member, "read", { project: project.name });
+    const statuses = await step(
+      "40 × GET /users/{id}/access at the same time",
+      async () => {
+        const started = Date.now();
+        const results = await Promise.all(
+          Array.from({ length: 40 }, () =>
+            app.api.send("GET", `/users/${member.id}/access`, undefined, QUIET),
+          ),
+        );
+        return {
+          codes: results.map((r) => r.status),
+          ms: Date.now() - started,
+        };
+      },
+    );
+    await step(
+      "Every one is 200, well inside the pool's 5 s wait",
+      async () => {
+        expect(statuses.codes.filter((code) => code !== 200)).toEqual([]);
+        expect(statuses.ms).toBeLessThan(5_000);
+      },
+    );
+  },
+);

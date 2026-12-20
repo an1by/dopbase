@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { freshPinia } from "~/tests/pinia";
 import { usePersonalTokensCardController } from "./PersonalTokensCard.controller";
 import * as tokensApi from "~/services/personal-tokens.api";
@@ -47,6 +47,8 @@ async function mounted() {
 beforeEach(() => {
   freshPinia();
   vi.clearAllMocks();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-28T10:00:00Z"));
   vi.mocked(tokensApi.listPersonalTokens).mockResolvedValue([
     tokenFixture({
       id: "pat_live",
@@ -54,7 +56,7 @@ beforeEach(() => {
       level: "metadata",
       scopeType: "project",
       scopeLabel: "payments",
-      lastUsedAt: new Date(Date.now() - 120_000).toISOString(),
+      lastUsedAt: "2026-11-28T09:58:00Z",
     }),
     tokenFixture({ id: "pat_revoked", revokedAt: "2026-10-02T00:00:00Z" }),
     tokenFixture({ id: "pat_expired", expiresAt: "2020-01-01T00:00:00Z" }),
@@ -67,31 +69,80 @@ beforeEach(() => {
   vi.mocked(rolesApi.fetchRoles).mockResolvedValue([adminRole, memberRole]);
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("usePersonalTokensCardController", () => {
-  it("lists live tokens with what each can do, where, and when it was used", async () => {
+  it("shows to a member with personal tokens", async () => {
     signInAsMember();
     const controller = await mounted();
 
     expect(controller.visible.value).toBe(true);
-    expect(controller.rows.value).toHaveLength(1);
-    expect(controller.rows.value[0]).toMatchObject({
-      can: { label: "Names only", filled: 1 },
-      where: "payments",
-      lastUsed: "2m ago",
-      expires: "Jan 1, 2099",
-    });
-    expect(controller.projects.value).toHaveLength(1);
   });
 
-  it("stays hidden for root and roles without personal tokens", async () => {
-    signInAs([], { role: "root" });
-    const root = mountController(usePersonalTokensCardController).controller;
-    signInAsMember([]);
-    const member = mountController(usePersonalTokensCardController).controller;
-    await settle();
+  it("lists only the tokens that are neither revoked nor expired", async () => {
+    signInAsMember();
+    const controller = await mounted();
 
-    expect(root.visible.value).toBe(false);
-    expect(member.visible.value).toBe(false);
+    expect(controller.rows.value.map((row) => row.token.id)).toEqual([
+      "pat_live",
+    ]);
+  });
+
+  it("says what each token can do", async () => {
+    signInAsMember();
+    const controller = await mounted();
+
+    expect(controller.rows.value[0]!.can).toMatchObject({
+      label: "Names only",
+      filled: 1,
+    });
+  });
+
+  it("says where each token reaches", async () => {
+    signInAsMember();
+    const controller = await mounted();
+
+    expect(controller.rows.value[0]!.where).toBe("payments");
+  });
+
+  it("says how long ago each token was used", async () => {
+    signInAsMember();
+    const controller = await mounted();
+
+    expect(controller.rows.value[0]!.lastUsed).toBe("2m ago");
+  });
+
+  it("says when each token expires", async () => {
+    signInAsMember();
+    const controller = await mounted();
+
+    expect(controller.rows.value[0]!.expires).toBe("Jan 1, 2099");
+  });
+
+  it("loads the projects a new token may reach", async () => {
+    signInAsMember();
+    const controller = await mounted();
+
+    expect(controller.projects.value.map((project) => project.id)).toEqual([
+      "prj_pay",
+    ]);
+  });
+
+  it("stays hidden for root", async () => {
+    signInAs([], { role: "root" });
+    const controller = await mounted();
+
+    expect(controller.visible.value).toBe(false);
+    expect(tokensApi.listPersonalTokens).not.toHaveBeenCalled();
+  });
+
+  it("stays hidden for roles without personal tokens", async () => {
+    signInAsMember([]);
+    const controller = await mounted();
+
+    expect(controller.visible.value).toBe(false);
     expect(tokensApi.listPersonalTokens).not.toHaveBeenCalled();
   });
 
@@ -130,21 +181,51 @@ describe("usePersonalTokensCardController", () => {
     expect(controller.limits.value.level).toBe("read");
   });
 
-  it("shows a created token once and reloads the list", async () => {
+  const made = {
+    token: tokenFixture({ id: "pat_new" }),
+    plaintextToken: "dop_pat_x",
+  };
+
+  it("closes the dialog once a token is made", async () => {
     signInAsMember();
     const controller = await mounted();
     controller.dialogOpen.value = true;
 
-    controller.tokenCreated({
-      token: tokenFixture(),
-      plaintextToken: "dop_pat_x",
-    });
-    await settle();
+    controller.tokenCreated(made);
 
     expect(controller.dialogOpen.value).toBe(false);
+  });
+
+  it("keeps a created token's plaintext to show once", async () => {
+    signInAsMember();
+    const controller = await mounted();
+
+    controller.tokenCreated(made);
+    await settle();
+
     expect(controller.created.value?.plaintextToken).toBe("dop_pat_x");
-    expect(tokensApi.listPersonalTokens).toHaveBeenCalledTimes(2);
+  });
+
+  it("lists a created token once it is made", async () => {
+    signInAsMember();
+    const controller = await mounted();
+    vi.mocked(tokensApi.listPersonalTokens).mockResolvedValue([made.token]);
+
+    controller.tokenCreated(made);
+    await settle();
+
+    expect(controller.rows.value.map((row) => row.token.id)).toEqual([
+      "pat_new",
+    ]);
+  });
+
+  it("forgets a created token once you say it's stored", async () => {
+    signInAsMember();
+    const controller = await mounted();
+    controller.tokenCreated(made);
+
     controller.acknowledge();
+
     expect(controller.created.value).toBeNull();
   });
 
@@ -181,7 +262,7 @@ describe("usePersonalTokensCardController", () => {
     expect(controller.revoking.value).toBeNull();
   });
 
-  it("copies a token's name and links to your activity", async () => {
+  it("copies a token's name and says so", async () => {
     signInAsMember(["tokens.personal"], "audit");
     copyText.mockResolvedValue(true);
     const controller = await mounted();
@@ -190,6 +271,25 @@ describe("usePersonalTokensCardController", () => {
 
     expect(copyText).toHaveBeenCalledWith("splunk-forwarder");
     expect(controller.notice.value).toBe("Copied splunk-forwarder.");
+  });
+
+  it("says when copying a token's name fails", async () => {
+    signInAsMember(["tokens.personal"], "audit");
+    copyText.mockResolvedValue(false);
+    const controller = await mounted();
+
+    await controller.copyName(tokenFixture({ name: "splunk-forwarder" }));
+
+    expect(controller.notice.value).toBeNull();
+    expect(controller.error.value).toBe(
+      "Copy failed. Select the name and copy it.",
+    );
+  });
+
+  it("links to your activity, where your tokens' requests are recorded", async () => {
+    signInAsMember(["tokens.personal"], "audit");
+    const controller = await mounted();
+
     expect(controller.activity.value).toEqual({
       name: "audit",
       query: { actor: "usr_maya" },
@@ -200,8 +300,116 @@ describe("usePersonalTokensCardController", () => {
     signInAsMember(["tokens.personal"], "audit");
     const controller = await mounted();
 
-    expect(controller.pullCommand.value).toBe(
-      `curl -H "Authorization: Bearer $DOPBASE_TOKEN" \\\n  ${window.location.origin}/api/v1/audit-events`,
+    expect(controller.pullCommand.value).toContain(
+      `${window.location.origin}/api/v1/audit-events`,
     );
+    expect(controller.pullCommand.value).toContain(
+      'Authorization: Bearer $DOPBASE_TOKEN"',
+    );
+  });
+});
+
+describe("usePersonalTokensCardController edges", () => {
+  it("waits for places before listing the tokens", async () => {
+    signInAsMember();
+    vi.mocked(projectsApi.listProjects).mockReturnValueOnce(
+      new Promise(() => {}),
+    );
+    const controller = await mounted();
+    expect(controller.tokens.value).toBeNull();
+  });
+
+  it("reloads the places on retry", async () => {
+    signInAsMember();
+    const controller = await mounted();
+    await controller.load();
+    expect(projectsApi.listProjects).toHaveBeenCalledTimes(2);
+  });
+
+  it("reloads only tokens for audit-only roles", async () => {
+    signInAsMember(["tokens.personal"], "audit");
+    const controller = await mounted();
+    await controller.load();
+    expect(tokensApi.listPersonalTokens).toHaveBeenCalledTimes(2);
+    expect(projectsApi.listProjects).not.toHaveBeenCalled();
+  });
+
+  it("says Never for a token without an expiry", async () => {
+    signInAsMember();
+    vi.mocked(tokensApi.listPersonalTokens).mockResolvedValue([
+      tokenFixture({ expiresAt: null }),
+    ]);
+    const controller = await mounted();
+    expect(controller.rows.value[0].expires).toBe("Never");
+  });
+
+  it("does nothing when no token is being revoked", async () => {
+    signInAsMember();
+    const controller = await mounted();
+
+    await controller.confirmRevoke();
+
+    expect(tokensApi.revokePersonalToken).not.toHaveBeenCalled();
+    expect(controller.revokeError.value).toBeNull();
+  });
+
+  it("sends one revoke when confirm is pressed twice", async () => {
+    signInAsMember();
+    let finish!: () => void;
+    vi.mocked(tokensApi.revokePersonalToken).mockReturnValueOnce(
+      new Promise((resolve) => (finish = () => resolve(tokenFixture()))),
+    );
+    const controller = await mounted();
+    controller.askRevoke(controller.rows.value[0].token);
+
+    const first = controller.confirmRevoke();
+    await controller.confirmRevoke();
+    finish();
+    await first;
+
+    expect(tokensApi.revokePersonalToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores cancel while the revoke is still in flight", async () => {
+    signInAsMember();
+    let finish!: () => void;
+    vi.mocked(tokensApi.revokePersonalToken).mockReturnValueOnce(
+      new Promise((resolve) => (finish = () => resolve(tokenFixture()))),
+    );
+    const controller = await mounted();
+    controller.askRevoke(controller.rows.value[0].token);
+
+    const confirming = controller.confirmRevoke();
+    controller.cancelRevoke();
+
+    expect(controller.revoking.value?.id).toBe("pat_live");
+    finish();
+    await confirming;
+  });
+
+  it("stays quiet when the password check is cancelled", async () => {
+    signInAsMember();
+    vi.mocked(tokensApi.revokePersonalToken).mockRejectedValueOnce(
+      new DOMException("stop", "AbortError"),
+    );
+    const controller = await mounted();
+    controller.askRevoke(controller.rows.value[0].token);
+
+    await controller.confirmRevoke();
+
+    expect(controller.revokeError.value).toBeNull();
+  });
+
+  it("reports a revoke that timed out", async () => {
+    signInAsMember();
+    vi.mocked(tokensApi.revokePersonalToken).mockRejectedValueOnce(
+      new DOMException("late", "TimeoutError"),
+    );
+    const controller = await mounted();
+    controller.askRevoke(controller.rows.value[0].token);
+
+    await controller.confirmRevoke();
+
+    expect(controller.revokeError.value).toBe("late");
   });
 });

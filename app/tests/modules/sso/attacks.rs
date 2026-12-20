@@ -569,6 +569,60 @@ async fn anonymous_endpoints_cap_what_one_client_can_hold_open() {
   assert!(body["error"]["RATE_LIMITED"].is_string());
 }
 
+/// A request from `address`, the way a real connection arrives. Returns
+/// the status and the `Location` header, empty when there is none.
+async fn request_from(
+  router: &Router,
+  method: &str,
+  path: &str,
+  address: &str,
+) -> (u16, String) {
+  let mut request = Request::builder()
+    .method(method)
+    .uri(path)
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Body::from("{}"))
+    .unwrap();
+  request.extensions_mut().insert(axum::extract::ConnectInfo(
+    address.parse::<std::net::SocketAddr>().unwrap(),
+  ));
+  let response = router.clone().oneshot(request).await.unwrap();
+  let location = response
+    .headers()
+    .get(header::LOCATION)
+    .and_then(|value| value.to_str().ok())
+    .unwrap_or_default()
+    .to_owned();
+  (response.status().as_u16(), location)
+}
+
+// An IPv6 client usually holds a whole /64 and can use a new address for
+// every request, so the per-client caps count the /64.
+#[tokio::test]
+async fn anonymous_endpoint_caps_count_an_ipv6_client_per_64() {
+  let fixture = sso_fixture().await;
+  let router = &fixture.router;
+  for n in 0..20 {
+    let address = format!("[2001:db8:1:2::{n:x}]:4000");
+    let (status, location) = request_from(router, "GET", "/api/v1/auth/sso/start", &address).await;
+    assert_eq!(status, 302);
+    assert!(!location.starts_with("/login"), "start {n}: {location}");
+    let (status, _) = request_from(router, "POST", "/api/v1/auth/cli/device", &address).await;
+    assert_eq!(status, 201, "CLI login {n}");
+  }
+  let crowded = "[2001:db8:1:2::ffff]:4000";
+  let (_, location) = request_from(router, "GET", "/api/v1/auth/sso/start", crowded).await;
+  assert_eq!(location, "/login?sso_error=unavailable");
+  let (status, _) = request_from(router, "POST", "/api/v1/auth/cli/device", crowded).await;
+  assert_eq!(status, 429);
+
+  let elsewhere = "[2001:db8:1:3::1]:4000";
+  let (_, location) = request_from(router, "GET", "/api/v1/auth/sso/start", elsewhere).await;
+  assert!(!location.starts_with("/login"), "{location}");
+  let (status, _) = request_from(router, "POST", "/api/v1/auth/cli/device", elsewhere).await;
+  assert_eq!(status, 201);
+}
+
 #[tokio::test]
 async fn guessed_callbacks_are_rate_limited_without_flooding_the_audit_log() {
   let fixture = sso_fixture().await;

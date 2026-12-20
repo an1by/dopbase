@@ -39,20 +39,22 @@ describe("shared validation", () => {
     expect(isSafeRedirect(`/${"a".repeat(600)}`)).toBe(false);
   });
 
-  it("counts password characters consistently with the server", () => {
-    expect(validatePasswordLength("short")).toEqual({
-      valid: false,
-      code: "PASSWORD_TOO_SHORT",
-    });
-    expect(validatePasswordLength("😀".repeat(12))).toEqual({
-      valid: true,
-      code: undefined,
-    });
-    expect(validatePasswordLength("x".repeat(129))).toEqual({
-      valid: false,
-      code: "PASSWORD_TOO_LONG",
-    });
-  });
+  it.each([
+    ["11 characters", "x".repeat(11), "PASSWORD_TOO_SHORT"],
+    ["12 characters", "x".repeat(12), undefined],
+    ["128 characters", "x".repeat(128), undefined],
+    ["129 characters", "x".repeat(129), "PASSWORD_TOO_LONG"],
+    ["11 emoji", "😀".repeat(11), "PASSWORD_TOO_SHORT"],
+    ["12 emoji", "😀".repeat(12), undefined],
+  ])(
+    "counts a password of %s by characters, as the server does",
+    (_label, password, code) => {
+      expect(validatePasswordLength(password)).toEqual({
+        valid: code === undefined,
+        code,
+      });
+    },
+  );
 
   it("matches the backend secret-key grammar", () => {
     expect(isValidSecretKey("DATABASE_URL")).toBe(true);

@@ -163,7 +163,7 @@ const commands = ["dopbase login", "dopbase project create payments"];
               <span class="font-mono">web</span>
             </p>
             <p class="text-sm leading-[22px] text-ink-muted">
-              Add its environments (dev, staging, prod) once it exists.
+              Add its environments (local, stag, prod) once it exists.
             </p>
             <DbButton
               variant="primary"

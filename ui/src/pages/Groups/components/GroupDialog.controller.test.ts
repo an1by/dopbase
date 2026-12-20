@@ -69,17 +69,27 @@ describe("useGroupDialog", () => {
     expect(dialog.saving.value).toBe(false);
   });
 
-  it("clears the last attempt when it opens again", async () => {
+  it("clears the name error when it opens again", async () => {
     const open = ref(true);
     const dialog = useGroupDialog(open, ref(null));
     dialog.name.value = "";
     await dialog.submit();
-    expect(dialog.nameError.value).not.toBeNull();
+    expect(dialog.nameError.value).toBe("Enter a group name.");
     open.value = false;
     await nextTick();
     open.value = true;
     await nextTick();
     expect(dialog.nameError.value).toBeNull();
+  });
+
+  it("forgets the name typed last time when it opens again", async () => {
+    const open = ref(true);
+    const dialog = useGroupDialog(open, ref(null));
+    dialog.name.value = "Platform";
+    open.value = false;
+    await nextTick();
+    open.value = true;
+    await nextTick();
     expect(dialog.name.value).toBe("");
   });
 });

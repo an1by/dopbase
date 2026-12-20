@@ -24,7 +24,8 @@ never reaches further than that account does.
 Passwords are hashed with Argon2id. Browser sessions have an eight-hour idle
 and 24-hour absolute lifetime. CLI sessions are opaque bearer tokens with a
 30-day idle and 90-day absolute lifetime and are stored in an encrypted local
-session file. Offline password recovery verifies the master key, requires
+login file, one per server. A session records its last use at most once a minute, so an
+idle session can end up to a minute before its idle limit. Offline password recovery verifies the master key, requires
 the server to be stopped, and revokes every human session. A disabled account
 can't sign in, and its sessions and tokens stop working.
 
@@ -53,9 +54,10 @@ browser.
 If this browser is already signed in, the link opens straight on the request
 and shows which account it will sign in, with a button to switch accounts.
 Otherwise the page asks you to sign in first and then brings you back to the
-code. Approving needs a recent confirmation, like other sensitive actions: if
-you last entered your password or used single sign-on more than 10 minutes
-ago, the page asks you to confirm before it approves. Nothing signs you out.
+code. When the server sets `reauth_interval_minutes`, approving needs a recent
+confirmation, like other sensitive actions: if you last entered your password
+or used single sign-on longer ago than that, the page asks you to confirm
+before it approves. Nothing signs you out.
 Because a signed-in browser opens the request right away, check the code and
 the device before approving, and deny any link someone else sent you.
 
@@ -83,18 +85,21 @@ printf '%s' "$RUNNER_TOKEN" | dopbase login --token
 ```
 
 CI and deployment platforms should inject `DOPBASE_TOKEN` from their secret
-store. Authentication uses `DOPBASE_TOKEN`, then the encrypted saved credential.
-An invalid environment credential stops the command; Dopbase does not fall back
-to a saved credential.
+store. Authentication uses `DOPBASE_TOKEN`, then a token saved for the project
+folder, then your saved login for the server. An invalid environment
+credential stops the command; Dopbase does not fall back to a saved
+credential.
 
-`dopbase login` and `dopbase login --token` encrypt their credential in the
-extensionless `session` file under the Dopbase data directory. The separate
-`session-key` file holds the random local encryption key. The global TOML
-config contains the selected server but never the token. A saved credential is
-used only for its matching server. Saving another credential replaces it.
+`dopbase login` and `dopbase login --token` encrypt their credential in a
+file under `logins/` in the Dopbase data directory, one per server. Inside a
+folder with a project file, `login` can save it under `folders/` for that
+folder only. The separate `session-key` file holds the random local encryption
+key. The global TOML config and project files hold the server but never the
+token. A saved credential is used only for its matching server. Saving another
+credential for the same server, or the same folder, replaces it.
 
 The encrypted payload also caches the administrator email for offline
-`dopbase client status` output. The password is never stored.
+`dopbase status` output. The password is never stored.
 
 Human `secret get --reveal` and `export` operations in the official CLI require
 interactive password confirmation every time. An account that cannot use a

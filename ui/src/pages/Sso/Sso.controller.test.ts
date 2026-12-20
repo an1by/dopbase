@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { forgetQueries, freshPinia } from "~/tests/pinia";
 import { useSsoController } from "./Sso.controller";
 import * as ssoApi from "~/services/sso.api";
+import * as authApi from "~/services/auth.api";
 import { ApiError } from "~/services/http.client";
 import { mountController } from "~/tests/mount-controller";
 
@@ -29,8 +30,8 @@ function preset(
 
 const empty: ssoApi.SsoSettings = {
   provider: null,
-  redirectUri: "https://dopbase.example.com/api/v1/auth/sso/callback",
-  publicUrl: "https://dopbase.example.com",
+  redirectUri: "https://example.dopbase.dev/api/v1/auth/sso/callback",
+  publicUrl: "https://example.dopbase.dev",
   publicUrlSecure: true,
   presets: [
     preset("google", "Google", "https://accounts.google.com"),
@@ -75,6 +76,30 @@ async function mounted(settings: ssoApi.SsoSettings) {
   return controller;
 }
 
+type Controller = Awaited<ReturnType<typeof mounted>>;
+
+/** Replaces `window.location` with one whose `assign` is a spy, for this test. */
+function stubLocationAssign() {
+  const assign = vi.fn();
+  const original = window.location;
+  Object.defineProperty(window, "location", {
+    value: { ...original, assign },
+    configurable: true,
+  });
+  onTestFinished(() => {
+    Object.defineProperty(window, "location", {
+      value: original,
+      configurable: true,
+    });
+  });
+  return assign;
+}
+
+const ready = () => configured({ enabled: true, verifiedAt: "x" });
+const apiFail = (message: string) =>
+  new ApiError(500, { INTERNAL_ERROR: message });
+const abort = () => new DOMException("stop", "AbortError");
+
 beforeEach(() => {
   freshPinia();
   vi.clearAllMocks();
@@ -82,13 +107,14 @@ beforeEach(() => {
 });
 
 describe("useSsoController", () => {
-  it("walks from not set up to needing a test sign-in to on", async () => {
+  it("says nothing is set up when the server has no provider", async () => {
     const c = await mounted(empty);
     expect(c.status.value).toBe("none");
+  });
 
+  it("asks for the issuer, client ID and secret before saving a new provider", async () => {
+    const c = await mounted(empty);
     c.choosePreset("google");
-    expect(c.displayName.value).toBe("Google");
-    expect(c.issuerPlaceholder.value).toBe("https://accounts.google.com");
     await c.save();
     expect(c.fieldErrors.value).toEqual({
       issuer: "Enter the issuer URL.",
@@ -96,29 +122,41 @@ describe("useSsoController", () => {
       clientSecret: "Enter the client secret.",
     });
     expect(ssoApi.saveSsoProvider).not.toHaveBeenCalled();
+  });
 
-    c.issuer.value = " https://accounts.google.com ";
-    c.clientId.value = "client";
-    c.clientSecret.value = "secret";
-    vi.mocked(ssoApi.saveSsoProvider).mockResolvedValueOnce(configured());
-    await c.save();
-    expect(ssoApi.saveSsoProvider).toHaveBeenCalledWith({
-      preset: "google",
-      displayName: "Google",
-      issuer: "https://accounts.google.com",
-      clientId: "client",
-      clientSecret: "secret",
+  describe("saving a new provider", () => {
+    async function savedNew(): Promise<Controller> {
+      const c = await mounted(empty);
+      c.choosePreset("google");
+      c.issuer.value = " https://accounts.google.com ";
+      c.clientId.value = "client";
+      c.clientSecret.value = "secret";
+      vi.mocked(ssoApi.saveSsoProvider).mockResolvedValueOnce(configured());
+      await c.save();
+      return c;
+    }
+
+    it("sends the trimmed form with the secret", async () => {
+      await savedNew();
+      expect(ssoApi.saveSsoProvider).toHaveBeenCalledWith({
+        preset: "google",
+        displayName: "Google",
+        issuer: "https://accounts.google.com",
+        clientId: "client",
+        clientSecret: "secret",
+      });
     });
-    expect(c.status.value).toBe("unverified");
-    expect(c.clientSecret.value).toBe("");
-    expect(c.notice.value).toContain("test sign-in");
 
-    vi.mocked(ssoApi.setSsoEnabled).mockResolvedValueOnce(
-      configured({ enabled: true, verifiedAt: "2026-10-24T10:05:00Z" }),
-    );
-    await c.toggle();
-    expect(ssoApi.setSsoEnabled).toHaveBeenCalledWith(true);
-    expect(c.status.value).toBe("enabled");
+    it("empties the secret field once saved", async () => {
+      const c = await savedNew();
+      expect(c.clientSecret.value).toBe("");
+    });
+
+    it("asks for a test sign-in next", async () => {
+      const c = await savedNew();
+      expect(c.status.value).toBe("unverified");
+      expect(c.notice.value).toBe("Settings saved. Run a test sign-in next.");
+    });
   });
 
   it("keeps the stored secret when the field is left blank", async () => {
@@ -134,35 +172,97 @@ describe("useSsoController", () => {
     );
   });
 
-  it("maps server checks to their fields", async () => {
-    const c = await mounted(configured());
-    vi.mocked(ssoApi.saveSsoProvider).mockRejectedValueOnce(
-      new ApiError(422, { SSO_DISCOVERY_FAILED: "No discovery document." }),
-    );
+  it("asks for a button label when it is blank", async () => {
+    const c = await mounted(ready());
+    c.displayName.value = " ";
     await c.save();
-    expect(c.fieldErrors.value.issuer).toBe("No discovery document.");
+    expect(c.fieldErrors.value.displayName).toBe(
+      "Enter the label for the sign-in button.",
+    );
+    expect(ssoApi.saveSsoProvider).not.toHaveBeenCalled();
+  });
 
-    vi.mocked(ssoApi.saveSsoProvider).mockRejectedValueOnce(
+  it("says plainly that a tested provider saved", async () => {
+    const c = await mounted(ready());
+    vi.mocked(ssoApi.saveSsoProvider).mockResolvedValueOnce(ready());
+    await c.save();
+    expect(c.notice.value).toBe("Settings saved.");
+  });
+
+  it.each([
+    [
+      "a bad name",
+      new ApiError(422, { SSO_NAME_INVALID: "Bad name." }),
+      "displayName",
+      "Bad name.",
+    ],
+    [
+      "a bad issuer",
+      new ApiError(422, { SSO_ISSUER_INVALID: "Bad issuer." }),
+      "issuer",
+      "Bad issuer.",
+    ],
+    [
+      "a missing discovery document",
+      new ApiError(422, { SSO_DISCOVERY_FAILED: "No discovery document." }),
+      "issuer",
+      "No discovery document.",
+    ],
+    [
+      "an unknown client",
+      new ApiError(422, { SSO_CLIENT_INVALID: "Unknown client." }),
+      "clientId",
+      "Unknown client.",
+    ],
+    [
+      "a client error about the secret",
       new ApiError(422, {
         SSO_CLIENT_INVALID: "The client secret is too long.",
       }),
-    );
-    await c.save();
-    expect(c.fieldErrors.value.clientSecret).toBe(
+      "clientSecret",
       "The client secret is too long.",
-    );
-  });
+    ],
+    ["another server error", apiFail("Server broke."), "page", "Server broke."],
+    [
+      "a network failure",
+      new Error("x"),
+      "page",
+      "The settings could not be saved.",
+    ],
+  ] as const)(
+    "puts %s where the form shows it",
+    async (_, error, where, message) => {
+      const c = await mounted(configured());
+      vi.mocked(ssoApi.saveSsoProvider).mockRejectedValueOnce(error);
+      await c.save();
+      const shown =
+        where === "page" ? c.actionError.value : c.fieldErrors.value[where];
+      expect(shown).toBe(message);
+    },
+  );
 
-  it("reports the test sign-in result from the callback", async () => {
+  it("says the test sign-in worked when the callback comes back linked", async () => {
     query.value = { linked: "1" };
     const c = await mounted(configured({ verifiedAt: "2026-10-24T10:05:00Z" }));
-    expect(c.notice.value).toContain("Test sign-in worked");
-    expect(routerReplace).toHaveBeenCalledWith({ query: {} });
-
-    query.value = { sso_error: "cancelled" };
-    const failed = await mounted(configured());
-    expect(failed.actionError.value).toContain("cancelled");
+    expect(c.notice.value).toBe(
+      "Test sign-in worked. You can turn on single sign-on now.",
+    );
   });
+
+  it("explains a failed test sign-in from the callback", async () => {
+    query.value = { sso_error: "cancelled" };
+    const c = await mounted(configured());
+    expect(c.actionError.value).toMatch(/cancelled/);
+  });
+
+  it.each([[{ linked: "1" }], [{ sso_error: "cancelled" }]])(
+    "drops the callback query %o once read",
+    async (callback) => {
+      query.value = callback;
+      await mounted(configured());
+      expect(routerReplace).toHaveBeenCalledWith({ query: {} });
+    },
+  );
 
   it("removes the provider after confirmation", async () => {
     const c = await mounted(configured({ linkedAccounts: 3 }));
@@ -176,11 +276,41 @@ describe("useSsoController", () => {
     expect(c.notice.value).toBe("Single sign-on was removed.");
   });
 
-  it("asks before requiring single sign-on, then requires it", async () => {
-    const c = await mounted(configured({ enabled: true, verifiedAt: "x" }));
+  it("closes the remove dialog when asked", async () => {
+    const c = await mounted(configured());
+    c.promptRemove();
+    c.closeRemove();
+    expect(c.confirmingRemove.value).toBe(false);
+  });
+
+  it("turns single sign-on on when it is off", async () => {
+    const c = await mounted(configured({ verifiedAt: "x" }));
+    vi.mocked(ssoApi.setSsoEnabled).mockResolvedValueOnce(ready());
+    await c.toggle();
+    expect(ssoApi.setSsoEnabled).toHaveBeenCalledWith(true);
+    expect(c.status.value).toBe("enabled");
+  });
+
+  it("says everyone signs in with a password once it is off", async () => {
+    const c = await mounted(ready());
+    vi.mocked(ssoApi.setSsoEnabled).mockResolvedValueOnce(
+      configured({ verifiedAt: "x" }),
+    );
+    await c.toggle();
+    expect(ssoApi.setSsoEnabled).toHaveBeenCalledWith(false);
+    expect(c.notice.value).toMatch(/is off/);
+  });
+
+  it("asks before requiring single sign-on", async () => {
+    const c = await mounted(ready());
     c.changeRequired(true);
     expect(c.confirmingRequire.value).toBe(true);
     expect(ssoApi.setSsoRequired).not.toHaveBeenCalled();
+  });
+
+  it("requires single sign-on once confirmed and says who was signed out", async () => {
+    const c = await mounted(ready());
+    c.changeRequired(true);
     vi.mocked(ssoApi.setSsoRequired).mockResolvedValueOnce(
       configured({ enabled: true, verifiedAt: "x", requireSso: true }),
     );
@@ -188,26 +318,70 @@ describe("useSsoController", () => {
     expect(ssoApi.setSsoRequired).toHaveBeenCalledWith(true);
     expect(c.confirmingRequire.value).toBe(false);
     expect(c.provider.value?.requireSso).toBe(true);
-    expect(c.notice.value).toContain("signed out");
-
-    // Turning it off needs no confirmation.
-    vi.mocked(ssoApi.setSsoRequired).mockResolvedValueOnce(
-      configured({ enabled: true, verifiedAt: "x" }),
-    );
-    c.changeRequired(false);
-    await settle();
-    expect(ssoApi.setSsoRequired).toHaveBeenLastCalledWith(false);
+    expect(c.notice.value).toMatch(/signed out/);
   });
 
-  it("hides and shows the password form on the sign-in page", async () => {
-    const c = await mounted(configured({ enabled: true, verifiedAt: "x" }));
+  it("lifts the requirement without asking", async () => {
+    const c = await mounted(
+      configured({ enabled: true, verifiedAt: "x", requireSso: true }),
+    );
+    vi.mocked(ssoApi.setSsoRequired).mockResolvedValueOnce(ready());
+    c.changeRequired(false);
+    await settle();
+    expect(c.confirmingRequire.value).toBe(false);
+    expect(ssoApi.setSsoRequired).toHaveBeenCalledWith(false);
+  });
+
+  it("says passwords work again once the requirement is lifted", async () => {
+    const c = await mounted(
+      configured({ enabled: true, verifiedAt: "x", requireSso: true }),
+    );
+    vi.mocked(ssoApi.setSsoRequired).mockResolvedValueOnce(ready());
+    await c.toggleRequired();
+    expect(c.notice.value).toBe("Passwords work again for everyone.");
+  });
+
+  it("closes the require dialog when asked", async () => {
+    const c = await mounted(ready());
+    c.changeRequired(true);
+    c.closeRequire();
+    expect(c.confirmingRequire.value).toBe(false);
+  });
+
+  it("hides the password form on the sign-in page", async () => {
+    const c = await mounted(ready());
     vi.mocked(ssoApi.setSsoPasswordFormHidden).mockResolvedValueOnce(
       configured({ enabled: true, verifiedAt: "x", hidePasswordForm: true }),
     );
     await c.setPasswordFormHidden(true);
     expect(ssoApi.setSsoPasswordFormHidden).toHaveBeenCalledWith(true);
     expect(c.provider.value?.hidePasswordForm).toBe(true);
-    expect(c.notice.value).toContain("only the single sign-on button");
+    expect(c.notice.value).toMatch(/only the single sign-on button/);
+  });
+
+  it("shows the password form on the sign-in page again", async () => {
+    const c = await mounted(
+      configured({ enabled: true, verifiedAt: "x", hidePasswordForm: true }),
+    );
+    vi.mocked(ssoApi.setSsoPasswordFormHidden).mockResolvedValueOnce(ready());
+    await c.setPasswordFormHidden(false);
+    expect(ssoApi.setSsoPasswordFormHidden).toHaveBeenCalledWith(false);
+    expect(c.notice.value).toMatch(/password form again/);
+  });
+
+  it("sends root to the provider for a test sign-in", async () => {
+    const assign = stubLocationAssign();
+    const c = await mounted(configured());
+    vi.mocked(authApi.startSsoLink).mockResolvedValueOnce("https://idp/go");
+    await c.testSignIn();
+    expect(assign).toHaveBeenCalledWith("https://idp/go");
+  });
+
+  it("lets root try the test sign-in again when it can't start", async () => {
+    const c = await mounted(configured());
+    vi.mocked(authApi.startSsoLink).mockRejectedValueOnce(new Error("x"));
+    await c.testSignIn();
+    expect(c.testing.value).toBe(false);
   });
 
   it("locks setup while the public URL is not HTTPS", async () => {
@@ -226,12 +400,7 @@ describe("useSsoController", () => {
       ...empty,
       presets: [
         ...empty.presets,
-        preset(
-          "pocket-id",
-          "Pocket ID",
-          "https://id.example.com",
-          "Add a client.",
-        ),
+        preset("pocket-id", "Pocket ID", "https://id.example.com"),
       ],
     });
     expect(c.presetOptions.value.map((option) => option.value)).toEqual([
@@ -240,6 +409,21 @@ describe("useSsoController", () => {
       "generic",
       "pocket-id",
     ]);
+  });
+
+  it("fills the label, issuer example and hint from the chosen preset", async () => {
+    const c = await mounted({
+      ...empty,
+      presets: [
+        ...empty.presets,
+        preset(
+          "pocket-id",
+          "Pocket ID",
+          "https://id.example.com",
+          "Add a client.",
+        ),
+      ],
+    });
     c.choosePreset("pocket-id");
     expect(c.displayName.value).toBe("Pocket ID");
     expect(c.presetHint.value).toBe("Add a client.");
@@ -262,6 +446,23 @@ describe("useSsoController", () => {
     expect(c.preset.value).toBe("retired");
     expect(c.presetHint.value).toBe("Use the issuer.");
     expect(c.issuerPlaceholder.value).toBe("https://idp.example.com");
+  });
+
+  it("reloads the settings into the form", async () => {
+    const c = await mounted(configured());
+    vi.mocked(ssoApi.fetchSsoSettings).mockResolvedValueOnce(
+      configured({ displayName: "Work" }),
+    );
+    await c.load();
+    expect(c.displayName.value).toBe("Work");
+  });
+
+  it("does nothing for provider actions before a provider exists", async () => {
+    const c = await mounted(empty);
+    await c.toggle();
+    await c.toggleRequired();
+    expect(ssoApi.setSsoEnabled).not.toHaveBeenCalled();
+    expect(ssoApi.setSsoRequired).not.toHaveBeenCalled();
   });
 
   describe("summary and danger cards", () => {
@@ -312,17 +513,19 @@ describe("useSsoController", () => {
       expect(generic.providerName.value).toBe("Company login");
     });
 
-    it("counts the accounts that removing the provider unlinks", async () => {
-      const none = await mounted(configured());
-      expect(none.removeSummary.value).toBe(
-        "No accounts are linked yet. People without a password can't sign in until you set one.",
-      );
-
-      const some = await mounted(configured({ linkedAccounts: 4 }));
-      expect(some.removeSummary.value).toBe(
-        "Unlinks 4 accounts. People without a password can't sign in until you set one.",
-      );
-    });
+    it.each([
+      [0, "No accounts are linked yet."],
+      [1, "Unlinks 1 account."],
+      [4, "Unlinks 4 accounts."],
+    ])(
+      "counts %i linked accounts that removing the provider unlinks",
+      async (linkedAccounts, count) => {
+        const c = await mounted(configured({ linkedAccounts }));
+        expect(c.removeSummary.value).toBe(
+          `${count} People without a password can't sign in until you set one.`,
+        );
+      },
+    );
 
     it("points to the form before a provider is saved", async () => {
       const c = await mounted(empty);
@@ -331,5 +534,155 @@ describe("useSsoController", () => {
         "Fill in the provider below and save. Then run a test sign-in before you turn it on.",
       );
     });
+  });
+});
+
+describe("useSsoController failures", () => {
+  type Action = [
+    name: string,
+    fail: (error: unknown) => void,
+    run: (c: Controller) => Promise<void>,
+    read: (c: Controller) => string | null,
+    fallback: string,
+  ];
+  const changed = "The setting could not be changed.";
+  const actions: Action[] = [
+    [
+      "turning single sign-on on or off",
+      (error) => vi.mocked(ssoApi.setSsoEnabled).mockRejectedValueOnce(error),
+      (c) => c.toggle(),
+      (c) => c.actionError.value,
+      changed,
+    ],
+    [
+      "requiring single sign-on",
+      (error) => vi.mocked(ssoApi.setSsoRequired).mockRejectedValueOnce(error),
+      (c) => c.toggleRequired(),
+      (c) => c.actionError.value,
+      changed,
+    ],
+    [
+      "hiding the password form",
+      (error) =>
+        vi.mocked(ssoApi.setSsoPasswordFormHidden).mockRejectedValueOnce(error),
+      (c) => c.setPasswordFormHidden(true),
+      (c) => c.actionError.value,
+      changed,
+    ],
+    [
+      "removing the provider",
+      (error) =>
+        vi.mocked(ssoApi.deleteSsoProvider).mockRejectedValueOnce(error),
+      (c) => c.confirmRemove(),
+      (c) => c.removeError.value,
+      "Single sign-on could not be removed.",
+    ],
+    [
+      "starting a test sign-in",
+      (error) => vi.mocked(authApi.startSsoLink).mockRejectedValueOnce(error),
+      (c) => c.testSignIn(),
+      (c) => c.actionError.value,
+      "Could not start the test sign-in.",
+    ],
+  ];
+
+  it.each(actions)(
+    "passes on the server's reason when %s fails",
+    async (_, fail, run, read) => {
+      const c = await mounted(ready());
+      fail(apiFail("Busy."));
+      await run(c);
+      expect(read(c)).toBe("Busy.");
+    },
+  );
+
+  it.each(actions)(
+    "words a plain message when %s fails without a reason",
+    async (_, fail, run, read, fallback) => {
+      const c = await mounted(ready());
+      fail(new Error("x"));
+      await run(c);
+      expect(read(c)).toBe(fallback);
+    },
+  );
+
+  const cancellable: Action[] = [
+    [
+      "a save",
+      (error) => vi.mocked(ssoApi.saveSsoProvider).mockRejectedValueOnce(error),
+      (c) => c.save(),
+      (c) => c.actionError.value,
+      "",
+    ],
+    ...actions.filter(([name]) => name !== "starting a test sign-in"),
+  ];
+
+  it.each(cancellable)(
+    "stays quiet when %s is cancelled",
+    async (_, fail, run, read) => {
+      const c = await mounted(ready());
+      fail(abort());
+      await run(c);
+      expect(read(c)).toBeNull();
+    },
+  );
+});
+
+describe("useSsoController edges", () => {
+  it("has safe defaults while the first read is still out", async () => {
+    forgetQueries();
+    vi.mocked(ssoApi.fetchSsoSettings).mockReturnValueOnce(
+      new Promise(() => {}),
+    );
+    const { controller: c } = mountController(useSsoController);
+    await settle();
+    expect(c.presetOptions.value).toEqual([]);
+    expect(c.issuerPlaceholder.value).toBe("");
+    expect(c.presetHint.value).toBe("");
+    expect(c.removeSummary.value).toContain("No accounts are linked yet.");
+    c.choosePreset("google");
+    expect(c.displayName.value).toBe("");
+  });
+
+  it("leaves the form alone when a reload brings nothing back", async () => {
+    forgetQueries();
+    onTestFinished(() => {
+      vi.mocked(ssoApi.fetchSsoSettings).mockReset();
+    });
+    vi.mocked(ssoApi.fetchSsoSettings).mockRejectedValue(new Error("down"));
+    const { controller: c } = mountController(useSsoController);
+    await settle();
+    c.displayName.value = "Typed";
+    await c.load();
+    expect(c.displayName.value).toBe("Typed");
+  });
+
+  it("keeps the require dialog open while its request runs", async () => {
+    const c = await mounted(ready());
+    let finish!: (value: ssoApi.SsoSettings) => void;
+    vi.mocked(ssoApi.setSsoRequired).mockReturnValueOnce(
+      new Promise((resolve) => (finish = resolve)),
+    );
+    c.changeRequired(true);
+    const requiring = c.toggleRequired();
+    c.closeRequire();
+    expect(c.confirmingRequire.value).toBe(true);
+    finish(ready());
+    await requiring;
+  });
+
+  it("keeps the remove dialog open while its request runs", async () => {
+    const c = await mounted(ready());
+    let release!: () => void;
+    vi.mocked(ssoApi.deleteSsoProvider).mockReturnValueOnce(
+      new Promise<void>((resolve) => (release = resolve)),
+    );
+    vi.mocked(ssoApi.fetchSsoSettings).mockResolvedValueOnce(empty);
+    c.promptRemove();
+    const removing = c.confirmRemove();
+    c.closeRemove();
+    expect(c.confirmingRemove.value).toBe(true);
+    release();
+    await removing;
   });
 });

@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { DashboardLayout } from "~/layouts";
-import { DbAlert, DbBadge, DbButton, DbSelect } from "~/components/ui";
+import {
+  DbAlert,
+  DbBadge,
+  DbButton,
+  DbExpand,
+  DbSelect,
+} from "~/components/ui";
 import { useImportSecretsController } from "./ImportSecrets.controller";
 
 /**
@@ -97,10 +103,15 @@ const {
             },
           ]" />
 
-        <DbAlert v-if="parseErrors.length > 0" tone="info">
-          {{ parseErrors.length }} line(s) were skipped:
-          {{ parseErrors.join(" ") }}
-        </DbAlert>
+        <DbExpand gap="1rem">
+          <DbAlert v-if="parseErrors.length > 0" tone="info">
+            {{ parseErrors.length }} line(s) were skipped:
+            {{ parseErrors.join(" ") }}
+          </DbAlert>
+        </DbExpand>
+        <DbExpand gap="1rem">
+          <DbAlert v-if="actionError">{{ actionError }}</DbAlert>
+        </DbExpand>
 
         <div class="flex items-center justify-end gap-2">
           <DbButton variant="ghost" :disabled="working" @click="cancel">
@@ -133,7 +144,9 @@ const {
             </p>
           </div>
         </div>
-        <DbAlert v-if="actionError">{{ actionError }}</DbAlert>
+        <DbExpand gap="1rem">
+          <DbAlert v-if="actionError">{{ actionError }}</DbAlert>
+        </DbExpand>
         <div class="flex items-center justify-end gap-2">
           <DbButton
             variant="ghost"

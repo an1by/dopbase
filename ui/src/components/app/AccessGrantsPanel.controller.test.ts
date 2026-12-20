@@ -167,12 +167,15 @@ describe("useAccessGrantsPanel", () => {
     expect(p.overrides.value[0]?.from.label).toBe("Manage");
   });
 
-  it("marks a None override as blocked, and stays quiet with no project grant", () => {
+  it("marks a None override as blocked", () => {
     const blocked = grantFixture({
       ...prodOverride,
       level: "none",
     });
     expect(panel([direct, blocked]).panel.overrides.value[0]?.to).toBeNull();
+  });
+
+  it("lists no override for an environment without a project grant", () => {
     expect(panel([prodOverride, everywhere]).panel.overrides.value).toEqual([]);
   });
 
@@ -235,35 +238,74 @@ describe("useAccessGrantsPanel", () => {
     const { panel: p, changed } = panel([direct]);
     p.askRemove(p.rows.value[0]!);
     await p.confirmRemove();
-    expect(p.removing.value).not.toBeNull();
+    expect(p.removing.value).toEqual([p.rows.value[0]]);
     expect(p.removeError.value).toBe("You don't manage payments.");
     expect(changed).not.toHaveBeenCalled();
   });
 
-  it("selects only grants you can remove, and the header box follows the filter", () => {
-    const { panel: p } = panel([direct, prodOverride, viaBackend, everywhere]);
-    expect(p.canSelect.value).toBe(true);
-    const [, pay, prod, search] = p.rows.value;
-    p.toggleRow(search!, true); // through a group, so not selectable
-    expect(p.selectedRows.value).toEqual([]);
+  describe("selection", () => {
+    function selectable() {
+      const { panel: p } = panel([
+        direct,
+        prodOverride,
+        viaBackend,
+        everywhere,
+      ]);
+      const [, pay, prod, search] = p.rows.value;
+      return { p, pay: pay!, prod: prod!, search: search! };
+    }
 
-    p.toggleRow(prod!, true);
-    expect(p.someVisibleSelected.value).toBe(true);
-    expect(p.allVisibleSelected.value).toBe(false);
+    it("shows checkboxes when some grant can be removed", () => {
+      expect(selectable().p.canSelect.value).toBe(true);
+    });
 
-    p.filter.value = "prod";
-    expect(p.allVisibleSelected.value).toBe(true);
-    p.toggleAllVisible(false);
-    expect(p.selectedRows.value).toEqual([]);
+    it("won't select a grant that comes through a group", () => {
+      const { p, search } = selectable();
+      p.toggleRow(search, true);
+      expect(p.isSelected(search)).toBe(false);
+      expect(p.selectedRows.value).toEqual([]);
+    });
 
-    p.filter.value = "";
-    p.toggleAllVisible(true);
-    expect(p.selectedRows.value.map((row) => row.grant.id)).toEqual([
-      pay!.grant.id,
-      prod!.grant.id,
-    ]);
-    p.clearSelection();
-    expect(p.selectedRows.value).toEqual([]);
+    it("marks the header box partly checked when some rows in view are selected", () => {
+      const { p, prod } = selectable();
+      p.toggleRow(prod, true);
+      expect(p.someVisibleSelected.value).toBe(true);
+      expect(p.allVisibleSelected.value).toBe(false);
+    });
+
+    it("checks the header box when every row the filter leaves is selected", () => {
+      const { p, prod } = selectable();
+      p.toggleRow(prod, true);
+      p.filter.value = "prod";
+      expect(p.allVisibleSelected.value).toBe(true);
+    });
+
+    it("clears only the rows in view and keeps the ones the filter hides", () => {
+      const { p, pay, prod } = selectable();
+      p.toggleRow(pay, true);
+      p.toggleRow(prod, true);
+      p.filter.value = "prod";
+      p.toggleAllVisible(false);
+      expect(p.selectedRows.value.map((row) => row.grant.id)).toEqual([
+        "grt_pay",
+      ]);
+    });
+
+    it("selects every removable row in view from the header box", () => {
+      const { p } = selectable();
+      p.toggleAllVisible(true);
+      expect(p.selectedRows.value.map((row) => row.grant.id)).toEqual([
+        "grt_pay",
+        "grt_prod",
+      ]);
+    });
+
+    it("clears the whole selection", () => {
+      const { p } = selectable();
+      p.toggleAllVisible(true);
+      p.clearSelection();
+      expect(p.selectedRows.value).toEqual([]);
+    });
   });
 
   it("shows no checkboxes to read-only viewers", () => {
@@ -271,15 +313,21 @@ describe("useAccessGrantsPanel", () => {
     expect(p.canSelect.value).toBe(false);
   });
 
-  it("removes every selected grant and clears the selection", async () => {
-    vi.mocked(accessApi.removeGrant).mockResolvedValue();
-    const { panel: p, changed } = panel([direct, prodOverride]);
+  it("asks to remove the selected grants by count and by name", () => {
+    const { panel: p } = panel([direct, prodOverride]);
     p.toggleAllVisible(true);
     p.askRemoveSelected();
     expect(p.removeTitle.value).toBe("Remove 2 grants?");
     expect(p.removeDescription.value).toBe(
       "maya@dopbase.com loses access to payments and payments/prod on their next request. Other grants they hold stay.",
     );
+  });
+
+  it("removes every selected grant and clears the selection", async () => {
+    vi.mocked(accessApi.removeGrant).mockResolvedValue();
+    const { panel: p, changed } = panel([direct, prodOverride]);
+    p.toggleAllVisible(true);
+    p.askRemoveSelected();
     await p.confirmRemove();
     expect(vi.mocked(accessApi.removeGrant).mock.calls).toEqual([
       ["grt_pay"],
@@ -341,8 +389,16 @@ describe("useAccessGrantsPanel", () => {
       "Removed 1 of 2. Confirm again to remove the rest.",
     );
     expect(changed).toHaveBeenCalledOnce();
+  });
 
-    // Confirming again only sends the one that's left.
+  it("sends only the grants left when confirmed again after a cancelled sign-in", async () => {
+    vi.mocked(accessApi.removeGrant)
+      .mockResolvedValueOnce()
+      .mockRejectedValueOnce(new DOMException("Cancelled", "AbortError"));
+    const { panel: p } = panel([direct, prodOverride]);
+    p.toggleAllVisible(true);
+    p.askRemoveSelected();
+    await p.confirmRemove();
     vi.mocked(accessApi.removeGrant).mockClear().mockResolvedValue();
     await p.confirmRemove();
     expect(vi.mocked(accessApi.removeGrant).mock.calls).toEqual([["grt_prod"]]);
@@ -373,5 +429,31 @@ describe("useAccessGrantsPanel", () => {
     finish();
     await pending;
     expect(p.removing.value).toBeNull();
+  });
+  it("keeps the higher project grant when a lower one follows it", () => {
+    const readViaGroup = grantFixture({
+      ...viaBackend,
+      id: "grt_pay_group",
+      scopeId: direct.scopeId,
+      scopeLabel: "payments",
+      projectId: direct.projectId,
+      level: "read",
+    });
+    const { panel: p } = panel([direct, readViaGroup, prodOverride]);
+    expect(p.overrides.value[0]?.from.label).toBe("Write");
+  });
+
+  it("opens no confirm to remove an empty selection", () => {
+    const { panel: p } = panel([direct]);
+    p.askRemoveSelected();
+    expect(p.removing.value).toBeNull();
+  });
+
+  it("does nothing when confirmed with nothing waiting to be removed", async () => {
+    const { panel: p, changed } = panel([direct]);
+    await p.confirmRemove();
+    expect(p.removeError.value).toBeNull();
+    expect(changed).not.toHaveBeenCalled();
+    expect(accessApi.removeGrant).not.toHaveBeenCalled();
   });
 });

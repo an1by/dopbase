@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { freshPinia } from "~/tests/pinia";
 import {
   POLL_INTERVAL_MS,
@@ -11,6 +19,7 @@ import { saveBlob } from "~/utils/download";
 import { copyText } from "~/utils/clipboard";
 import { ApiError } from "~/services/http.client";
 import { mountController } from "~/tests/mount-controller";
+import { useAuthStore } from "~/stores/auth.store";
 import { settle, signInAs } from "~/tests/people";
 
 const routerPush = vi.hoisted(() => vi.fn());
@@ -162,16 +171,13 @@ beforeEach(() => {
 });
 
 describe("useInstanceController", () => {
-  it("loads status on mount and formats uptime and observed date", async () => {
+  it("loads status on mount and dates the boot back from the observed time", async () => {
     signInAs([]);
     const c = await mounted();
 
     expect(instanceApi.fetchStatus).toHaveBeenCalledTimes(1);
-    expect(c.status.value).toEqual(mockStatus);
     expect(c.formattedUptime.value).toBe("2h 15m");
-    expect(c.formattedObservedAt.value).toMatch(/\d/);
-    expect(c.relativeObservedAt.value).not.toBe("");
-    expect(c.relativeBootTime.value).not.toBe("");
+    expect(c.bootTime.value).toBe("2026-08-28T09:45:00.000Z");
   });
 
   it("shows the last results at once when you come back to Status", async () => {
@@ -229,7 +235,7 @@ describe("useInstanceController", () => {
   });
 
   describe("banner", () => {
-    it("counts what needs attention and offers the new release", async () => {
+    it("counts what needs attention", async () => {
       signInAs(["instance.view"]);
       const c = await mounted();
 
@@ -241,7 +247,19 @@ describe("useInstanceController", () => {
       expect(c.banner.value?.detail).toMatch(
         /^1 critical, 2 warnings and 1 tip\. 3 other checks passed\. Checked /,
       );
+    });
+
+    it("names the version and uptime beside it", async () => {
+      signInAs(["instance.view"]);
+      const c = await mounted();
+
       expect(c.serverLine.value).toBe("Dopbase 0.1.0 · up 2h 15m");
+    });
+
+    it("offers the new release", async () => {
+      signInAs(["instance.view"]);
+      const c = await mounted();
+
       expect(c.releaseBadge.value).toEqual({
         tone: "accent",
         text: "0.3.1 is out",
@@ -258,10 +276,28 @@ describe("useInstanceController", () => {
         title: "Everything looks good",
       });
       expect(c.banner.value?.detail).toMatch(/^All 3 checks passed\. /);
+    });
+
+    it("says the server runs the latest version", async () => {
+      signInAs(["instance.view"]);
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue(allGood);
+      const c = await mounted();
+
       expect(c.releaseBadge.value).toEqual({
         tone: "ok",
         text: "latest version",
       });
+    });
+
+    it("shows no release badge when the server didn't look for one", async () => {
+      signInAs(["instance.view"]);
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue({
+        ...mockStatus,
+        latestRelease: null,
+      });
+      const c = await mounted();
+
+      expect(c.releaseBadge.value).toBeNull();
     });
 
     it("leads with the key file when it no longer matches", async () => {
@@ -273,11 +309,6 @@ describe("useInstanceController", () => {
         tone: "crit",
         title: "The master key file changed on disk",
         keyProblem: true,
-      });
-      expect(c.healthCards.value[1]).toMatchObject({
-        value: "File changed",
-        badge: { tone: "crit", text: "at risk" },
-        detail: "Key in use still works",
       });
     });
 
@@ -337,6 +368,20 @@ describe("useInstanceController", () => {
         detail: expect.stringMatching(/^Chain checked /),
       },
     ]);
+  });
+
+  it("marks the key card at risk when the file changed", async () => {
+    signInAs(["instance.view"]);
+    vi.mocked(instanceApi.fetchStatus).mockResolvedValue(keyChanged);
+    const c = await mounted();
+
+    expect(
+      c.healthCards.value.find((card) => card.id === "masterKey"),
+    ).toMatchObject({
+      value: "File changed",
+      badge: { tone: "crit", text: "at risk" },
+      detail: "Key in use still works",
+    });
   });
 
   it("says Unknown when the data directory can't be read", async () => {
@@ -435,17 +480,32 @@ describe("useInstanceController", () => {
       "backup.offsite",
       "audit.retention",
     ]);
-    expect(c.passed.value).toHaveLength(3);
+    expect(c.passed.value.map((item) => item.id)).toEqual([
+      "database.ping",
+      "master_key.file",
+      "audit.chain",
+    ]);
     expect(c.showPassed.value).toBe(false);
-    expect(c.severityLabel("crit")).toBe("Critical");
-    expect(c.severityTone("tip")).toBe("neutral");
+  });
+
+  it.each([
+    { status: "crit" as const, label: "Critical", tone: "crit" },
+    { status: "warn" as const, label: "Warning", tone: "warn" },
+    { status: "tip" as const, label: "Tip", tone: "neutral" },
+    { status: "ok" as const, label: "Passed", tone: "ok" },
+  ])("badges a $status check as $label", async ({ status, label, tone }) => {
+    signInAs(["instance.view"]);
+    const c = await mounted();
+
+    expect(c.severityLabel(status)).toBe(label);
+    expect(c.severityTone(status)).toBe(tone);
   });
 
   describe("fix actions", () => {
     it("hide fixes the viewer can't use", async () => {
       signInAs(["instance.view"]);
       const c = await mounted();
-      const [backup, tokens, offsite, retention] = c.attention.value;
+      const [backup, tokens, offsite] = c.attention.value;
 
       expect(c.fixAction(backup)).toBeNull();
       expect(c.fixAction(offsite)).toBeNull();
@@ -454,9 +514,18 @@ describe("useInstanceController", () => {
         kind: "route",
         to: "/projects/p/prj_1/e/env_1/tokens",
       });
-      expect(c.fixAction(retention)).toMatchObject({
+    });
+
+    it("link out for a check fixed outside the app", async () => {
+      signInAs(["instance.view"]);
+      const c = await mounted();
+      const retention = c.attention.value[3];
+
+      expect(c.fixAction(retention)).toEqual({
         label: "How to set it",
+        icon: "external",
         kind: "external",
+        to: "https://docs.dopbase.com/cli/serve#configuration-files",
       });
     });
 
@@ -473,13 +542,16 @@ describe("useInstanceController", () => {
       expect(routerPush).toHaveBeenCalledWith("/backups");
     });
 
-    it("download the key in use for root only", async () => {
+    it("hide the key download from an admin who can manage backups", async () => {
       signInAs(["instance.view", "instance.backup"]);
       vi.mocked(instanceApi.fetchStatus).mockResolvedValue(keyChanged);
-      const admin = await mounted();
-      expect(admin.fixAction(admin.attention.value[0])).toBeNull();
+      const c = await mounted();
 
-      freshPinia();
+      expect(c.fixAction(c.attention.value[0])).toBeNull();
+    });
+
+    it("download the key in use for root", async () => {
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue(keyChanged);
       signInAs([], { adminId: "usr_root", role: "root" });
       const key = new Blob(["key"]);
       vi.mocked(backupsApi.downloadMasterKeyBlob).mockResolvedValueOnce(key);
@@ -567,6 +639,20 @@ describe("useInstanceController", () => {
       expect(c.status.value).toEqual(mockStatus);
     });
 
+    it("skips a tick while the last poll is still out", async () => {
+      signInAs(["instance.view"]);
+      mountController(useInstanceController);
+      await vi.advanceTimersByTimeAsync(0);
+      vi.mocked(instanceApi.fetchStatus).mockReturnValueOnce(
+        new Promise(() => {}),
+      );
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+      expect(instanceApi.fetchStatus).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+      expect(instanceApi.fetchStatus).toHaveBeenCalledTimes(2);
+    });
+
     it("stops when the page closes", async () => {
       signInAs(["instance.view"]);
       const { unmount } = mountController(useInstanceController);
@@ -607,9 +693,8 @@ describe("useInstanceController", () => {
     });
   });
 
-  it("copies a plain-text report of what the page shows", async () => {
+  it("writes a plain-text report of what the page shows", async () => {
     signInAs(["instance.view"]);
-    vi.mocked(copyText).mockResolvedValueOnce(true);
     const c = await mounted();
 
     const report = c.diagnosticsText();
@@ -622,10 +707,16 @@ describe("useInstanceController", () => {
     );
     expect(report).toContain("[ok] Database answers (3 ms)");
     expect(report).toContain("1204 secret reads, 3 failed sign-ins");
+  });
+
+  it("copies that report", async () => {
+    signInAs(["instance.view"]);
+    vi.mocked(copyText).mockResolvedValueOnce(true);
+    const c = await mounted();
 
     await c.copyDiagnostics();
-    expect(copyText).toHaveBeenCalledWith(report);
-    expect(c.diagnosticsCopied.value).toBe(true);
+
+    expect(copyText).toHaveBeenCalledExactlyOnceWith(c.diagnosticsText());
   });
 
   it("handles a load error", async () => {
@@ -682,12 +773,6 @@ describe("useInstanceController", () => {
   });
 
   describe("factory reset", () => {
-    it("starts folded", async () => {
-      signInAs([], { adminId: "usr_root", role: "root" });
-      const c = await mounted();
-      expect(c.resetOpen.value).toBe(false);
-    });
-
     it("stays off until the box is ticked, the phrase matches and a password is in", async () => {
       signInAs([], { adminId: "usr_root", role: "root" });
       const c = await mounted();
@@ -707,6 +792,9 @@ describe("useInstanceController", () => {
 
       c.resetAcknowledged.value = true;
       expect(c.canReset.value).toBe(true);
+
+      c.resetPassword.value = "";
+      expect(c.canReset.value).toBe(false);
     });
 
     it("resets, signs out locally and goes to setup", async () => {
@@ -725,6 +813,7 @@ describe("useInstanceController", () => {
         true,
       );
       expect(c.resetComplete.value).toBe(true);
+      expect(useAuthStore().isAuthenticated).toBe(false);
       expect(routerPush).toHaveBeenCalledWith({ name: "setup" });
     });
 
@@ -756,6 +845,309 @@ describe("useInstanceController", () => {
       expect(c.canReset.value).toBe(false);
       await c.performReset();
       expect(instanceApi.factoryReset).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("edge cases", () => {
+    it("shows nothing before the first answer", async () => {
+      signInAs(["instance.view"]);
+      vi.mocked(instanceApi.fetchStatus).mockReturnValue(new Promise(() => {}));
+      const c = await mounted();
+
+      expect(c.bootTime.value).toBeNull();
+      expect(c.formattedUptime.value).toBe("");
+      expect(c.formattedObservedAt.value).toBe("");
+      expect(c.relativeObservedAt.value).toBe("");
+      expect(c.relativeBootTime.value).toBe("");
+      expect(c.serverLine.value).toBe("");
+      expect(c.counts.value).toEqual([]);
+      expect(c.healthCards.value).toEqual([]);
+      expect(c.diagnosticsText()).toBe("");
+      expect(c.hasChecks.value).toBe(false);
+      expect(c.banner.value).toBeNull();
+    });
+
+    it("dates boot from now when the observed time can't be read", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      vi.setSystemTime(new Date("2026-09-01T08:00:00Z"));
+      signInAs([]);
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue({
+        ...mockStatus,
+        observedAt: "not a date",
+      });
+      const c = await mounted();
+
+      expect(c.bootTime.value).toBe("2026-09-01T05:45:00.000Z");
+    });
+
+    it("counts one warning and nothing else", async () => {
+      signInAs(["instance.view"]);
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue({
+        ...mockStatus,
+        summary: {
+          ...mockStatus.summary!,
+          critical: 0,
+          warnings: 1,
+          tips: 0,
+          passed: 0,
+        },
+        checks: [check("tokens.expiring", "warn", "1 token expires")],
+      });
+      const c = await mounted();
+
+      expect(c.banner.value).toMatchObject({
+        tone: "warn",
+        title: "1 thing needs attention",
+      });
+      expect(c.banner.value?.detail).toMatch(/^1 warning\. Checked/);
+    });
+
+    it.each([
+      { file: "missing" as const, title: "The master key file is missing" },
+      {
+        file: "unreadable" as const,
+        title: "The master key file can't be read",
+      },
+    ])("names a key file that is $file", async ({ file, title }) => {
+      signInAs(["instance.view"]);
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue({
+        ...keyChanged,
+        health: { ...keyChanged.health!, masterKey: { status: "crit", file } },
+      });
+      const c = await mounted();
+
+      expect(c.banner.value?.title).toBe(title);
+    });
+
+    const health = mockStatus.health!;
+    it.each([
+      {
+        state: "a database that doesn't answer",
+        change: {
+          database: { status: "crit" as const, pingMs: null, sizeBytes: null },
+        },
+        id: "database",
+        card: {
+          value: "Down",
+          badge: { text: "down" },
+          detail: "Not answering",
+        },
+      },
+      {
+        state: "a slow database",
+        change: { database: { ...health.database, status: "warn" as const } },
+        id: "database",
+        card: { value: "Slow", badge: { text: "slow" } },
+      },
+      {
+        state: "a broken audit log never checked",
+        change: {
+          auditLog: { ...health.auditLog, intact: false, checkedAt: null },
+        },
+        id: "auditLog",
+        card: {
+          value: "Broken",
+          badge: { text: "broken" },
+          detail: "Not checked yet",
+        },
+      },
+      {
+        state: "an audit log of unknown state",
+        change: { auditLog: { ...health.auditLog, intact: null } },
+        id: "auditLog",
+        card: { value: "Unknown", badge: { text: "unknown" } },
+      },
+    ])("reads $state", async ({ change, id, card }) => {
+      signInAs(["instance.view"]);
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue({
+        ...mockStatus,
+        health: { ...health, ...change },
+      });
+      const c = await mounted();
+
+      expect(c.healthCards.value.find((item) => item.id === id)).toMatchObject(
+        card,
+      );
+    });
+
+    const activity = mockStatus.activity!;
+    const activityTile = async (
+      change: Partial<instanceApi.StatusResponse["activity"] & object>,
+      id: string,
+    ) => {
+      signInAs(["instance.view"]);
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue({
+        ...mockStatus,
+        activity: { ...activity, ...change },
+      });
+      const c = await mounted();
+      return c.activityTiles.value.find((item) => item.id === id);
+    };
+
+    it("says no one read a secret when the readers are all zero", async () => {
+      const tile = await activityTile(
+        {
+          secretReads: { ...activity.secretReads, runnerTokens: 0, people: 0 },
+        },
+        "secretReads",
+      );
+
+      expect(tile?.detail).toBe("None in the last day");
+    });
+
+    it("warns when sign-in attempts were rate limited", async () => {
+      const tile = await activityTile(
+        { rateLimited: { total: 4, hourly: [] } },
+        "rateLimited",
+      );
+
+      expect(tile).toMatchObject({
+        tone: "warn",
+        detail: "Sign-in attempts refused by the limits",
+      });
+    });
+
+    it("lists every account that failed to sign in", async () => {
+      const tile = await activityTile(
+        {
+          failedSignIns: {
+            ...activity.failedSignIns,
+            accounts: ["a@dopbase.com", "b@dopbase.com"],
+            addresses: [],
+          },
+        },
+        "failedSignIns",
+      );
+
+      expect(tile?.detail).toBe("For a@dopbase.com and b@dopbase.com");
+    });
+
+    it("describes sign-in failures the server sent with no account or address lists", async () => {
+      signInAs(["instance.view"]);
+      const activity = mockStatus.activity!;
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue({
+        ...mockStatus,
+        activity: {
+          ...activity,
+          failedSignIns: {
+            total: 2,
+            hourly: [],
+            accounts: null,
+            addresses: null,
+          },
+        },
+      });
+      const c = await mounted();
+      expect(
+        c.activityTiles.value.find((item) => item.id === "failedSignIns")
+          ?.detail,
+      ).toBe("In the last day");
+    });
+
+    it.each([
+      { name: "no fix path", fixPath: null, id: "x", fix: null },
+      {
+        name: "the audit log without audit.read",
+        fixPath: "/audit",
+        id: "audit.chain",
+        fix: null,
+      },
+      {
+        name: "users without users.manage",
+        fixPath: "/users",
+        id: "users.x",
+        fix: null,
+      },
+      {
+        name: "a page that needs no capability",
+        fixPath: "/settings",
+        id: "other",
+        fix: {
+          label: "Open",
+          icon: "external",
+          kind: "route",
+          to: "/settings",
+        },
+      },
+      {
+        name: "release notes",
+        fixPath: "https://example.test/release",
+        id: "version.latest",
+        fix: {
+          label: "Release notes",
+          icon: "external",
+          kind: "external",
+          to: "https://example.test/release",
+        },
+      },
+    ])("picks the fix for $name", async ({ fixPath, id, fix }) => {
+      signInAs(["instance.view"]);
+      const c = await mounted();
+
+      expect(c.fixAction(check(id, "warn", "Check", { fixPath }))).toEqual(fix);
+    });
+
+    it("opens an external fix in a new tab", async () => {
+      signInAs(["instance.view"]);
+      const open = vi.spyOn(window, "open").mockReturnValue(null);
+      onTestFinished(() => open.mockRestore());
+      const c = await mounted();
+
+      await c.runFix(
+        check("version.latest", "tip", "New release", {
+          fixPath: "https://example.test/release",
+        }),
+      );
+
+      expect(open).toHaveBeenCalledExactlyOnceWith(
+        "https://example.test/release",
+        "_blank",
+        "noopener",
+      );
+    });
+
+    it("explains other run failures", async () => {
+      signInAs(["instance.view"]);
+      vi.mocked(instanceApi.runStatusChecks).mockRejectedValueOnce(
+        new Error("Server busy."),
+      );
+      const c = await mounted();
+
+      await c.runChecks();
+
+      expect(c.runError.value).toBe("Server busy.");
+    });
+
+    it("writes a short report without checks or activity", async () => {
+      signInAs([]);
+      vi.mocked(instanceApi.fetchStatus).mockResolvedValue({
+        ...mockStatus,
+        summary: null,
+        checks: null,
+        activity: null,
+        latestRelease: null,
+        health: null,
+      });
+      const c = await mounted();
+
+      expect(c.diagnosticsText()).toBe(
+        "Dopbase 0.1.0 on linux/x86_64, up 2h 15m\nObserved 2026-08-28T12:00:00Z",
+      );
+    });
+
+    it("says nothing when the key download is cancelled", async () => {
+      signInAs([], { adminId: "usr_root", role: "root" });
+      vi.mocked(backupsApi.downloadMasterKeyBlob).mockRejectedValueOnce(
+        new DOMException("cancelled", "AbortError"),
+      );
+      const c = await mounted();
+
+      await c.downloadMasterKey();
+
+      expect(c.masterKeyMessage.value).toBeNull();
     });
   });
 });

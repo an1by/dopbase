@@ -1,4 +1,4 @@
-use app::services::db::{DbClient, MIGRATOR};
+use app::services::db::{DbClient, MIGRATOR, is_unique_violation};
 use app::services::legacy_schema::LEGACY_MIGRATOR;
 
 #[tokio::test]
@@ -54,6 +54,75 @@ async fn creates_owner_only_database_file() {
     0o600
   );
   db.close().await;
+}
+
+async fn file_database(directory: &tempfile::TempDir) -> (DbClient, std::path::PathBuf) {
+  let path = directory.path().join("dopbase.db");
+  let db = DbClient::connect(&format!("sqlite://{}", path.display()))
+    .await
+    .unwrap();
+  (db, path)
+}
+
+#[tokio::test]
+async fn a_database_in_place_is_not_gone() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let (db, _) = file_database(&directory).await;
+  db.ping().await.unwrap();
+  assert!(db.check_file());
+  assert!(!db.is_gone());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_query_after_the_file_is_deleted_ends_gone() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let (db, path) = file_database(&directory).await;
+  let gone = db.gone();
+  std::fs::remove_file(&path).unwrap();
+  let _ = db.ping().await;
+  tokio::time::timeout(std::time::Duration::from_secs(1), gone)
+    .await
+    .expect("gone() should end once a query finds the file deleted");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_pool_does_not_create_a_deleted_database_again() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let (db, path) = file_database(&directory).await;
+  std::fs::remove_file(&path).unwrap();
+  let _ = db.ping().await;
+  assert!(!path.exists());
+}
+
+/// Once idle connections have closed, a file copied over the database is
+/// only seen by a new connection, which must not serve it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_connection_to_a_replaced_database_file_ends_gone() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let (db, path) = file_database(&directory).await;
+  while db.pool().num_idle() > 0 {
+    db.pool().acquire().await.unwrap().detach();
+  }
+  let copy = directory.path().join("copy.db");
+  std::fs::copy(&path, &copy).unwrap();
+  std::fs::rename(&copy, &path).unwrap();
+
+  assert!(db.ping().await.is_err());
+  assert!(db.is_gone());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_database_created_again_at_its_path_counts_as_gone() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let (db, path) = file_database(&directory).await;
+  std::fs::remove_file(&path).unwrap();
+  let (other, _) = file_database(&directory).await;
+  assert!(!db.check_file());
+  other.close().await;
 }
 
 #[tokio::test]
@@ -137,6 +206,57 @@ async fn migrations_apply_rollback_and_reapply() {
   assert_schema_objects(&db, "table", &TABLES, true).await;
   assert_schema_objects(&db, "index", &INDEXES, true).await;
   assert_schema_objects(&db, "trigger", &TRIGGERS, true).await;
+  db.close().await;
+}
+
+/// What the SQLite that sqlx bundles reports for the refusals the services
+/// tell apart: a taken name and a repeated id are both unique violations,
+/// and a delete stopped by `ON DELETE RESTRICT` is neither that nor what
+/// sqlx calls a foreign key violation.
+#[tokio::test]
+async fn constraint_refusals_are_reported_by_kind() {
+  let db = DbClient::connect("sqlite::memory:").await.unwrap();
+  MIGRATOR.run(db.pool()).await.unwrap();
+  let insert_project = |id: &'static str, name: &'static str| {
+    sqlx::query("INSERT INTO projects(id,name,created_at,updated_at) VALUES($1,$2,'now','now')")
+      .bind(id)
+      .bind(name)
+  };
+  insert_project("prj_one", "payments")
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+  let taken_name = insert_project("prj_two", "payments")
+    .execute(db.pool())
+    .await
+    .unwrap_err();
+  assert!(is_unique_violation(&taken_name), "{taken_name}");
+
+  let repeated_id = insert_project("prj_one", "billing")
+    .execute(db.pool())
+    .await
+    .unwrap_err();
+  assert!(is_unique_violation(&repeated_id), "{repeated_id}");
+
+  for statement in [
+    "INSERT INTO accounts(id,kind,is_root,role_id,created_at,updated_at) VALUES('usr_owner','user',0,'rol_member','now','now')",
+    "INSERT INTO users(id,email,password_hash) VALUES('usr_owner','owner@dopbase.com','hash')",
+    "INSERT INTO accounts(id,kind,is_root,role_id,created_at,updated_at) VALUES('agt_one','agent',0,'rol_member','now','now')",
+    "INSERT INTO agents(id,name,owner_id) VALUES('agt_one','deploy-bot','usr_owner')",
+  ] {
+    sqlx::query(statement).execute(db.pool()).await.unwrap();
+  }
+  let restricted = sqlx::query("DELETE FROM accounts WHERE id = 'usr_owner'")
+    .execute(db.pool())
+    .await
+    .unwrap_err();
+  assert!(!is_unique_violation(&restricted), "{restricted}");
+  assert_ne!(
+    restricted.as_database_error().map(|error| error.kind()),
+    Some(sqlx::error::ErrorKind::ForeignKeyViolation),
+    "{restricted}"
+  );
   db.close().await;
 }
 
@@ -295,4 +415,46 @@ pub(crate) fn version_before(name: &str) -> i64 {
     previous = migration.version;
   }
   panic!("migration {name} not found");
+}
+
+/// What `generation` reads from a fresh database after `statements`.
+async fn generation_after(statements: &[&str]) -> app::services::db::Generation {
+  let mut connection: sqlx::SqliteConnection =
+    sqlx::Connection::connect("sqlite::memory:").await.unwrap();
+  for statement in statements {
+    sqlx::query(statement)
+      .execute(&mut connection)
+      .await
+      .unwrap();
+  }
+  app::services::db::generation(&mut connection)
+    .await
+    .unwrap()
+}
+
+const MIGRATIONS_TABLE: &str = "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)";
+
+#[tokio::test]
+async fn a_users_table_without_migration_history_reads_as_current() {
+  let found = generation_after(&["CREATE TABLE users (id TEXT PRIMARY KEY)"]).await;
+
+  assert_eq!(found, app::services::db::Generation::Current);
+}
+
+#[tokio::test]
+async fn an_empty_migration_history_alone_reads_as_empty() {
+  let found = generation_after(&[MIGRATIONS_TABLE]).await;
+
+  assert_eq!(found, app::services::db::Generation::Empty);
+}
+
+#[tokio::test]
+async fn an_unknown_migration_older_than_this_release_reads_as_legacy() {
+  let found = generation_after(&[
+    MIGRATIONS_TABLE,
+    "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20240101000000, 'from 0.1.x', 1, x'00', 0)",
+  ])
+  .await;
+
+  assert_eq!(found, app::services::db::Generation::Legacy);
 }

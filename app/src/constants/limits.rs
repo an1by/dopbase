@@ -1,8 +1,22 @@
+use std::time::Duration;
+
+/// How long the server spends on a request, and the CLI waits for one.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same for a backup sent or fetched whole, and for a restore, which
+/// copies the whole instance. The server gives its long routes this, and the
+/// CLI gives its transfers the same, so neither side gives up first.
+pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long the CLI waits to connect. Short even for a transfer, so a server
+/// that isn't there fails fast.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub const BROWSER_SESSION_ABSOLUTE_HOURS: i64 = 24;
 pub const BROWSER_SESSION_IDLE_HOURS: i64 = 8;
 pub const CLI_SESSION_ABSOLUTE_DAYS: i64 = 90;
 pub const CLI_SESSION_IDLE_DAYS: i64 = 30;
-pub const RECENT_AUTHENTICATION_MINUTES: i64 = 10;
+/// A revoked or expired token stays in its token list this long, then only
+/// the audit log shows it. Lists stay short however many tokens rotate.
+pub const DEAD_TOKEN_LIST_DAYS: i64 = 30;
 /// A runner token's `last_used_at` is written at most this often, so a
 /// polling runner doesn't write on every request.
 pub const RUNNER_LAST_USED_SECONDS: i64 = 60;
@@ -12,16 +26,17 @@ pub const CLI_DEVICE_CODE_MINUTES: i64 = 10;
 pub const CLI_DEVICE_POLL_INTERVAL_SECONDS: i64 = 5;
 /// Cap on unexpired pending requests, so the anonymous endpoint cannot
 /// grow the table without bound.
-pub const MAX_PENDING_CLI_DEVICE_REQUESTS: i64 = 1_000;
-/// Per client address, so one client cannot use up the global cap. Behind
-/// a proxy that is not in `trusted_proxies`, every client shares one.
-pub const MAX_PENDING_CLI_DEVICE_REQUESTS_PER_CLIENT: i64 = 20;
+pub const MAX_PENDING_CLI_DEVICE_REQUESTS: usize = 1_000;
+/// Per client, so one client cannot use up the global cap. An IPv6 client
+/// is its /64. Behind a proxy that is not in `trusted_proxies`, every
+/// client shares one.
+pub const MAX_PENDING_CLI_DEVICE_REQUESTS_PER_CLIENT: usize = 20;
 /// How long a sign-in may stay at the identity provider.
 pub const SSO_FLOW_MINUTES: i64 = 10;
 /// How long the Admin UI has to exchange a finished sign-in for a session.
 pub const SSO_HANDOFF_SECONDS: i64 = 60;
-pub const MAX_PENDING_SSO_FLOWS: i64 = 1_000;
-pub const MAX_PENDING_SSO_FLOWS_PER_CLIENT: i64 = 20;
+pub const MAX_PENDING_SSO_FLOWS: usize = 1_000;
+pub const MAX_PENDING_SSO_FLOWS_PER_CLIENT: usize = 20;
 /// Lifetime of a `dopbase admin passcode` launch passcode when `--ttl` is
 /// not given, and the range `--ttl` accepts.
 pub const LAUNCH_PASSCODE_DEFAULT_SECONDS: i64 = 60;

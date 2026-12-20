@@ -10,6 +10,7 @@ import {
   DbCode,
   DbConfirmDialog,
   DbCopyButton,
+  DbExpand,
   DbInput,
   DbSelect,
   DbSkeleton,
@@ -118,7 +119,7 @@ const rowClass =
             </p>
             <DbCode class="truncate"
               >dopbase server start --public-url
-              https://dopbase.example.com</DbCode
+              https://example.dopbase.dev</DbCode
             >
             <p class="text-ink-muted">
               You can also set
@@ -130,8 +131,12 @@ const rowClass =
           </div>
         </section>
 
-        <DbAlert v-if="notice" tone="success">{{ notice }}</DbAlert>
-        <DbAlert v-if="actionError">{{ actionError }}</DbAlert>
+        <DbExpand gap="1.25rem">
+          <DbAlert v-if="notice" tone="success">{{ notice }}</DbAlert>
+        </DbExpand>
+        <DbExpand gap="1.25rem">
+          <DbAlert v-if="actionError">{{ actionError }}</DbAlert>
+        </DbExpand>
 
         <fieldset
           :disabled="blocked"

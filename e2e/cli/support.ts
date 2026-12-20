@@ -24,7 +24,13 @@ import {
   type Account,
   type App,
 } from "../harness/index.ts";
-import { freePort, startServerIn, type Server } from "../harness/server.ts";
+import {
+  freePort,
+  startServerIn,
+  waitForHealth,
+  type CliResult,
+  type Server,
+} from "../harness/server.ts";
 
 /**
  * The value `dopbase run <ref>` injects for `key`, read back by a child
@@ -102,6 +108,16 @@ export async function script(
   return path;
 }
 
+/** A `dopbase server start` that `Instance.serverStart` ran and left running. */
+export type ServerStart = {
+  /** What it has printed to stdout so far. */
+  stdout: () => string;
+  /** What it has printed to stderr so far, the start banner and the log. */
+  stderr: () => string;
+  /** Kills it and returns the finished run. */
+  kill: () => Promise<CliResult>;
+};
+
 /**
  * A data dir and HOME of its own, for `server` and offline `admin` commands
  * that must not touch the file's shared server.
@@ -113,6 +129,7 @@ export class Instance {
   readonly env: Record<string, string>;
   port = 0;
   private readonly foreground: Server[] = [];
+  private readonly starts: ServerStart[] = [];
 
   private constructor(app: App, dir: string) {
     this.app = app;
@@ -165,9 +182,10 @@ export class Instance {
   }
 
   /**
-   * Starts `server start <args>` in the foreground as a child process and
-   * waits for it to answer health (and, for a fresh instance, to print its
-   * setup token). Stopped by `stop()`.
+   * Starts a server on this instance for a test that only needs one running:
+   * the harness runs `server start <args>` with this instance's listener
+   * options and waits for it to answer health (and, for a fresh instance, to
+   * print its setup token). Stopped by `stop()`.
    */
   async startForeground(
     args: string[] = [],
@@ -182,14 +200,62 @@ export class Instance {
     return server;
   }
 
-  /** Stops foreground children and any background server. */
+  /**
+   * Runs `dopbase server start <args>` as the command under test and waits
+   * for it to answer health. Unlike `startForeground` it goes through the
+   * CLI helper with exactly these arguments, so the run counts toward
+   * coverage, stdout and stderr stay apart, and no listener option is added:
+   * pass `...instance.listen` unless a `--config` file sets the port.
+   * Killed by `kill()` or `stop()`.
+   */
+  async serverStart(
+    args: string[] = [],
+    env: Record<string, string> = {},
+  ): Promise<ServerStart> {
+    const abort = new AbortController();
+    let stdout = "";
+    let stderr = "";
+    const run = this.app.cliRaw(
+      ["--data-dir", this.dataDir, "server", "start", ...args],
+      {
+        env: { ...this.env, ...env },
+        signal: abort.signal,
+        timeoutMs: 45_000,
+        onStdout: (text) => (stdout = text),
+        onStderr: (text) => (stderr = text),
+      },
+    );
+    const start: ServerStart = {
+      stdout: () => stdout,
+      stderr: () => stderr,
+      kill: async () => {
+        abort.abort();
+        return run;
+      },
+    };
+    this.starts.push(start);
+    try {
+      await Promise.race([
+        waitForHealth(this.url),
+        Promise.resolve(run).then((result): never => {
+          throw new Error(
+            `dopbase server start exited ${result.code} before it answered health:\n${result.stderr}`,
+          );
+        }),
+      ]);
+    } catch (error) {
+      await start.kill();
+      throw error;
+    }
+    return start;
+  }
+
+  /** Stops every server this instance started. */
   async stop(): Promise<void> {
     for (const server of this.foreground) await server.halt();
     this.foreground.length = 0;
-    await this.app.cliRaw(
-      ["--data-dir", this.dataDir, "server", "stop", "--timeout", "2"],
-      { env: this.env, record: false },
-    );
+    for (const start of this.starts) await start.kill();
+    this.starts.length = 0;
   }
 }
 

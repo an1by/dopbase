@@ -68,8 +68,9 @@ fn save_session(
   let server = ResolvedServer {
     url: url.into(),
     source: ServerSource::Argument,
-    config_path: directory.path().join("config.toml"),
+    config_path: directory.path().join("dopbase.toml"),
     config: ClientConfig::default(),
+    project_file: None,
   };
   session::save(&server, TOKEN, Some("admin@dopbase.com")).unwrap();
 }
@@ -193,5 +194,96 @@ async fn import_merge_and_replace_preserve_state_until_confirmed() {
       .unwrap()
       .len(),
     1
+  );
+}
+
+/// The fixture environment with `KEEP` set to `original` and `CERT` stored
+/// as a file secret. Returns its id.
+async fn environment_with_a_file_secret(fixture: &super::support::Fixture) -> String {
+  let id = fixture.environment().await;
+  fixture
+    .request(
+      reqwest::Method::PUT,
+      &format!("/api/v1/environments/{id}/secrets/KEEP"),
+      Some(json!({"value":"original"})),
+    )
+    .await;
+  let pem = fixture.directory.path().join("server.pem");
+  std::fs::write(&pem, "-----BEGIN CERTIFICATE-----\nMIIB\n").unwrap();
+  let saved = fixture
+    .run(&[
+      "secret",
+      "set",
+      &id,
+      "CERT",
+      "--file",
+      pem.to_str().unwrap(),
+    ])
+    .await;
+  assert!(saved.status.success());
+  id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_dry_run_counts_each_kind_of_change_and_names_file_secrets_it_would_touch() {
+  use super::support::{Fixture, field};
+  let fixture = Fixture::new().await;
+  let id = environment_with_a_file_secret(&fixture).await;
+  let source = fixture.directory.path().join("import.json");
+  std::fs::write(
+    &source,
+    r#"{"KEEP":"original","CERT":"plain-now","NEW":"added","OTHER":"added"}"#,
+  )
+  .unwrap();
+  let preview = fixture
+    .run(&["import", &id, source.to_str().unwrap(), "--dry-run"])
+    .await;
+  assert!(preview.status.success());
+  for (label, count) in [
+    ("Added:", "2"),
+    ("Updated:", "1"),
+    ("Unchanged:", "1"),
+    ("Deleted:", "0"),
+  ] {
+    assert_eq!(field(&preview.stdout, label), count, "{label}");
+  }
+  let warning = String::from_utf8_lossy(&preview.stderr);
+  assert!(warning.contains("would change or delete"), "{warning}");
+  assert!(warning.contains("CERT"), "{warning}");
+  assert_eq!(
+    fixture
+      .json(&["secret", "list", &id])
+      .await
+      .as_array()
+      .unwrap()
+      .len(),
+    2
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_replace_marks_a_file_secret_among_the_keys_it_deletes() {
+  use super::support::{Fixture, field};
+  let fixture = Fixture::new().await;
+  let id = environment_with_a_file_secret(&fixture).await;
+  let source = fixture.directory.path().join("import.json");
+  std::fs::write(&source, r#"{"KEEP":"original"}"#).unwrap();
+  let replaced = fixture
+    .run(&[
+      "import",
+      &id,
+      source.to_str().unwrap(),
+      "--replace",
+      "--yes",
+    ])
+    .await;
+  assert!(replaced.status.success());
+  let warning = String::from_utf8_lossy(&replaced.stderr);
+  assert!(warning.contains("CERT (file)"), "{warning}");
+  assert!(warning.contains("changed or deleted"), "{warning}");
+  assert_eq!(field(&replaced.stdout, "Deleted:"), "1");
+  assert_eq!(
+    fixture.json(&["secret", "list", &id]).await[0]["key"],
+    "KEEP"
   );
 }

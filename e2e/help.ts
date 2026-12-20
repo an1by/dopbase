@@ -44,7 +44,7 @@ const SCRIPTS: Record<string, string> = {
   "coverage:ui:open": "Opens the UI coverage report.",
   "coverage:app:open": "Opens the Rust coverage report.",
   "clean:test":
-    "Deletes test output: .e2e/, coverage reports, the Rust coverage build and servers left in the temp folder. --dry-run lists them first.",
+    "Deletes test output: .e2e/ (except the demo videos in .e2e/demo/), coverage reports, the Rust coverage build and servers left in the temp folder. --dry-run lists them first.",
 };
 
 const FLAGS: [string, string][] = [

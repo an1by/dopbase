@@ -21,6 +21,26 @@ export function formatRelativeTime(
   return `${Math.floor(months / 12)}y ago`;
 }
 
+/**
+ * Formats an RFC 3339 timestamp as a one-unit age for tight columns: `now`
+ * under a minute, then `5m`, `4h`, `3d` or `2y`. There is no month unit, so
+ * anything under a year counts days. Show the full date beside it, as a
+ * title or tooltip.
+ */
+export function formatAge(iso: string, now: Date = new Date()): string {
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return "—";
+  const seconds = Math.max(0, Math.floor((now.getTime() - then) / 1000));
+  if (seconds < 60) return "now";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 365) return `${days}d`;
+  return `${Math.floor(days / 365)}y`;
+}
+
 /** Formats an RFC 3339 timestamp in the browser locale, e.g. audit details. */
 export function formatDateTime(iso: string): string {
   const date = new Date(iso);
@@ -50,6 +70,10 @@ export function formatCountdown(seconds: number): string {
   return `${seconds}s`;
 }
 
+export function formatDays(days: number): string {
+  return `${days} ${days === 1 ? "day" : "days"}`;
+}
+
 /** Formats seconds into a human-readable duration, e.g. `2h 15m`, `45s`, `3d 4h`. */
 export function formatDuration(seconds: number): string {
   if (seconds <= 0 || Number.isNaN(seconds)) return "0s";
@@ -63,18 +87,33 @@ export function formatDuration(seconds: number): string {
   return `${s}s`;
 }
 
-/** Formats byte counts into human-readable strings, e.g. `128 KB`, `1.4 MB`. */
-export function formatBytes(bytes: number): string {
+/**
+ * Formats byte counts into human-readable strings, e.g. `128 KB`, `1.4 MB`.
+ * `roundUp` is for a size shown next to a limit: rounded to the nearest
+ * unit, a file just over 64 KB would read as 64 KB.
+ */
+export function formatBytes(
+  bytes: number,
+  { roundUp = false }: { roundUp?: boolean } = {},
+): string {
   if (bytes <= 0 || Number.isNaN(bytes)) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
   const units = ["KB", "MB", "GB", "TB"];
-  let unitIndex = -1;
-  let val = bytes;
-  do {
+  const round = roundUp ? Math.ceil : Math.round;
+  // One decimal below 10, whole units from 10 up.
+  const shown = (val: number) => {
+    const tenths = round(val * 10) / 10;
+    return tenths >= 10 ? round(val) : tenths;
+  };
+  let unitIndex = 0;
+  let val = bytes / 1024;
+  // Rounding can carry 1023.6 KB up to 1024 KB, which is 1.0 MB.
+  while (shown(val) >= 1024 && unitIndex < units.length - 1) {
     val /= 1024;
     unitIndex++;
-  } while (val >= 1024 && unitIndex < units.length - 1);
-  return `${val >= 10 ? Math.round(val) : val.toFixed(1)} ${units[unitIndex]}`;
+  }
+  const amount = shown(val);
+  return `${amount >= 10 ? amount : amount.toFixed(1)} ${units[unitIndex]}`;
 }
 
 // Labels for the legacy role names. Prefer the role's own name, which the
@@ -116,7 +155,10 @@ export function formatList(names: string[]): string {
  * `*.dopbase.dev` workspace, `Self-hosted` anywhere else.
  */
 export function formatHosting(hostname: string): string {
-  return hostname.toLowerCase().endsWith(".dopbase.dev")
-    ? "Secure cloud"
-    : "Self-hosted";
+  return isCloudHost(hostname) ? "Secure cloud" : "Self-hosted";
+}
+
+/** Dopbase Cloud runs every workspace at `<name>.dopbase.dev`. */
+export function isCloudHost(hostname: string): boolean {
+  return hostname.toLowerCase().endsWith(".dopbase.dev");
 }

@@ -1,6 +1,6 @@
 ---
-title: "Server lifecycle: start, stop, status, and logs"
-description: "Start, stop, restart, and check a self-hosted Dopbase server from the CLI, run it in the foreground or background, and read its logs."
+title: "Server lifecycle: start, status and keep running"
+description: "Start a self-hosted Dopbase server from the CLI, check whether it is running, and keep it running with Docker or systemd."
 ---
 
 # Server lifecycle
@@ -31,49 +31,24 @@ does not sign you in. Existing instances ignore this input, including invalid
 values. Missing or blank values select web setup on fresh storage; invalid
 nonblank values fail before creating files.
 
-Foreground and background startup use the same rules. Automatic setup respects
-`--no-web-ui`, `DOPBASE_WEB_UI=false`, and `web_ui = false`. With the UI disabled,
-supply `DOPBASE_ROOT_EMAIL` or complete explicit CLI setup first. A pending
-factory reset still requires explicit setup; automatic startup does not finish
-an interrupted reset. Storage and master-key errors never fall back to setup.
+Automatic setup respects `--no-web-ui`, `DOPBASE_WEB_UI=false`, and
+`web_ui = false`. With the UI disabled, supply `DOPBASE_ROOT_EMAIL` or complete
+explicit CLI setup first. A pending factory reset still requires explicit
+setup; automatic startup does not finish an interrupted reset. Storage and
+master-key errors never fall back to setup.
 
 Explicit setup remains available when you want terminal prompts, standalone
 provisioning, or the web flow with an email prefilled.
 
-For background startup with a root email:
-
-```bash
-DOPBASE_ROOT_EMAIL=admin@dopbase.com dopbase --json server start --background
-```
-
-The launching command returns the password once. JSON keeps the normal startup
-fields and adds `setup` only when this start created root:
-
-```json
-{
-  "setup": {
-    "initialized": true,
-    "admin_id": "<root-account-id>",
-    "email": "admin@dopbase.com",
-    "data_dir": "/srv/dopbase",
-    "password": "<generated-password>"
-  }
-}
-```
-
-This excerpt omits the unchanged startup fields. Later starts and restarts omit
-`setup`. The managed daemon log and PID metadata do not contain the password.
-Foreground output captured by Docker, redirected files, or CI may retain it.
+The generated password is part of the startup output, so Docker, systemd,
+redirected files, or CI logs may retain it.
 
 If credential delivery fails after account creation, Dopbase stops the new
-server and reports that initialization committed. Background JSON errors include
-`initialized: true`. Recover with `dopbase admin reset-password EMAIL` using the
-same instance options; another start will not generate replacement credentials.
+server and reports that initialization committed. Recover with
+`dopbase admin reset-password EMAIL` using the same instance options; another
+start will not generate replacement credentials.
 
-With a disabled UI and no root email, background `--json` writes an informational
-notice to stdout with `success = false`, `info.code = "SETUP_REQUIRED"`,
-`message`, `data_dir`, and `config_file`. Other startup failures use stderr.
-Foreground startup does not support `--json`.
+`--json` cannot be used with `dopbase server start`.
 
 See [server setup](./setup) for the unchanged explicit setup commands.
 
@@ -84,7 +59,7 @@ startup and web setup create missing references after the listener binds:
 
 - `~/.dopbase/server.toml` describes every server setting, including defaults,
   examples, accepted values, and environment overrides.
-- `~/.dopbase/config.toml` describes client connection and default environment
+- `~/.dopbase/dopbase.toml` describes client connection and default environment
   settings.
 
 All generated settings and table headers are commented out. Uncomment the
@@ -110,13 +85,11 @@ You can also disable it for a server run:
 ```bash
 DOPBASE_WEB_UI=false dopbase server start
 dopbase server start --no-web-ui
-dopbase server start --background --no-web-ui
 ```
 
 Priority is `--no-web-ui`, then `DOPBASE_WEB_UI`, then `web_ui` in
 `server.toml`, then the default `true`. File and environment values accept
-`true` or `false`. Restart after changing the saved setting. Background restart
-keeps the original CLI and environment overrides while rereading the file.
+`true` or `false`. Restart after changing the saved setting.
 
 When disabled, UI pages and bundled assets return a JSON 404 response. The
 CLI and REST API remain available. Swagger and OpenAPI still use the separate
@@ -126,15 +99,14 @@ CLI and REST API remain available. Swagger and OpenAPI still use the separate
 after setup finishes. It leaves the saved setting unchanged; the next normal
 start follows configuration.
 
-## Run in the foreground
-
-Use `start` while developing or when another process manager handles Dopbase:
+## Start the server
 
 ```bash
 dopbase server start
 ```
 
-The command stays attached to the terminal. Press Ctrl+C to stop it.
+The server runs in the terminal until you press Ctrl+C or send it SIGTERM. Its
+log goes to that terminal.
 
 The default listener is `127.0.0.1:8840`. Change the host or port separately:
 
@@ -143,7 +115,7 @@ dopbase server start --port 9000
 dopbase server start --host 0.0.0.0
 dopbase server start \
   --host 0.0.0.0 \
-  --public-url https://dopbase.example.com
+  --public-url https://example.dopbase.dev
 ```
 
 When the server binds to a non-loopback address without a public URL, Dopbase
@@ -157,32 +129,20 @@ Set the public URL to make generated links ready to use:
 dopbase server start \
   --host 0.0.0.0 \
   --public-url http://203.0.113.10:8840
-dopbase server start --public-url https://dopbase.example.com
-export DOPBASE_PUBLIC_URL=https://dopbase.example.com
+dopbase server start --public-url https://example.dopbase.dev
+export DOPBASE_PUBLIC_URL=https://example.dopbase.dev
 ```
 
-You can also set `public_url = "https://dopbase.example.com"` in `server.toml`.
+You can also set `public_url = "https://example.dopbase.dev"` in `server.toml`.
 Public URLs may use an IP address or domain. Dopbase warns when a remote URL
 uses HTTP because credentials, secrets, and setup tokens are not encrypted.
 Use HTTPS for deployments. Dopbase never derives its public URL from request
 headers.
 
-## Run in the background
-
-On macOS and Linux, `start --background` starts a managed background process and returns after
-the listener is ready:
-
-```bash
-dopbase server start --background
-dopbase server start --background --port 9000
-dopbase server start -b
-```
-
-`start` accepts these options in either mode:
+`start` accepts these options:
 
 | Option                               | Purpose                                      |
 | ------------------------------------ | -------------------------------------------- |
-| `--background`, `-b`                 | Run a managed background server              |
 | `--config <FILE>`                    | Read a different `server.toml` file          |
 | `--host <HOST>`                      | Bind to an IP address, default `127.0.0.1`   |
 | `--port <PORT>`                      | Listen on a port, default `8840`             |
@@ -193,107 +153,135 @@ dopbase server start -b
 | `--no-docs`                          | Disable API documentation for this run       |
 | `--master-key-file <FILE>`           | Read the server master key from another file |
 
-Startup prints `dopbase server stop` and `dopbase server restart`. JSON output
-includes these as `stop_command` and `restart_command`. If you use a custom data
-directory, add the same `--data-dir` option when managing that instance.
-
 Only one server can use a data directory at a time.
+
+## Keep the server running
+
+Let Docker or a service manager such as systemd run `dopbase server start` for
+you. The server writes its log to stdout and stderr, so you read it with
+`docker logs` or `journalctl`.
+
+### Docker
+
+The `dopbase/dopbase` image runs `dopbase server start` as its default command.
+Start the container with `--restart unless-stopped` and Docker brings the server
+back after a crash or a reboot. The
+[image page on Docker Hub](https://hub.docker.com/r/dopbase/dopbase) has the
+full `docker run` and Compose examples.
+
+```bash
+docker logs -f dopbase
+docker restart dopbase
+docker stop dopbase
+```
+
+`docker stop` kills a container that is still running after 10 seconds, which is
+also the default `shutdown_grace_seconds`. Give the container a few seconds
+more, with `--stop-timeout 15` on `docker run` or `stop_grace_period: 15s` in
+Compose, so the server can close its database after it stops waiting for open
+requests.
+
+### systemd
+
+Save this unit as `/etc/systemd/system/dopbase.service`:
+
+```ini
+[Unit]
+Description=Dopbase server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=dopbase
+Environment=DOPBASE_DATA_DIR=/srv/dopbase
+ExecStart=/usr/local/bin/dopbase server start
+Restart=on-failure
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The unit expects a `dopbase` user that owns `/srv/dopbase`, and the binary at
+`/usr/local/bin/dopbase`. The install script uses `~/.local/bin` unless you set
+`DOPBASE_INSTALL_DIR`. Keep `TimeoutStopSec` longer than
+`shutdown_grace_seconds`, which defaults to 10, so systemd lets the server
+finish draining requests.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now dopbase
+journalctl -u dopbase -f
+```
+
+On fresh storage, the setup link or the generated root password appears in that
+log.
 
 ## Check status
 
-`server status` inspects the local server selected by `--data-dir`:
+`server status` prints whether a server is running from the data directory
+selected by `--data-dir`:
 
 ```bash
 dopbase server status
 dopbase --data-dir /srv/dopbase server status
 ```
 
-It reports whether the server is stopped or running in the foreground or
-background. The command exits with status 0 when the server is running and 1
-when it is stopped.
+```text
+Server:     running
+Data:       /srv/dopbase
+```
 
-Use `dopbase client status` to inspect the active client endpoint, login, and
+A stopped server prints `Server:     stopped` with the same `Data` line. The
+command exits with status 0 when the server is running and 1 when it is stopped.
+
+With `--json`:
+
+```json
+{
+  "data_dir": "/srv/dopbase",
+  "mode": "foreground",
+  "status": "running"
+}
+```
+
+When the server is stopped, `status` is `"stopped"` and `mode` is `null`.
+
+Use `dopbase status` to inspect the active server, login, and
 default environment. `dopbase status` is an alias for that client command.
 
-## Read background logs
+## Removed commands
 
-Print the last 100 lines:
+Dopbase no longer runs the server in the background. These commands were
+removed with it:
 
-```bash
-dopbase server logs
-```
+| Removed command                             | Use instead                                                                  |
+| ------------------------------------------- | ---------------------------------------------------------------------------- |
+| `dopbase server start --background` or `-b` | `dopbase server start` under Docker or systemd                               |
+| `dopbase server up`                         | `dopbase server start` under Docker or systemd                               |
+| `dopbase server stop`                       | Ctrl+C in the server's terminal, `docker stop`, or `systemctl stop`          |
+| `dopbase server down`                       | Ctrl+C in the server's terminal, `docker stop`, or `systemctl stop`          |
+| `dopbase server restart`                    | Stop the server and start it again, `docker restart`, or `systemctl restart` |
+| `dopbase server logs`                       | The server's terminal, `docker logs`, or `journalctl`                        |
 
-Choose a line count or watch new output:
+Each one still prints a notice that says what to do instead, then exits with
+status 1 without starting or stopping a server. With `--json`, the notice is a
+payload on stdout with `success = false` and an `info.code` of
+`COMMAND_REMOVED` or `COMMAND_REPLACED`. Update scripts that call them.
 
-```bash
-dopbase server logs --lines 50
-dopbase server logs --watch
-```
+### Upgrading with a background server still running
 
-Clear existing output and leave the log ready for new entries:
-
-```bash
-dopbase server logs --clean
-dopbase server logs --clean --watch
-```
-
-When combined with `--watch`, `--clean` waits for output written after the
-log was cleared.
-
-The log remains available after the background server stops. A foreground
-server writes to its attached terminal instead.
-
-## Stop the background server
+If a background server started by 0.2.1 or earlier is still running, stop it
+with the old binary before you upgrade:
 
 ```bash
 dopbase server stop
-dopbase server stop --timeout 30
 ```
 
-`stop` sends SIGTERM and waits up to 10 seconds by default. It uses SIGKILL if
-the process does not finish before the timeout. Stop a foreground server with
-Ctrl+C.
-
-## Restart the background server
-
-```bash
-dopbase server restart
-dopbase server restart --timeout 30
-dopbase server restart --json
-```
-
-`restart` requires a running managed background server. It preserves the original
-CLI options and server environment overrides, rereads the configuration file,
-and starts the replacement in the background. Saved overrides still take
-precedence over file settings. Relative paths use the original working directory.
-To change launch options or environment overrides, stop the server and start it again.
-
-Dopbase validates configuration before stopping the server and returns only when
-the replacement is ready. If configuration is invalid, the existing server keeps
-running. If startup fails after shutdown, the command reports the failure and
-points to the background log. There is a brief interruption during restart.
-
-The private PID file stores server launch settings and paths for restart. It does
-not store master-key contents, credentials, or the full process environment.
-A server started before this metadata was introduced must be stopped and started
-once with the updated binary before `restart` can be used.
-
-If the server is stopped, use `server start --background`. Stop a foreground
-server with Ctrl+C. Background lifecycle commands are supported on macOS and Linux.
-
-## Migrating from up and down
-
-| Previous command                   | Replacement                                                      |
-| ---------------------------------- | ---------------------------------------------------------------- |
-| `dopbase server up`                | `dopbase server start --background` or `dopbase server start -b` |
-| `dopbase server down`              | `dopbase server stop`                                            |
-| `dopbase server down --timeout 30` | `dopbase server stop --timeout 30`                               |
-
-`up` and `down` have been replaced. They show a blue `Info:` notice in terminals
-that support color and exit with status 1 without starting or stopping a server.
-With `--json`, they write an informational payload to stdout with
-`info.code = "COMMAND_REPLACED"`, the replacement command, and `success = false`.
-Update scripts to use the replacement commands.
+If you already upgraded, `dopbase server status` shows that server with its PID,
+and `kill <pid>` stops it. `dopbase server start` also names the PID when it
+refuses to start. You can delete the leftover `dopbase.pid` and `serve.log`
+files in the data directory afterwards.
 
 ## Storage and configuration
 

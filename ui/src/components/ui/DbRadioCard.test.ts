@@ -19,21 +19,35 @@ function mount(props: InstanceType<typeof DbRadioCard>["$props"]): HTMLElement {
 }
 
 describe("DbRadioCard", () => {
-  it("shows its label and description and reports a pick", () => {
+  it("reports a pick with its value", () => {
     const onSelect = vi.fn();
     const host = mount({
       name: "level",
       value: "write",
       checked: false,
       label: "Write",
-      description: "Also add, change, import and roll back secrets.",
       onSelect,
     });
 
-    expect(host.textContent).toContain("Write");
-    expect(host.textContent).toContain("roll back secrets");
     host.querySelector("input")!.click();
     expect(onSelect).toHaveBeenCalledWith("write");
+  });
+
+  it("links its description to the choice for screen readers", () => {
+    const host = mount({
+      name: "level",
+      value: "write",
+      checked: false,
+      label: "Write",
+      description: "Also add, change, import and roll back secrets.",
+    });
+
+    const describedBy = host
+      .querySelector("input")!
+      .getAttribute("aria-describedby")!;
+    expect(document.getElementById(describedBy)?.textContent).toContain(
+      "roll back secrets",
+    );
   });
 
   it("can't be picked while disabled", () => {

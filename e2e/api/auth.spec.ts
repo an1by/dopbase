@@ -350,6 +350,7 @@ test(
       );
       expect(details.hostname).toBe("e2e-box");
       expect(details.client).toBe("dopbase e2e");
+      expect(details.reauthIntervalMinutes).toBe(0);
     });
     await step(
       "POST /auth/cli/inspect with an unknown code is 404",
@@ -455,11 +456,11 @@ test(
   {
     tag: "@auth",
     annotation: about(
-      "Each wrong password for an email counts toward a limit of five. Once three or fewer tries are left the message says how many; after the fifth miss, even the right password gets 429 RATE_LIMITED with a wait in minutes.",
+      "Each wrong password for an email from one address counts toward a limit of five. Once three or fewer tries are left the message says how many; after the fifth miss, even the right password from that address gets 429 RATE_LIMITED with a wait in minutes and a Retry-After header.",
     ),
   },
   async () => {
-    // The limit is counted per email, so a person of its own keeps root
+    // The limit is counted per email and address, so a person of its own keeps root
     // and the other tests here clear of it.
     const person = await app.make.user();
     const api = await newClient();
@@ -479,9 +480,9 @@ test(
     });
     await step("The messages count down the tries left", async () => {
       expect(messages[0]).toBe("Email or password is wrong.");
-      expect(messages[1]).toMatch(/3 more tries, then a 15-minute pause/);
-      expect(messages[2]).toMatch(/2 more tries, then a 15-minute pause/);
-      expect(messages[3]).toMatch(/1 more try, then a 15-minute pause/);
+      expect(messages[1]).toMatch(/3 more tries, then a 5-minute pause/);
+      expect(messages[2]).toMatch(/2 more tries, then a 5-minute pause/);
+      expect(messages[3]).toMatch(/1 more try, then a 5-minute pause/);
     });
     await step("The right password is now 429 with a wait", async () => {
       const result = await login(person.password);
@@ -489,6 +490,7 @@ test(
       expect(String(result.body?.error?.RATE_LIMITED)).toMatch(
         /Wait \d+ minutes?, then try again/,
       );
+      expect(Number(result.headers["retry-after"])).toBeGreaterThan(0);
     });
     await api.dispose();
   },

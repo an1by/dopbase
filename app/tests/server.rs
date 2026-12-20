@@ -49,6 +49,35 @@ fn instance_lock_reports_held_and_released_states() {
   assert!(!InstanceLock::is_held(&database_url).unwrap());
 }
 
+#[test]
+fn an_in_memory_database_takes_no_instance_lock() {
+  let database_url = "sqlite::memory:";
+  assert!(InstanceLock::acquire(database_url).unwrap().is_none());
+  assert!(
+    InstanceLock::acquire_if_free(database_url)
+      .unwrap()
+      .is_none()
+  );
+  assert!(!InstanceLock::is_held(database_url).unwrap());
+}
+
+#[test]
+fn taking_the_lock_if_free_steps_aside_for_a_running_server() {
+  let directory = tempfile::TempDir::new().unwrap();
+  let database_url = format!("sqlite://{}", directory.path().join("server.db").display());
+  let running = InstanceLock::acquire(&database_url).unwrap();
+  assert!(
+    InstanceLock::acquire_if_free(&database_url)
+      .unwrap()
+      .is_none()
+  );
+
+  drop(running);
+  let taken = InstanceLock::acquire_if_free(&database_url).unwrap();
+  assert!(taken.is_some());
+  assert!(InstanceLock::is_held(&database_url).unwrap());
+}
+
 #[tokio::test]
 async fn failed_bind_does_not_create_configuration_references() {
   let directory = tempfile::TempDir::new().unwrap();
@@ -66,7 +95,7 @@ async fn failed_bind_does_not_create_configuration_references() {
   let error = app::server::serve(config).await.unwrap_err();
   assert!(format!("{error:#}").contains("failed to bind"));
   assert!(!directory.path().join("server.toml").exists());
-  assert!(!directory.path().join("config.toml").exists());
+  assert!(!directory.path().join("dopbase.toml").exists());
 }
 
 #[tokio::test]
@@ -88,13 +117,13 @@ async fn reference_write_failure_stops_startup_with_the_affected_path() {
   initialize(&config).await;
   let error = app::server::serve(config).await.unwrap_err();
   assert!(format!("{error:#}").contains(&config_path.display().to_string()));
-  assert!(!directory.path().join("config.toml").exists());
+  assert!(!directory.path().join("dopbase.toml").exists());
   assert_eq!(std::fs::read(blocked).unwrap(), b"keep");
 }
 
 #[cfg(unix)]
 #[test]
-fn foreground_and_background_start_create_references_in_the_selected_locations() {
+fn start_creates_references_in_the_selected_locations() {
   use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -114,35 +143,21 @@ fn foreground_and_background_start_create_references_in_the_selected_locations()
     command
   }
 
-  struct RunningServer {
-    child: Option<Child>,
-    background: bool,
-    data_dir: PathBuf,
-  }
+  struct RunningServer(Child);
   impl Drop for RunningServer {
     fn drop(&mut self) {
-      if let Some(child) = &mut self.child {
-        let _ = child.kill();
-        let _ = child.wait();
-      }
-      if self.background {
-        let _ = command(&self.data_dir).args(["server", "stop"]).status();
-      }
+      let _ = self.0.kill();
+      let _ = self.0.wait();
     }
   }
 
-  for background in [false, true] {
+  for custom_config in [false, true] {
     let directory = tempfile::TempDir::new().unwrap();
-    let data_dir = directory.path().join("data");
-    let config_path = if background {
+    let data_dir: PathBuf = directory.path().join("data");
+    let config_path = if custom_config {
       directory.path().join("custom/server.toml")
     } else {
       data_dir.join("server.toml")
-    };
-    let mut running = RunningServer {
-      child: None,
-      background,
-      data_dir: data_dir.clone(),
     };
     assert!(
       command(&data_dir)
@@ -153,36 +168,24 @@ fn foreground_and_background_start_create_references_in_the_selected_locations()
         .success()
     );
     std::fs::remove_file(&config_path).unwrap();
-    std::fs::remove_file(data_dir.join("config.toml")).unwrap();
+    std::fs::remove_file(data_dir.join("dopbase.toml")).unwrap();
     let mut launch = command(&data_dir);
     launch.args(["server", "start", "--port", "0"]);
-    if background {
-      launch.arg("--background");
+    if custom_config {
       launch.arg("--config").arg(&config_path);
+    }
+    let mut running = RunningServer(launch.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !data_dir.join("dopbase.toml").exists() || !config_path.exists() {
       assert!(
-        launch.status().unwrap().success(),
-        "background startup failed"
+        running.0.try_wait().unwrap().is_none(),
+        "the server exited before creating references"
       );
-    } else {
-      running.child = Some(launch.spawn().unwrap());
-      let deadline = Instant::now() + Duration::from_secs(10);
-      while !data_dir.join("config.toml").exists() {
-        assert!(
-          running
-            .child
-            .as_mut()
-            .unwrap()
-            .try_wait()
-            .unwrap()
-            .is_none(),
-          "foreground server exited before creating references"
-        );
-        assert!(
-          Instant::now() < deadline,
-          "startup did not create references"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-      }
+      assert!(
+        Instant::now() < deadline,
+        "startup did not create references"
+      );
+      std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
       std::fs::read_to_string(&config_path)
@@ -190,15 +193,83 @@ fn foreground_and_background_start_create_references_in_the_selected_locations()
         .starts_with("# Dopbase server configuration\n")
     );
     assert!(
-      std::fs::read_to_string(data_dir.join("config.toml"))
+      std::fs::read_to_string(data_dir.join("dopbase.toml"))
         .unwrap()
         .starts_with("# Dopbase client configuration\n")
     );
-    if background {
+    if custom_config {
       assert!(!data_dir.join("server.toml").exists());
     }
     drop(running);
   }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_stops_with_an_error_when_its_data_folder_is_deleted() {
+  use std::{
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+  };
+  let directory = tempfile::TempDir::new().unwrap();
+  let data_dir = directory.path().join("data");
+  let command = || {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dopbase"));
+    for name in app::constants::config::executable_environment_names() {
+      command.env_remove(name);
+    }
+    command.arg("--data-dir").arg(&data_dir);
+    command
+  };
+  assert!(
+    command()
+      .args(["server", "setup", "--email", "root@dopbase.com"])
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status()
+      .unwrap()
+      .success()
+  );
+  let port = std::net::TcpListener::bind("127.0.0.1:0")
+    .unwrap()
+    .local_addr()
+    .unwrap()
+    .port();
+  let mut server = command()
+    .args(["server", "start", "--port", &port.to_string()])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  let status_url = format!(
+    "http://127.0.0.1:{port}{}",
+    app::constants::api::bootstrap::STATUS
+  );
+  let client = reqwest::Client::new();
+  let deadline = Instant::now() + Duration::from_secs(10);
+  while client.get(&status_url).send().await.is_err() {
+    assert!(Instant::now() < deadline, "the server did not start");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+
+  std::fs::remove_dir_all(&data_dir).unwrap();
+  let _ = client.get(&status_url).send().await;
+
+  let deadline = Instant::now() + Duration::from_secs(10);
+  let exit = loop {
+    if let Some(exit) = server.try_wait().unwrap() {
+      break exit;
+    }
+    if Instant::now() > deadline {
+      server.kill().unwrap();
+      panic!("the server kept running after its data folder was deleted");
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  };
+  let mut stderr = String::new();
+  std::io::Read::read_to_string(&mut server.stderr.take().unwrap(), &mut stderr).unwrap();
+  assert_eq!(exit.code(), Some(1), "{stderr}");
+  assert!(stderr.contains("was deleted or replaced"), "{stderr}");
 }
 
 #[test]

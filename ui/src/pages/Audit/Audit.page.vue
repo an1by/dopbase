@@ -9,6 +9,7 @@ import {
   DbButton,
   DbCopyButton,
   DbEmptyState,
+  DbExpand,
   DbFilterMenu,
   DbSheet,
   DbSkeleton,
@@ -86,13 +87,15 @@ const chainTone = {
         </template>
       </PageHeader>
 
-      <DbAlert
-        v-if="chainSummary"
-        :tone="chainSummary.tone === 'ok' ? 'success' : 'error'"
-        data-testid="chain-summary">
-        {{ chainSummary.text }}
-      </DbAlert>
-      <DbAlert v-else-if="verifyError">{{ verifyError }}</DbAlert>
+      <DbExpand gap="1.25rem">
+        <DbAlert
+          v-if="chainSummary"
+          :tone="chainSummary.tone === 'ok' ? 'success' : 'error'"
+          data-testid="chain-summary">
+          {{ chainSummary.text }}
+        </DbAlert>
+        <DbAlert v-else-if="verifyError">{{ verifyError }}</DbAlert>
+      </DbExpand>
 
       <div
         class="flex flex-wrap items-center gap-2"

@@ -137,6 +137,15 @@ export function useUserController() {
   const loadError = computed(
     () => accountFailure.value ?? accessFailure.value ?? reloadError.value,
   );
+  function noteReload(): void {
+    reloadError.value = accountAccess.error.value
+      ? "Could not reload their access."
+      : null;
+  }
+  // The page stays mounted when the address moves to another account.
+  watch(userId, () => {
+    reloadError.value = null;
+  });
 
   /** Known as soon as the account loads. */
   const rootAccount = computed(() => accountData.value?.role === "root");
@@ -199,6 +208,7 @@ export function useUserController() {
       roleList.refresh(),
       methods.refresh(),
     ]);
+    noteReload();
   }
 
   const role = computed(() =>
@@ -283,13 +293,11 @@ export function useUserController() {
    */
   async function reloadAccess(): Promise<void> {
     await invalidate.accessChanged();
-    reloadError.value = accountAccess.error.value
-      ? "Could not reload their access."
-      : null;
+    noteReload();
   }
 
   // Groups
-  const groupsError = ref<string | null>(null);
+  const groupChangeError = ref<string | null>(null);
   const canManageGroups = computed(
     () => auth.can("groups.manage") && !isRoot.value,
   );
@@ -299,6 +307,10 @@ export function useUserController() {
       groupsQuery,
     ),
   );
+  const groupListFailure = loadFailure(groupList, "Could not load groups.");
+  const groupsError = computed(
+    () => groupChangeError.value ?? groupListFailure.value,
+  );
   const allGroups = computed<GroupSummary[]>(() => groupList.data.value ?? []);
   const joinable = computed(() =>
     allGroups.value.filter(
@@ -307,7 +319,7 @@ export function useUserController() {
   );
 
   async function joinGroup(groupId: string): Promise<void> {
-    groupsError.value = null;
+    groupChangeError.value = null;
     try {
       await runWithReauth(async () => {
         await addGroupMember(groupId, userId.value);
@@ -315,7 +327,7 @@ export function useUserController() {
       await invalidate.groupsChanged();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
-      groupsError.value = errorMessage(
+      groupChangeError.value = errorMessage(
         cause,
         "Could not add them to that group.",
       );
@@ -323,7 +335,7 @@ export function useUserController() {
   }
 
   async function leaveGroup(groupId: string): Promise<void> {
-    groupsError.value = null;
+    groupChangeError.value = null;
     try {
       await runWithReauth(async () => {
         await removeGroupMember(groupId, userId.value);
@@ -331,7 +343,7 @@ export function useUserController() {
       await invalidate.groupsChanged();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
-      groupsError.value = errorMessage(
+      groupChangeError.value = errorMessage(
         cause,
         "Could not take them out of that group.",
       );

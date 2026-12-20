@@ -8,6 +8,7 @@ import {
   DbAlert,
   DbButton,
   DbCheckbox,
+  DbExpand,
   DbModal,
   DbSearchField,
 } from "~/components/ui";
@@ -50,32 +51,36 @@ async function save(): Promise<void> {
       </p>
       <template v-else>
         <DbSearchField v-model="filter" placeholder="Filter by email or name" />
-        <ul
-          class="max-h-80 divide-y divide-line-soft overflow-y-auto rounded-card border border-line">
-          <li
-            v-for="person in visible"
-            :key="person.id"
-            class="flex h-11 items-center gap-3 px-3">
-            <DbCheckbox
-              :model-value="selected.has(person.id)"
-              :label="person.label"
-              @update:model-value="dialog.toggle(person.id, $event)" />
-            <span class="ml-auto text-xs text-ink-muted">
-              {{ person.role }}
-            </span>
-          </li>
-          <li
-            v-if="visible.length === 0"
-            class="px-3 py-3 text-sm text-ink-muted">
-            Nobody matches that filter.
-          </li>
-        </ul>
+        <DbExpand>
+          <ul
+            class="max-h-80 divide-y divide-line-soft overflow-y-auto rounded-card border border-line">
+            <li
+              v-for="person in visible"
+              :key="person.id"
+              class="flex h-11 items-center gap-3 px-3">
+              <DbCheckbox
+                :model-value="selected.has(person.id)"
+                :label="person.label"
+                @update:model-value="dialog.toggle(person.id, $event)" />
+              <span class="ml-auto text-xs text-ink-muted">
+                {{ person.role }}
+              </span>
+            </li>
+            <li
+              v-if="visible.length === 0"
+              class="px-3 py-3 text-sm text-ink-muted">
+              Nobody matches that filter.
+            </li>
+          </ul>
+        </DbExpand>
         <p class="text-sm text-ink-muted">
           They get the group's access right away, but never more than their own
           role allows.
         </p>
       </template>
-      <DbAlert v-if="error">{{ error }}</DbAlert>
+      <DbExpand gap="0.75rem">
+        <DbAlert v-if="error">{{ error }}</DbAlert>
+      </DbExpand>
     </div>
     <template #footer>
       <DbButton variant="ghost" :disabled="saving" @click="emit('close')">

@@ -225,13 +225,14 @@ export function usePersonalTokenDialog(
     trimmed: string,
     lifetime: string,
   ): CreatePersonalTokenRequest {
+    const named = trimmed ? { name: trimmed } : {};
     if (auditOnly.value)
-      return { name: trimmed, scopeType: "audit", expiresIn: lifetime };
+      return { ...named, scopeType: "audit", expiresIn: lifetime };
     const place = scopeOptions.value.find(
       (option) => option.value === where.value,
     );
     return {
-      name: trimmed,
+      ...named,
       level: level.value,
       expiresIn: lifetime,
       ...(place && place.scopeType !== "all"
@@ -244,14 +245,9 @@ export function usePersonalTokenDialog(
     nameError.value = null;
     expiryError.value = null;
     error.value = null;
+    // Left empty, the server picks a random name.
     const trimmed = name.value.trim();
-    if (!trimmed) {
-      nameError.value = auditOnly.value
-        ? "Name it after what reads the log, like splunk-forwarder."
-        : "Name it after where it's used, like claude-laptop.";
-      return false;
-    }
-    if (!isValidSlug(trimmed)) {
+    if (trimmed && !isValidSlug(trimmed)) {
       nameError.value =
         "Use lowercase letters, numbers and single hyphens, starting with a letter.";
       return false;
@@ -281,7 +277,8 @@ export function usePersonalTokenDialog(
       if (cause instanceof DOMException && cause.name === "AbortError")
         return false;
       if (cause instanceof ApiError && cause.status === 409)
-        nameError.value = "You already have a token with that name.";
+        nameError.value =
+          "One of your live tokens already has this name. Revoke it or pick another name.";
       else error.value = errorMessage(cause, "Could not create the token.");
       return false;
     } finally {

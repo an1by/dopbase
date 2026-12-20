@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 
 use crate::{
   constants::{
-    config::{ENV_RBAC, ENV_RBAC_ROLES, ENV_SSO},
+    config::{ENV_RBAC, ENV_RBAC_ROLES, ENV_SECRET_EDITOR, ENV_SECRET_REFERENCES, ENV_SSO},
     errors::FEATURE_DISABLED,
   },
   http::HttpError,
@@ -30,10 +30,22 @@ pub enum Feature {
   /// Custom roles. Needs `rbac`.
   #[serde(rename = "rbac.roles")]
   RbacRoles,
+  /// `${KEY}` in a secret's value, filled in when values go to an app.
+  #[serde(rename = "secret_references")]
+  SecretReferences,
+  /// The **Editor** view of an environment's secrets in the web app.
+  #[serde(rename = "secret_editor")]
+  SecretEditor,
 }
 
 impl Feature {
-  pub const ALL: [Self; 3] = [Self::Sso, Self::Rbac, Self::RbacRoles];
+  pub const ALL: [Self; 5] = [
+    Self::Sso,
+    Self::Rbac,
+    Self::RbacRoles,
+    Self::SecretReferences,
+    Self::SecretEditor,
+  ];
 
   /// The environment variable that turns the feature on.
   pub fn setting(self) -> &'static str {
@@ -41,6 +53,8 @@ impl Feature {
       Self::Sso => ENV_SSO,
       Self::Rbac => ENV_RBAC,
       Self::RbacRoles => ENV_RBAC_ROLES,
+      Self::SecretReferences => ENV_SECRET_REFERENCES,
+      Self::SecretEditor => ENV_SECRET_EDITOR,
     }
   }
 
@@ -52,6 +66,11 @@ impl Feature {
       // RBAC is.
       Self::Rbac => &[Capability::GroupsManage, Capability::GrantsManage],
       Self::RbacRoles => &[Capability::RolesManage],
+      // Changes how values go out, not what anyone may do.
+      Self::SecretReferences => &[],
+      // Only shows or hides a view. The import and layout routes it uses
+      // also serve the CLI, so they stay open.
+      Self::SecretEditor => &[],
     }
   }
 }
@@ -66,6 +85,10 @@ pub struct Features {
   /// The most active people the instance holds, root and AI agents not
   /// counted. 0 means no limit. Counts only while `rbac` is on.
   pub max_users: u32,
+  /// `${KEY}` references in secret values.
+  pub secret_references: bool,
+  /// The `.env` editor view in the web app.
+  pub secret_editor: bool,
 }
 
 impl Features {
@@ -76,6 +99,8 @@ impl Features {
       rbac: true,
       rbac_roles: true,
       max_users: 0,
+      secret_references: true,
+      secret_editor: true,
     }
   }
 
@@ -87,6 +112,8 @@ impl Features {
       Feature::Sso => self.sso,
       Feature::Rbac => self.rbac,
       Feature::RbacRoles => self.rbac && self.rbac_roles,
+      Feature::SecretReferences => self.secret_references,
+      Feature::SecretEditor => self.secret_editor,
     }
   }
 
@@ -150,6 +177,12 @@ pub fn disabled(feature: Feature) -> HttpError {
       "Custom roles are off on this server. Set {}=true and {setting}=true to turn them on.",
       Feature::Rbac.setting()
     ),
+    Feature::SecretReferences => {
+      format!("Secret references are off on this server. Set {setting}=true to turn them on.")
+    }
+    Feature::SecretEditor => {
+      format!("The .env editor is off on this server. Set {setting}=true to turn it on.")
+    }
   };
   HttpError::forbidden(FEATURE_DISABLED, &message)
 }

@@ -67,7 +67,7 @@ test(
   {
     tag: "@projects",
     annotation: about(
-      "A project without environments offers development, staging and production; creating just development lands in it, ready for secrets.",
+      "A project without environments offers local, stag and prod; creating just local lands in it, ready for secrets.",
     ),
   },
   async ({ page }) => {
@@ -82,25 +82,23 @@ test(
         page.getByRole("heading", { name: `Set up ${project.name}` }),
       ).toBeVisible();
     });
-    await step("Keep only development ticked", async () => {
+    await step("Keep only local ticked", async () => {
       await setCheckbox(
-        page.getByRole("checkbox", { name: "Create staging" }),
+        page.getByRole("checkbox", { name: "Create stag" }),
         false,
       );
       await setCheckbox(
-        page.getByRole("checkbox", { name: "Create production" }),
+        page.getByRole("checkbox", { name: "Create prod" }),
         false,
       );
     });
     await step("Click Create 1 environment", async () => {
       await page.getByRole("button", { name: "Create 1 environment" }).click();
     });
-    await step("development opens, ready for its first secret", async () => {
-      await expect(page).toHaveURL(
-        `/projects/${project.name}/development/secrets`,
-      );
+    await step("local opens, ready for its first secret", async () => {
+      await expect(page).toHaveURL(`/projects/${project.name}/local/secrets`);
       await expect(
-        page.getByRole("button", { name: "Environment development." }),
+        page.getByRole("button", { name: "Environment local." }),
       ).toBeVisible();
     });
     await step("Projects lists it with one environment", async () => {

@@ -12,7 +12,7 @@ with their Google or Google Workspace account. It takes about ten minutes.
 [Single sign-on](./single-sign-on) explains how it works for every provider,
 including how accounts are matched and what **Require single sign-on** does.
 
-The examples use `https://dopbase.example.com`. Replace it with your server's
+The examples use `https://example.dopbase.dev`. Replace it with your server's
 public URL.
 
 ## How the pieces fit
@@ -60,7 +60,7 @@ Sign in as root and open **Single sign-on**. Under **1. Register Dopbase with
 your provider**, copy the redirect URI:
 
 ```text
-https://dopbase.example.com/api/v1/auth/sso/callback
+https://example.dopbase.dev/api/v1/auth/sso/callback
 ```
 
 If the page says single sign-on needs an HTTPS public URL, fix that first.
@@ -175,12 +175,13 @@ for the details.
 
 ### Confirming sensitive actions
 
-Revealing or exporting secrets, managing users, and creating personal tokens ask
-you to confirm it's you. An account linked to Google confirms in a small Google
-window. Google rejects `prompt=login`, so Dopbase sends only `max_age=0` and
-checks the sign-in time Google returns. If Google reuses your session without
-asking you to sign in again, the confirmation fails. Sign out of Google in that
-browser and try again.
+When `reauth_interval_minutes` is enabled, revealing or exporting secrets,
+managing users, and creating personal tokens ask you to confirm it's you. An
+account linked to Google confirms in a new browser tab. Google rejects
+`prompt=login`, so Dopbase sends only `max_age=0`. Google usually leaves out
+`auth_time`, and then a live Google session can confirm without asking for your
+password again. When Google does send an `auth_time` older than the request,
+the confirmation fails: sign out of Google in that browser and try again.
 
 ## Troubleshooting
 

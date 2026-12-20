@@ -6,9 +6,10 @@ use crate::cli::secret_format::SecretFormat;
 use crate::constants::help::ENVIRONMENT_ARG_HELP;
 
 #[derive(Args, Debug)]
+#[command(allow_missing_positional = true)]
 pub struct ImportArgs {
   #[arg(value_name = "ENVIRONMENT_REF", help = ENVIRONMENT_ARG_HELP)]
-  pub environment: String,
+  pub environment: Option<String>,
   /// Secret file to import, or - to read from stdin.
   pub path: PathBuf,
   /// Input format. Required for stdin; otherwise inferred from the filename.
@@ -17,7 +18,7 @@ pub struct ImportArgs {
   /// Preview what would change without applying it.
   #[arg(long)]
   pub dry_run: bool,
-  /// Overwrite existing keys and delete keys missing from the file.
+  /// Also delete keys the file leaves out, so the environment matches it.
   #[arg(long, conflicts_with = "dry_run")]
   pub replace: bool,
   /// Skip confirmation prompts (for automation).

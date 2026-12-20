@@ -52,7 +52,7 @@ pub async fn list(
     (status = 400, description = "Invalid backup name", body = crate::http::ErrorBody),
     (status = 401, description = "Authentication is required", body = crate::http::ErrorBody),
     (status = 403, description = "Only administrators may create backups", body = crate::http::ErrorBody),
-    (status = 409, description = "Backup with this name already exists", body = crate::http::ErrorBody),
+    (status = 409, description = "Backup with this name already exists, or the database is larger than a backup can hold", body = crate::http::ErrorBody),
   ),
 )]
 pub async fn create(
@@ -130,8 +130,7 @@ pub async fn download_master_key(
     &identity,
     crate::services::authx::Capability::InstanceBackup,
   )?;
-  require_recent_auth(&identity)?;
-  let key_bytes = state.crypto.master_key_bytes();
+  require_recent_auth(&state, &identity)?;
   // The master key is handed out only when the download is recorded.
   common::audit_standalone(
     state.db.pool(),
@@ -146,7 +145,13 @@ pub async fn download_master_key(
     serde_json::json!({}),
   )
   .await?;
-  let mut response = key_bytes.into_response();
+  // The one copy that leaves the wiped buffer: it becomes the body.
+  let mut response = state
+    .crypto
+    .master_key()
+    .as_bytes()
+    .to_vec()
+    .into_response();
   response.headers_mut().insert(
     header::CONTENT_TYPE,
     HeaderValue::from_static("application/octet-stream"),
@@ -183,9 +188,14 @@ pub async fn upload(
   mut multipart: Multipart,
 ) -> Result<HttpResponse<BackupItem>, HttpError> {
   require_mutation(&identity, &headers)?;
+  // Refuse before reading up to 250 MB from a caller who may not upload.
+  extractors::require_capability(
+    &identity,
+    crate::services::authx::Capability::InstanceBackup,
+  )?;
   let mut file_name = None;
   let mut file_bytes = None;
-  let mut master_key_bytes = None;
+  let mut master_key = None;
 
   while let Some(field) = multipart
     .next_field()
@@ -198,7 +208,7 @@ pub async fn upload(
         let data = field.bytes().await.map_err(|_| {
           HttpError::bad_request("MULTIPART_ERROR", "Failed to read uploaded file data.")
         })?;
-        file_bytes = Some(data.to_vec());
+        file_bytes = Some(Vec::from(data));
       }
       Some("key") | Some("master_key") => {
         let data = field.bytes().await.map_err(|_| {
@@ -207,7 +217,7 @@ pub async fn upload(
         if !data.is_empty() {
           let parsed = crate::services::crypto::parse_master_key(&data)
             .map_err(|e| HttpError::bad_request("INVALID_MASTER_KEY", &e.to_string()))?;
-          master_key_bytes = Some(parsed);
+          master_key = Some(parsed);
         }
       }
       _ => {}
@@ -222,7 +232,7 @@ pub async fn upload(
     )
   })?;
 
-  let item = service::upload(&state, &identity, &name, bytes, master_key_bytes.as_deref()).await?;
+  let item = service::upload(&state, &identity, &name, bytes, master_key.as_ref()).await?;
   Ok(HttpResponse::created(item, "BACKUP_UPLOADED"))
 }
 
@@ -255,7 +265,7 @@ pub async fn restore(
   let provided_key = body
     .and_then(|Json(b)| b.master_key)
     .filter(|k| !k.trim().is_empty());
-  let key_bytes = if let Some(k) = provided_key {
+  let master_key = if let Some(k) = provided_key {
     Some(
       crate::services::crypto::parse_master_key(k.as_bytes())
         .map_err(|e| HttpError::bad_request("INVALID_MASTER_KEY", &e.to_string()))?,
@@ -263,7 +273,7 @@ pub async fn restore(
   } else {
     None
   };
-  let upgrade = service::restore(&state, &identity, &key, key_bytes.as_deref()).await?;
+  let upgrade = service::restore(&state, &identity, &key, master_key.as_ref()).await?;
   let mut body = serde_json::json!({ "restored": true });
   if let Some(report) = upgrade {
     body["upgrade"] = serde_json::to_value(report).map_err(|_| HttpError::internal())?;

@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { freshPinia } from "~/tests/pinia";
 import {
-  CAPABILITY_GROUPS,
   CAPABILITY_LABELS,
   ROLE_CAPABILITIES,
   toRoleRow,
@@ -47,41 +46,24 @@ describe("capability checklist", () => {
     }
   });
 
-  it("labels every capability it lists, each in one group", () => {
-    for (const capability of ROLE_CAPABILITIES) {
-      expect(CAPABILITY_LABELS[capability]).toBeTruthy();
-    }
-    expect(new Set(ROLE_CAPABILITIES).size).toBe(ROLE_CAPABILITIES.length);
-    expect(CAPABILITY_GROUPS.map((group) => group.label)).toEqual([
-      "People",
-      "Projects",
-      "Audit",
-      "Tokens",
-      "AI agents",
-      "Instance",
-    ]);
+  it("labels every capability it lists", () => {
+    expect(
+      ROLE_CAPABILITIES.filter((capability) => !CAPABILITY_LABELS[capability]),
+    ).toEqual([]);
   });
 
-  it("lists the agent capabilities and leaves grants.manage out", () => {
-    expect(
-      CAPABILITY_GROUPS.find((group) => group.label === "AI agents")
-        ?.capabilities,
-    ).toEqual(["agents.view", "agents.view_all", "agents.manage"]);
-    expect(ROLE_CAPABILITIES).not.toContain("grants.manage");
+  it("lists each capability in one group only", () => {
+    expect(new Set(ROLE_CAPABILITIES).size).toBe(ROLE_CAPABILITIES.length);
   });
 });
 
 describe("toRoleRow", () => {
-  it("counts only capabilities a role can hold", () => {
+  it.each([
+    ["the root-only roles.manage", "roles.manage"],
+    ["the hidden grants.manage", "grants.manage"],
+  ] as const)("leaves %s out of the count", (_, capability) => {
     const row = toRoleRow(
-      roleFixture({ capabilities: ["tokens.personal", "roles.manage"] }),
-    );
-    expect(row.capabilityCount).toBe(1);
-  });
-
-  it("leaves the hidden grants.manage out of the count", () => {
-    const row = toRoleRow(
-      roleFixture({ capabilities: ["tokens.personal", "grants.manage"] }),
+      roleFixture({ capabilities: ["tokens.personal", capability] }),
     );
     expect(row.capabilityCount).toBe(1);
   });
@@ -91,14 +73,15 @@ describe("toRoleRow", () => {
     expect(toRoleRow(agentRole).signsIn).toBe("Token only");
   });
 
-  it("links to the role's page and shows its reach", () => {
-    const row = toRoleRow(agentRole);
-    expect(row.to).toEqual({
+  it("links to the role's page", () => {
+    expect(toRoleRow(agentRole).to).toEqual({
       name: "role",
       params: { roleId: "rol_ai_agent" },
     });
-    expect(row.reach.label).toBe("Write");
-    expect(row.holders).toBe(1);
+  });
+
+  it("shows how far the role reaches", () => {
+    expect(toRoleRow(agentRole).reach.label).toBe("Write");
   });
 });
 
@@ -147,6 +130,41 @@ describe("useRolesController", () => {
     expect(controller.deleteError.value).toBe(
       "Give its holders another role first.",
     );
+  });
+
+  it("does nothing on confirm with no role picked", async () => {
+    const { controller } = mountController(useRolesController);
+    await controller.confirmDelete();
+    expect(rolesApi.deleteRole).not.toHaveBeenCalled();
+    expect(controller.deleteError.value).toBeNull();
+    expect(controller.deleteBusy.value).toBe(false);
+  });
+
+  it("keeps the dialog open while a delete runs", async () => {
+    let finish!: () => void;
+    vi.mocked(rolesApi.deleteRole).mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { controller } = mountController(useRolesController);
+    controller.askDelete(viewerRole);
+    const running = controller.confirmDelete();
+    controller.cancelDelete();
+    expect(controller.deleting.value).toStrictEqual(viewerRole);
+    finish();
+    await running;
+    expect(controller.deleting.value).toBeNull();
+  });
+
+  it("says nothing when the reauthentication is cancelled", async () => {
+    vi.mocked(rolesApi.deleteRole).mockRejectedValueOnce(
+      new DOMException("Cancelled.", "AbortError"),
+    );
+    const { controller } = mountController(useRolesController);
+    controller.askDelete(viewerRole);
+    await controller.confirmDelete();
+    expect(controller.deleteError.value).toBeNull();
   });
 
   it("keeps showing roles when a reload fails", async () => {

@@ -62,9 +62,6 @@ export function useAgentController() {
   const { runWithReauth } = useReauthentication();
 
   const agentId = computed(() => String(route.params.agentId ?? ""));
-  const activeTab = computed<AgentTab>(
-    () => TAB_FOR_ROUTE[String(route.name)] ?? "access",
-  );
 
   const cache = useQueryCache();
   const invalidate = useInvalidate();
@@ -177,6 +174,30 @@ export function useAgentController() {
     () =>
       auth.can("agents.manage") &&
       transferCandidates(people.value, roles.value, agent.value).length > 0,
+  );
+
+  /**
+   * An owner may manage their own agent, so whether the Danger zone exists is
+   * only known once the agent loads; until then the asked tab stands.
+   */
+  const activeTab = computed<AgentTab>(() => {
+    const asked = TAB_FOR_ROUTE[String(route.name)] ?? "access";
+    return asked === "danger" && agent.value && !canManage.value
+      ? "access"
+      : asked;
+  });
+
+  // Keep the address on the tab that shows.
+  watch(
+    () => [route.name, activeTab.value] as const,
+    ([name, tab]) => {
+      if (name && TAB_FOR_ROUTE[String(name)] && TAB_ROUTES[tab] !== name)
+        void router.replace({
+          name: TAB_ROUTES[tab],
+          params: { agentId: agentId.value },
+        });
+    },
+    { immediate: true },
   );
 
   const subtitle = computed(() => {
@@ -292,16 +313,35 @@ export function useAgentController() {
     await reloadTokens();
   }
 
-  async function revokeToken(token: PersonalToken): Promise<void> {
-    tokensError.value = null;
+  const revoking = ref<PersonalToken | null>(null);
+  const revokeBusy = ref(false);
+  const revokeError = ref<string | null>(null);
+
+  function askRevoke(token: PersonalToken): void {
+    revokeError.value = null;
+    revoking.value = token;
+  }
+
+  function cancelRevoke(): void {
+    if (!revokeBusy.value) revoking.value = null;
+  }
+
+  async function confirmRevoke(): Promise<void> {
+    const token = revoking.value;
+    if (!token) return;
+    revokeBusy.value = true;
+    revokeError.value = null;
     try {
       await runWithReauth(async () => {
         await revokeAgentToken(agentId.value, token.id);
       });
+      revoking.value = null;
       await reloadTokens();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
-      tokensError.value = errorMessage(cause, "Could not revoke that token.");
+      revokeError.value = errorMessage(cause, "Could not revoke the token.");
+    } finally {
+      revokeBusy.value = false;
     }
   }
 
@@ -357,7 +397,12 @@ export function useAgentController() {
     tokenOpen,
     createdToken,
     tokenCreated,
-    revokeToken,
+    revoking,
+    revokeBusy,
+    revokeError,
+    askRevoke,
+    cancelRevoke,
+    confirmRevoke,
     transferOpen,
     transferred,
     actions,

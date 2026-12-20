@@ -74,18 +74,47 @@ describe("useImportSecretsDialogController", () => {
     expect(useImportStore().pending).toBeNull();
   });
 
-  it("keeps the dialog open when the file contains no valid entries", async () => {
+  it("drops the staged file when a navigation guard throws", async () => {
+    push.mockRejectedValueOnce(new Error("guard"));
     const controller = useImportSecretsDialogController(
       ref("env_1"),
       ref("production"),
       ref(true),
     );
-    const file = new File(["not an assignment"], "broken.env");
+
+    await expect(
+      controller.processFile(new File(["A=1"], "a.env")),
+    ).resolves.toBe(false);
+    expect(useImportStore().pending).toBeNull();
+  });
+
+  it.each([
+    {
+      kind: "text with no KEY=value line",
+      file: new File(
+        ["-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"],
+        "server.pem",
+      ),
+    },
+    {
+      kind: "binary file",
+      file: new File(
+        [new Uint8Array([0xfe, 0xed, 0xfe, 0xed, 0x00, 0x02])],
+        "release.jks",
+      ),
+    },
+  ])("refuses a $kind and points to Add secret", async ({ file }) => {
+    const controller = useImportSecretsDialogController(
+      ref("env_1"),
+      ref("production"),
+      ref(true),
+    );
 
     await expect(controller.processFile(file)).resolves.toBe(false);
-    expect(controller.parseErrors.value).toEqual([
-      "Line 1: expected KEY=value.",
-    ]);
+    expect(controller.fileError.value).toBe(
+      `${file.name} isn't a .env file. To store it as a secret, use Add secret.`,
+    );
+    expect(useImportStore().pending).toBeNull();
     expect(push).not.toHaveBeenCalled();
   });
 });

@@ -10,6 +10,7 @@ import {
   DbButton,
   DbConfirmDialog,
   DbCopyButton,
+  DbExpand,
   DbLevelBadge,
   DbMenu,
   DbMenuItem,
@@ -252,9 +253,11 @@ const card = "rounded-card border border-line bg-panel p-4 sm:p-5";
                 See all in Audit log ›
               </RouterLink>
             </div>
-            <DbAlert v-if="activityError" class="mt-2">
-              {{ activityError }}
-            </DbAlert>
+            <DbExpand>
+              <DbAlert v-if="activityError" class="mt-2">
+                {{ activityError }}
+              </DbAlert>
+            </DbExpand>
             <DbSkeleton
               v-if="activity === null"
               class="mt-2 h-24 w-full rounded-control" />
@@ -438,7 +441,9 @@ const card = "rounded-card border border-line bg-panel p-4 sm:p-5";
               </DbMenuItem>
             </DbMenu>
           </div>
-          <DbAlert v-if="groupsError">{{ groupsError }}</DbAlert>
+          <DbExpand gap="1rem">
+            <DbAlert v-if="groupsError">{{ groupsError }}</DbAlert>
+          </DbExpand>
           <div
             v-if="!access?.groups.length"
             class="rounded-card border border-dashed border-line px-6 py-10 text-center text-sm text-ink-muted">
@@ -479,7 +484,9 @@ const card = "rounded-card border border-line bg-panel p-4 sm:p-5";
             their own machine. They never reach more than {{ user.email }}
             does.
           </p>
-          <DbAlert v-if="tokensError">{{ tokensError }}</DbAlert>
+          <DbExpand gap="1rem">
+            <DbAlert v-if="tokensError">{{ tokensError }}</DbAlert>
+          </DbExpand>
           <DbSkeleton v-if="tokens === null" class="h-32 w-full rounded-card" />
           <div
             v-else-if="tokenRows.length === 0"

@@ -1,8 +1,11 @@
 /* eslint-disable vue/one-component-per-file */
 import { createApp, defineComponent, h, nextTick } from "vue";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as projectsApi from "~/services/projects.api";
+import * as environmentsApi from "~/services/environments.api";
+import { installQueryLayer } from "~/tests/pinia";
 
-const { controller } = await vi.hoisted(async () => {
+const { controller, payments, prod } = await vi.hoisted(async () => {
   const { ref } = await import("vue");
   const payments = {
     id: "prj_1",
@@ -20,6 +23,8 @@ const { controller } = await vi.hoisted(async () => {
     updatedAt: "",
   };
   return {
+    payments,
+    prod,
     controller: {
       projects: ref<unknown[] | null>([payments]),
       loadError: ref<string | null>(null),
@@ -71,9 +76,20 @@ const { controller } = await vi.hoisted(async () => {
   };
 });
 
-vi.mock("./Projects.controller", () => ({
-  useProjectsController: () => controller,
+const { real } = vi.hoisted(() => ({ real: { on: false } }));
+vi.mock("./Projects.controller", async (original) => {
+  const actual = await original<typeof import("./Projects.controller")>();
+  return {
+    useProjectsController: () =>
+      real.on ? actual.useProjectsController() : controller,
+  };
+});
+vi.mock("vue-router", () => ({
+  useRouter: () => ({ push: vi.fn() }),
 }));
+vi.mock("~/services/projects.api");
+vi.mock("~/services/environments.api");
+vi.mock("~/services/auth.api");
 
 vi.mock("~/layouts", async () => {
   const { defineComponent: define, h: render } = await import("vue");
@@ -96,6 +112,7 @@ function mountPage(): HTMLElement {
   const host = document.createElement("div");
   document.body.append(host);
   app = createApp({ render: () => h(ProjectsPage) });
+  installQueryLayer(app);
   app.component(
     "RouterLink",
     defineComponent({
@@ -126,23 +143,43 @@ afterEach(() => {
   controller.signInMethods.value = null;
   controller.filter.value = "";
   controller.nameDialog.value = null;
+  controller.loadError.value = null;
+  (controller.deleting as unknown as { value: unknown }).value = null;
+  real.on = false;
   vi.clearAllMocks();
 });
 
 describe("Projects page", () => {
-  it("shows projects as a tree with each environment's access", () => {
+  it("counts each project's environments", () => {
     const host = mountPage();
 
-    const tree = host.querySelector('[data-testid="project-tree"]');
-    expect(tree?.textContent).toContain("payments");
-    expect(tree?.textContent).toContain("8 environments");
-    expect(tree?.textContent).toContain("prod");
-    expect(tree?.textContent).toContain("protected");
-    expect(tree?.textContent).toContain("Names only");
-    expect(tree?.textContent).toContain("Show all 8 environments");
-    expect(tree?.textContent).toContain("Environment ID");
     expect(
-      tree?.querySelector('[data-testid="environment-id"]')?.textContent,
+      host.querySelector('button[aria-expanded="true"]')?.textContent,
+    ).toContain("8 environments");
+  });
+
+  it("marks a protected environment", () => {
+    const host = mountPage();
+
+    expect(
+      host.querySelector('a[aria-label="Open secrets in payments / prod"]')
+        ?.textContent,
+    ).toContain("protected");
+  });
+
+  it("offers every environment of a project that shows only some", () => {
+    mountPage();
+
+    expect(button("Show all 8 environments")).toBeDefined();
+  });
+
+  it("shows each environment's ID", () => {
+    const host = mountPage();
+
+    expect(
+      host.querySelector(
+        '[data-testid="project-tree"] [data-testid="environment-id"]',
+      )?.textContent,
     ).toContain("env_1");
   });
 
@@ -176,16 +213,22 @@ describe("Projects page", () => {
     );
   });
 
-  it("toggles a project and shows all of its environments", () => {
+  it("opens and closes a project from its row", () => {
     mountPage();
 
     // The project row's toggle is the button that reports aria-expanded.
     Array.from(document.querySelectorAll("button[aria-expanded]"))
       .find((candidate) => candidate.textContent?.includes("payments"))
       ?.dispatchEvent(new MouseEvent("click"));
-    button("Show all 8 environments")?.click();
 
     expect(controller.toggleProject).toHaveBeenCalledWith("prj_1");
+  });
+
+  it("shows all of a project's environments from Show all", () => {
+    mountPage();
+
+    button("Show all 8 environments")?.click();
+
     expect(controller.showAllEnvironments).toHaveBeenCalledWith("prj_1");
   });
 
@@ -218,22 +261,30 @@ describe("Projects page", () => {
     expect(button("New project")).toBeDefined();
   });
 
-  it("carries on the setup steps for root, with the first project left", async () => {
+  it("carries on the setup steps for root, signed in with their account", () => {
     controller.projects.value = [];
     controller.rows.value = [];
     controller.showSetupChecklist.value = true;
     const host = mountPage();
 
-    const checklist = host.querySelector('[data-testid="setup-checklist"]');
-    expect(checklist?.textContent).toContain("3 of 4 done");
-    expect(checklist?.textContent).toContain("root@dopbase.com");
-    expect(checklist?.textContent).toContain("Add single sign-on");
     expect(
-      checklist?.querySelector('[aria-current="step"]')?.textContent,
-    ).toContain("Create your first project");
+      host.querySelector('[data-testid="setup-checklist"]')?.textContent,
+    ).toContain("root@dopbase.com");
+  });
 
-    button("New project")?.click();
+  it("starts the first project from the setup steps", async () => {
+    controller.projects.value = [];
+    controller.rows.value = [];
+    controller.showSetupChecklist.value = true;
+    const host = mountPage();
+
+    host
+      .querySelector<HTMLButtonElement>(
+        '[data-testid="setup-checklist"] [data-testid="new-project"]',
+      )!
+      .click();
     await nextTick();
+
     expect(controller.nameDialog.value).toEqual({ kind: "new-project" });
   });
 
@@ -263,5 +314,186 @@ describe("Projects page", () => {
     expect(host.textContent).toContain("No projects shared with you");
     expect(host.textContent).not.toContain("dopbase project create");
     expect(button("New project")).toBeUndefined();
+  });
+});
+
+async function choose(menuLabel: string, item: string): Promise<void> {
+  document
+    .querySelector<HTMLButtonElement>(`button[aria-label="${menuLabel}"]`)!
+    .click();
+  await nextTick();
+  Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+    .find((candidate) => candidate.textContent?.trim() === item)!
+    .click();
+  await nextTick();
+}
+
+describe("Projects page menus and dialogs", () => {
+  it.each([
+    ["New environment", { kind: "new-environment", project: payments }],
+    ["Rename", { kind: "rename-project", project: payments }],
+  ])("opens %s from a project's menu", async (item, dialog) => {
+    mountPage();
+
+    await choose("Actions for payments", item);
+
+    expect(controller.nameDialog.value).toEqual(dialog);
+  });
+
+  it("opens a project's access from its menu", async () => {
+    mountPage();
+
+    await choose("Actions for payments", "Access");
+
+    expect(controller.openProjectAccess).toHaveBeenCalledWith(payments);
+  });
+
+  it("starts deleting a project from its menu", async () => {
+    mountPage();
+
+    await choose("Actions for payments", "Delete project");
+
+    expect(controller.startDelete).toHaveBeenCalledWith({
+      kind: "project",
+      project: payments,
+    });
+  });
+
+  it("opens an environment from its menu", async () => {
+    mountPage();
+
+    await choose("Actions for payments / prod", "Open secrets");
+
+    expect(controller.openEnvironment).toHaveBeenCalledWith(prod);
+  });
+
+  it("renames an environment from its menu", async () => {
+    mountPage();
+
+    await choose("Actions for payments / prod", "Rename");
+
+    expect(controller.nameDialog.value).toEqual({
+      kind: "rename-environment",
+      environment: prod,
+    });
+  });
+
+  it("starts deleting an environment from its menu", async () => {
+    mountPage();
+
+    await choose("Actions for payments / prod", "Delete environment");
+
+    expect(controller.startDelete).toHaveBeenCalledWith({
+      kind: "environment",
+      environment: prod,
+    });
+  });
+
+  it("closes the name dialog from Cancel", async () => {
+    controller.nameDialog.value = { kind: "new-project" };
+    mountPage();
+    await nextTick();
+
+    button("Cancel")?.click();
+    await nextTick();
+
+    expect(controller.nameDialog.value).toBeNull();
+  });
+
+  it.each([
+    [
+      "an environment",
+      { kind: "environment", environment: { id: "env_1", name: "prod" } },
+      /'prod' permanently removes its secrets/,
+    ],
+    [
+      "a project",
+      { kind: "project", project: { id: "prj_1", name: "payments" } },
+      /'payments' permanently removes it with all environments/,
+    ],
+  ])("words the delete dialog for %s", async (_, target, wording) => {
+    (controller.deleting as unknown as { value: unknown }).value = target;
+    mountPage();
+    await nextTick();
+
+    expect(document.body.textContent).toMatch(wording);
+  });
+
+  it("cancels a delete from Cancel", async () => {
+    (controller.deleting as unknown as { value: unknown }).value = {
+      kind: "environment",
+      environment: { id: "env_1", name: "prod" },
+    };
+    mountPage();
+    await nextTick();
+
+    button("Cancel")?.click();
+
+    expect(controller.cancelDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a skeleton while the projects load", () => {
+    controller.projects.value = null;
+    const host = mountPage();
+
+    expect(
+      host.querySelector('[data-testid="projects-skeleton"]'),
+    ).not.toBeNull();
+  });
+
+  it("loads again from Try again after a failure", () => {
+    controller.projects.value = null;
+    controller.loadError.value = "Could not load projects.";
+    const host = mountPage();
+
+    button("Try again")?.click();
+
+    expect(controller.load).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-testid="projects-skeleton"]')).toBeNull();
+  });
+
+  const searchRow = {
+    project: { id: "prj_2", name: "search", createdAt: "", updatedAt: "" },
+    environmentCount: 1,
+    expanded: false,
+    environments: [],
+    hiddenCount: 0,
+    canManage: false,
+  };
+
+  it("counts a single environment in the singular", () => {
+    controller.rows.value = [searchRow];
+    mountPage();
+
+    const toggle = Array.from(
+      document.querySelectorAll("button[aria-expanded]"),
+    ).find((candidate) => candidate.textContent?.includes("search"));
+    expect(toggle?.textContent).toMatch(/1 environment(?!s)/);
+  });
+
+  it("hides the menu of a project you can't manage", () => {
+    controller.rows.value = [searchRow];
+    const host = mountPage();
+
+    expect(
+      host.querySelector('button[aria-label="Actions for search"]'),
+    ).toBeNull();
+  });
+});
+
+describe("Projects page with its controller", () => {
+  it("shows each environment's access level", async () => {
+    real.on = true;
+    vi.mocked(projectsApi.listProjects).mockResolvedValue([payments]);
+    vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([
+      { ...prod, level: "metadata" },
+    ]);
+    const host = mountPage();
+
+    await vi.waitFor(() =>
+      expect(
+        host.querySelector('[data-testid="project-tree"]')?.textContent,
+      ).toContain("Names only"),
+    );
   });
 });

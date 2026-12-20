@@ -32,7 +32,7 @@ fn not_found() -> HttpError {
 }
 
 fn map_unique(error: sqlx::Error) -> HttpError {
-  if error.to_string().contains("UNIQUE") {
+  if crate::services::db::is_unique_violation(&error) {
     HttpError::conflict(
       "GROUP_ALREADY_EXISTS",
       "A group with this name already exists.",
@@ -166,7 +166,7 @@ fn require_change(
   headers: &HeaderMap,
 ) -> Result<(String, String), HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   state.config.features.require(Feature::Rbac)?;
   let (id, email) = require_capability_browser(identity, Capability::GroupsManage)?;
   Ok((id.to_owned(), email.to_owned()))

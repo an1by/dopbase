@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useSsoLinkCardController } from "./SsoLinkCard.controller";
-import { DbAlert, DbButton } from "~/components/ui";
+import { DbAlert, DbButton, DbExpand } from "~/components/ui";
 import { formatDate } from "~/utils/format";
 
 const {
@@ -56,7 +56,11 @@ const {
         Link {{ identity.providerName }}
       </DbButton>
     </div>
-    <DbAlert v-if="notice" tone="success">{{ notice }}</DbAlert>
-    <DbAlert v-if="error">{{ error }}</DbAlert>
+    <DbExpand gap="0.75rem">
+      <DbAlert v-if="notice" tone="success">{{ notice }}</DbAlert>
+    </DbExpand>
+    <DbExpand gap="0.75rem">
+      <DbAlert v-if="error">{{ error }}</DbAlert>
+    </DbExpand>
   </section>
 </template>

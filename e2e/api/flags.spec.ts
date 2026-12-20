@@ -10,6 +10,7 @@ import {
   expectOk,
   freshSession,
   QUIET,
+  runnerToken,
   withSeedServer,
 } from "./support.ts";
 
@@ -267,5 +268,53 @@ test(
         "FEATURE_DISABLED",
       );
     });
+  },
+);
+
+test(
+  "secret references stay off unless the server turns them on",
+  {
+    tag: "@secrets",
+    annotation: about(
+      "Without DOPBASE_SECRET_REFERENCES, a value with ${KEY} goes to apps exactly as written, and asking the export or a reveal to resolve changes nothing.",
+    ),
+  },
+  async () => {
+    const env = await app.make.environment();
+    await app.make.secret(env, "DB_USER");
+    expectOk(
+      await app.api.put(`/environments/${env.id}/secrets/DB_URL`, {
+        value: "pgsql://${DB_USER}@db",
+      }),
+    );
+    const runner = await runnerToken(app, env);
+    const api = await app.apiWithToken(runner.token);
+    await step("GET /runtime/secrets delivers DB_URL as written", async () => {
+      const data = expectOk(await api.get("/runtime/secrets"));
+      const url = data.entries.find(
+        (entry: { key: string }) => entry.key === "DB_URL",
+      );
+      expect(url.value).toBe("pgsql://${DB_USER}@db");
+    });
+    await step("POST /secrets/export?references=resolve does too", async () => {
+      const data = expectOk(
+        await api.post(
+          `/environments/${env.id}/secrets/export?references=resolve`,
+        ),
+      );
+      const url = data.entries.find(
+        (entry: { key: string }) => entry.key === "DB_URL",
+      );
+      expect(url.value).toBe("pgsql://${DB_USER}@db");
+    });
+    await step("Reveal ?references=resolve does too", async () => {
+      const data = expectOk(
+        await app.api.post(
+          `/environments/${env.id}/secrets/DB_URL/reveal?references=resolve`,
+        ),
+      );
+      expect(data.value).toBe("pgsql://${DB_USER}@db");
+    });
+    await api.dispose();
   },
 );

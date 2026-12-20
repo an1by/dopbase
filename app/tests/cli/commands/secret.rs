@@ -461,3 +461,646 @@ async fn reveal_asks_for_browser_confirmation_when_the_account_has_no_password()
   assert!(terminal.finish().success(), "{}", terminal.transcript);
   assert!(terminal.transcript.contains("browser-confirmed-marker"));
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn file_secrets_round_trip_through_set_and_get() {
+  use super::support::{PASSWORD, terminal::Terminal};
+  use std::{fs, os::unix::fs::PermissionsExt};
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  let directory = fixture.directory.path();
+  // Windows line endings and the final newline have to survive.
+  let pem = "-----BEGIN CERTIFICATE-----\r\nMIIBroundtrip\r\n-----END CERTIFICATE-----\n";
+  let keystore: Vec<u8> = (0..=255).collect();
+  let pem_path = directory.join("server.pem");
+  let keystore_path = directory.join("release.jks");
+  fs::write(&pem_path, pem).unwrap();
+  fs::write(&keystore_path, &keystore).unwrap();
+
+  let text = String::from_utf8(
+    fixture
+      .run(&[
+        "secret",
+        "set",
+        &id,
+        "TLS_CERT",
+        "--file",
+        pem_path.to_str().unwrap(),
+      ])
+      .await
+      .stdout,
+  )
+  .unwrap();
+  assert!(text.contains("Saved TLS_CERT"), "{text}");
+  assert!(
+    text.contains(&format!("server.pem ({} B, stored as text)", pem.len())),
+    "{text}"
+  );
+  assert!(!text.contains("MIIBroundtrip"), "{text}");
+  let saved = fixture
+    .json(&[
+      "secret",
+      "set",
+      &id,
+      "KEYSTORE",
+      "--file",
+      keystore_path.to_str().unwrap(),
+    ])
+    .await;
+  assert_eq!(
+    saved["file"],
+    serde_json::json!({ "name": "release.jks", "encoding": "base64", "size": 256 })
+  );
+
+  // Listings name the file and never show what is in it.
+  let listed = String::from_utf8(fixture.run(&["secret", "list", &id]).await.stdout).unwrap();
+  assert!(listed.contains("FILE"), "{listed}");
+  assert!(listed.contains("release.jks (256 B, base64)"), "{listed}");
+  assert!(listed.contains("server.pem"), "{listed}");
+  let metadata = String::from_utf8(
+    fixture
+      .run(&["secret", "get", &id, "KEYSTORE"])
+      .await
+      .stdout,
+  )
+  .unwrap();
+  assert!(metadata.contains("File:"), "{metadata}");
+  assert!(
+    metadata.contains("release.jks (256 B, base64)"),
+    "{metadata}"
+  );
+
+  // --output writes the original bytes to a file only the user can read.
+  let reveal = |key: &'static str, path: std::path::PathBuf, force: bool| {
+    let mut command = fixture.command();
+    command
+      .args(["secret", "get", &id, key, "--reveal", "--output"])
+      .arg(&path);
+    if force {
+      command.arg("--force");
+    }
+    let mut terminal = Terminal::new(command);
+    terminal.reply("Password:", &format!("{PASSWORD}\n"));
+    let status = terminal.finish();
+    (status, terminal.transcript.clone())
+  };
+  let out_keystore = directory.join("out.jks");
+  let (status, transcript) = reveal("KEYSTORE", out_keystore.clone(), false);
+  assert!(status.success(), "{transcript}");
+  assert!(transcript.contains("(256 B)"), "{transcript}");
+  assert_eq!(fs::read(&out_keystore).unwrap(), keystore);
+  assert_eq!(
+    fs::metadata(&out_keystore).unwrap().permissions().mode() & 0o777,
+    0o600
+  );
+  let out_pem = directory.join("out.pem");
+  let (status, transcript) = reveal("TLS_CERT", out_pem.clone(), false);
+  assert!(status.success(), "{transcript}");
+  assert!(!transcript.contains("MIIBroundtrip"), "{transcript}");
+  assert_eq!(fs::read_to_string(&out_pem).unwrap(), pem);
+
+  // An existing file is kept unless --force is passed, and is refused
+  // before the password prompt.
+  fs::write(&out_pem, "mine").unwrap();
+  let mut command = fixture.command();
+  command
+    .args(["secret", "get", &id, "TLS_CERT", "--reveal", "--output"])
+    .arg(&out_pem);
+  let mut terminal = Terminal::new(command);
+  let status = terminal.finish();
+  let transcript = &terminal.transcript;
+  assert!(!status.success(), "{transcript}");
+  assert!(transcript.contains("Pass --force"), "{transcript}");
+  assert!(!transcript.contains("Password:"), "{transcript}");
+  assert_eq!(fs::read_to_string(&out_pem).unwrap(), "mine");
+  let (status, transcript) = reveal("TLS_CERT", out_pem.clone(), true);
+  assert!(status.success(), "{transcript}");
+  assert_eq!(fs::read_to_string(&out_pem).unwrap(), pem);
+
+  // Files that can't be stored are refused before anything is sent.
+  let empty = directory.join("empty.pem");
+  fs::write(&empty, "").unwrap();
+  let too_big = directory.join("cacerts.jks");
+  fs::write(&too_big, vec![0xff; 60 * 1024]).unwrap();
+  for (path, expected) in [
+    (&empty, "empty.pem is empty."),
+    (
+      &too_big,
+      "cacerts.jks is 60 KB. Binary files can be up to 48 KB because encoding makes them larger.",
+    ),
+  ] {
+    failure(
+      &fixture
+        .run(&[
+          "secret",
+          "set",
+          &id,
+          "REFUSED",
+          "--file",
+          path.to_str().unwrap(),
+        ])
+        .await,
+      expected,
+    );
+  }
+  // Standard input carries text, so a keystore piped in points at --file.
+  let mut command = fixture.command();
+  command.args(["secret", "set", &id, "REFUSED", "--stdin"]);
+  failure(&output(command, Some(&keystore)).await, "use --file <PATH>");
+  let keys = fixture.json(&["secret", "list", &id]).await;
+  assert_eq!(
+    keys.as_array().unwrap().len(),
+    2,
+    "nothing refused was stored"
+  );
+}
+
+use super::support::field;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_get_with_a_version_prints_that_version_s_metadata() {
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  let directory = fixture.directory.path();
+  for (name, content) in [("first.pem", "one"), ("second.pem", "two")] {
+    let path = directory.join(name);
+    std::fs::write(&path, content).unwrap();
+    fixture
+      .json(&[
+        "secret",
+        "set",
+        &id,
+        "TLS_CERT",
+        "--file",
+        path.to_str().unwrap(),
+      ])
+      .await;
+  }
+  let result = fixture
+    .run(&["secret", "get", &id, "TLS_CERT", "--version", "1"])
+    .await;
+  assert!(result.status.success(), "{result:?}");
+  let stdout = String::from_utf8(result.stdout).unwrap();
+  assert_eq!(field(&stdout, "Version:"), "1");
+  assert_eq!(field(&stdout, "Change:"), "created");
+  assert_eq!(field(&stdout, "By:"), super::support::EMAIL);
+  assert_eq!(field(&stdout, "Status:"), "available");
+  assert!(field(&stdout, "File:").starts_with("first.pem"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_get_reveals_the_value_of_the_version_asked_for() {
+  use super::support::{PASSWORD, terminal::Terminal};
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  put_versions(&fixture, &id, &["marker-one", "marker-two"]).await;
+  let mut command = fixture.command();
+  command.args([
+    "secret",
+    "get",
+    &id,
+    "API_KEY",
+    "--version",
+    "1",
+    "--reveal",
+  ]);
+  let mut terminal = Terminal::new(command);
+  terminal.reply("Password:", &format!("{PASSWORD}\n"));
+  assert!(terminal.finish().success(), "{}", terminal.transcript);
+  assert!(terminal.transcript.contains("marker-one"));
+  assert!(!terminal.transcript.contains("marker-two"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_get_reveal_with_json_prints_the_value_as_json() {
+  use super::support::{PASSWORD, terminal::Terminal};
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  put_versions(&fixture, &id, &["marker-one"]).await;
+  let mut command = fixture.command();
+  command.args(["--json", "secret", "get", &id, "API_KEY", "--reveal"]);
+  let mut terminal = Terminal::new(command);
+  terminal.reply("Password:", &format!("{PASSWORD}\n"));
+  assert!(terminal.finish().success(), "{}", terminal.transcript);
+  assert!(
+    terminal.transcript.contains(r#""value": "marker-one""#),
+    "{}",
+    terminal.transcript
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_get_refuses_output_with_json_for_any_version() {
+  use super::support::terminal::Terminal;
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  put_versions(&fixture, &id, &["marker-one"]).await;
+  let path = fixture.directory.path().join("value.txt");
+  for version in [None, Some("1")] {
+    let mut command = fixture.command();
+    command
+      .args(["--json", "secret", "get", &id, "API_KEY", "--reveal"])
+      .arg("--output")
+      .arg(&path);
+    if let Some(version) = version {
+      command.args(["--version", version]);
+    }
+    // Refused before the password prompt.
+    let mut terminal = Terminal::new(command);
+    assert!(!terminal.finish().success());
+    assert!(
+      terminal.transcript.contains("--output and --json"),
+      "{}",
+      terminal.transcript
+    );
+    assert!(
+      !terminal.transcript.contains("Password:"),
+      "{}",
+      terminal.transcript
+    );
+    assert!(!path.exists(), "{version:?} wrote the value");
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_list_without_file_secrets_leaves_out_the_file_column() {
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  put_versions(&fixture, &id, &["marker-one", "marker-two"]).await;
+  let result = fixture.run(&["secret", "list", &id]).await;
+  assert!(result.status.success(), "{result:?}");
+  let stdout = String::from_utf8(result.stdout).unwrap();
+  let mut lines = stdout.lines();
+  assert_eq!(
+    lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+    ["KEY", "VERSION", "UPDATED"]
+  );
+  assert_eq!(
+    lines
+      .next()
+      .unwrap()
+      .split_whitespace()
+      .take(2)
+      .collect::<Vec<_>>(),
+    ["API_KEY", "2"]
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_delete_names_the_key_and_environment_it_removed() {
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  put_versions(&fixture, &id, &["marker-one"]).await;
+  let result = fixture
+    .run(&["secret", "delete", "fixture/local", "API_KEY", "--yes"])
+    .await;
+  assert!(result.status.success(), "{result:?}");
+  let stdout = String::from_utf8(result.stdout).unwrap();
+  assert!(stdout.contains("API_KEY from fixture/local"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_rollback_in_a_terminal_stops_when_there_is_no_earlier_version() {
+  use super::support::terminal::Terminal;
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  put_versions(&fixture, &id, &["marker-one"]).await;
+  let mut command = fixture.command();
+  command.args(["secret", "rollback", &id, "API_KEY"]);
+  let mut terminal = Terminal::new(command);
+  assert!(!terminal.finish().success());
+  assert!(
+    terminal.transcript.contains("no earlier version"),
+    "{}",
+    terminal.transcript
+  );
+  assert_eq!(current_value(&fixture, &id).await, "marker-one");
+}
+
+/// A server that answers the secret routes with canned data, for answers the
+/// real server no longer gives.
+mod canned {
+  use axum::{
+    Json, Router,
+    extract::Path,
+    routing::{get, put},
+  };
+  use serde_json::{Value, json};
+
+  fn data(value: Value) -> Json<Value> {
+    Json(json!({ "data": value }))
+  }
+
+  /// `versions` is the history page. A PUT answers like a server that
+  /// predates file secrets.
+  pub async fn start(versions: Value) -> (String, tokio::task::JoinHandle<()>) {
+    let router = Router::new()
+      .route(
+        "/api/v1/auth/session",
+        get(|| async { data(json!({"email":"admin@dopbase.com"})) }),
+      )
+      .route(
+        "/api/v1/environments/resolve",
+        get(|| async {
+          data(json!({
+            "id": "env_canned",
+            "projectId": "prj_canned",
+            "projectName": "canned",
+            "name": "local"
+          }))
+        }),
+      )
+      .route(
+        "/api/v1/environments/{id}/secrets/{key}",
+        put(|Path((_, key)): Path<(String, String)>| async move {
+          data(json!({"key": key, "version": 1}))
+        }),
+      )
+      .route(
+        "/api/v1/environments/{id}/secrets/{key}/versions",
+        get(move || {
+          let versions = versions.clone();
+          async move { data(json!({"items": versions})) }
+        }),
+      );
+    super::super::support::serve(router).await
+  }
+
+  /// A server from before `generate`: a PUT must carry `value`, so axum
+  /// refuses a body without it the way that server did.
+  pub async fn start_without_generate() -> (String, tokio::task::JoinHandle<()>) {
+    #[derive(serde::Deserialize)]
+    struct OldSetSecret {
+      #[expect(dead_code, reason = "only its presence is checked")]
+      value: String,
+    }
+    let router = Router::new()
+      .route(
+        "/api/v1/auth/session",
+        get(|| async { data(json!({"email":"admin@dopbase.com"})) }),
+      )
+      .route(
+        "/api/v1/environments/resolve",
+        get(|| async {
+          data(json!({
+            "id": "env_canned",
+            "projectId": "prj_canned",
+            "projectName": "canned",
+            "name": "local"
+          }))
+        }),
+      )
+      .route(
+        "/api/v1/environments/{id}/secrets/{key}",
+        put(
+          |Path((_, key)): Path<(String, String)>, Json(_): Json<OldSetSecret>| async move {
+            data(json!({"key": key, "version": 1}))
+          },
+        ),
+      );
+    super::super::support::serve(router).await
+  }
+
+  /// A client directory signed in to `url`.
+  pub fn signed_in(url: &str) -> tempfile::TempDir {
+    use app::cli::{
+      local_config::{ClientConfig, ResolvedServer, ServerSource},
+      session,
+    };
+    let directory = tempfile::TempDir::new().unwrap();
+    let server = ResolvedServer {
+      url: url.into(),
+      source: ServerSource::Argument,
+      config_path: directory.path().join("dopbase.toml"),
+      config: ClientConfig::default(),
+      project_file: None,
+    };
+    session::save(&server, "dbc_canned-session", Some("admin@dopbase.com")).unwrap();
+    directory
+  }
+
+  pub fn command(
+    url: &str,
+    directory: &tempfile::TempDir,
+  ) -> std::process::Command {
+    let mut command = super::super::support::command(directory.path());
+    command.arg("--server").arg(url);
+    command
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_set_warns_when_the_server_stored_a_file_as_a_plain_secret() {
+  let (url, _server) = canned::start(serde_json::json!([])).await;
+  let directory = canned::signed_in(&url);
+  let path = directory.path().join("server.pem");
+  std::fs::write(&path, "certificate").unwrap();
+  let mut command = canned::command(&url, &directory);
+  command.args([
+    "secret",
+    "set",
+    "canned/local",
+    "TLS_CERT",
+    "--file",
+    path.to_str().unwrap(),
+  ]);
+  let result = output(command, None).await;
+  assert!(result.status.success(), "{result:?}");
+  let stderr = String::from_utf8_lossy(&result.stderr);
+  assert!(stderr.contains("too old to remember files"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_set_generate_saves_a_value_it_never_prints() {
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  let mut command = fixture.command();
+  command.args(["secret", "set", &id, "API_KEY", "--generate=hex:16"]);
+  let result = output(command, None).await;
+  assert!(result.status.success(), "{result:?}");
+  let value = current_value(&fixture, &id).await;
+  let value = value.as_str().unwrap();
+  assert_eq!(hex::decode(value).unwrap().len(), 16);
+  let printed = format!(
+    "{}{}",
+    String::from_utf8_lossy(&result.stdout),
+    String::from_utf8_lossy(&result.stderr)
+  );
+  assert!(printed.contains("hex, 16 bytes"), "{printed}");
+  assert!(!printed.contains(value), "{printed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_set_generate_json_output_never_holds_the_value() {
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  let saved = fixture
+    .json(&["secret", "set", &id, "API_KEY", "--generate"])
+    .await;
+  assert_eq!(saved["version"], 1);
+  let value = current_value(&fixture, &id).await;
+  let value = value.as_str().unwrap();
+  assert!(!saved.to_string().contains(value), "{saved}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_set_generate_is_refused_by_a_server_without_generate() {
+  let (url, _server) = canned::start_without_generate().await;
+  let directory = canned::signed_in(&url);
+  let mut command = canned::command(&url, &directory);
+  command.args(["secret", "set", "canned/local", "API_KEY", "--generate"]);
+  let result = output(command, None).await;
+  assert!(!result.status.success(), "{result:?}");
+  assert!(
+    !String::from_utf8_lossy(&result.stdout).contains("Saved"),
+    "{result:?}"
+  );
+  let stderr = String::from_utf8_lossy(&result.stderr);
+  assert!(stderr.contains("The server refused --generate"), "{stderr}");
+}
+
+/// The rows `secret history` prints for canned versions, newest first.
+async fn history_rows(versions: serde_json::Value) -> Vec<String> {
+  let (url, _server) = canned::start(versions).await;
+  let directory = canned::signed_in(&url);
+  let mut command = canned::command(&url, &directory);
+  command.args(["secret", "history", "canned/local", "API_KEY"]);
+  let result = output(command, None).await;
+  assert!(result.status.success(), "{result:?}");
+  String::from_utf8(result.stdout)
+    .unwrap()
+    .lines()
+    .filter(|line| line.starts_with('v'))
+    .map(str::to_owned)
+    .collect()
+}
+
+/// One column of a history row. Columns are three or more spaces apart.
+fn column(
+  row: &str,
+  index: usize,
+) -> String {
+  row
+    .split("   ")
+    .map(str::trim)
+    .filter(|cell| !cell.is_empty())
+    .nth(index)
+    .unwrap()
+    .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_history_labels_changes_the_server_left_unnamed() {
+  let rows = history_rows(serde_json::json!([
+    {"version": 2, "changeType": "rolled_back", "actorLabel": "a@dopbase.com", "current": true},
+    {"version": 1, "actorLabel": "a@dopbase.com", "restorable": true}
+  ]))
+  .await;
+  assert_eq!(column(&rows[0], 1), "rolled back");
+  assert_eq!(column(&rows[1], 1), "-");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_history_names_an_actor_without_a_label_by_its_type() {
+  let rows = history_rows(serde_json::json!([
+    {"version": 2, "changeType": "updated", "actorType": "system", "current": true},
+    {"version": 1, "changeType": "created", "actorType": "user", "restorable": true}
+  ]))
+  .await;
+  assert_eq!(column(&rows[0], 2), "-");
+  assert_eq!(column(&rows[1], 2), "user");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn pasted_secret_input_drops_only_the_last_line_ending() {
+  use super::support::terminal::Terminal;
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  let mut command = fixture.command();
+  command.args(["secret", "set", &id, "PASTED", "--stdin"]);
+  let mut terminal = Terminal::new(command);
+  terminal.reply("Ctrl+D", "line one\nline two\n\n\x04");
+  assert!(terminal.finish().success(), "{}", terminal.transcript);
+
+  let result = fixture
+    .run(&["run", &id, "-c", "printf '%s|' \"$PASTED\""])
+    .await;
+  assert!(result.status.success(), "{result:?}");
+  assert_eq!(
+    String::from_utf8(result.stdout).unwrap(),
+    "line one\nline two\n|"
+  );
+  fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_environment_secret_commands_use_the_project_files() {
+  let fixture = Fixture::new().await;
+  let id = fixture.environment().await;
+  let repo = fixture.checkout(serde_json::json!({
+    "server": fixture.url,
+    "project": "fixture",
+    "environment": "local",
+  }));
+
+  let mut set = fixture.command_in(&repo);
+  set.args(["--json", "secret", "set", "API_KEY", "--stdin"]);
+  success(&output(set, Some(b"project-value")).await);
+  let mut list = fixture.command_in(&repo);
+  list.args(["--json", "secret", "list"]);
+  let listed = success(&output(list, None).await);
+
+  let keys = |value: &serde_json::Value| {
+    value
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|item| item["key"].as_str().unwrap().to_owned())
+      .collect::<Vec<_>>()
+  };
+  assert_eq!(keys(&listed), ["API_KEY"]);
+  assert_eq!(
+    keys(&fixture.json(&["secret", "list", &id]).await),
+    ["API_KEY"]
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_environment_is_not_taken_for_a_key() {
+  let fixture = Fixture::new().await;
+  fixture.environment().await;
+  failure(
+    &fixture.run(&["secret", "set", "fixture/local"]).await,
+    "KEY is missing. fixture/local is an environment, not a secret key. Run: dopbase secret set fixture/local API_KEY",
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_missing_key_hint_repeats_the_command_that_was_run() {
+  let fixture = Fixture::new().await;
+  fixture.environment().await;
+  for command in ["get", "history", "delete"] {
+    failure(
+      &fixture.run(&["secret", command, "fixture/local"]).await,
+      &format!("Run: dopbase secret {command} fixture/local API_KEY"),
+    );
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_starts_with_a_digit_is_refused_before_any_prompt() {
+  let fixture = Fixture::new().await;
+  fixture.environment().await;
+  failure(
+    &fixture
+      .run(&["secret", "set", "fixture/local", "1API_KEY"])
+      .await,
+    "1API_KEY isn't a secret key.",
+  );
+}

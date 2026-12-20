@@ -27,7 +27,10 @@ pub struct WorkspaceTokenMetadata {
 
 #[derive(Deserialize, ToSchema)]
 pub struct CreateTokenRequest {
-  pub name: String,
+  /// A lowercase slug that no live token in the environment uses. Leave it
+  /// out or empty for a random name such as `token-7kq2mx`.
+  #[serde(default)]
+  pub name: Option<String>,
   pub role: String,
   /// Hours or days, such as `12h` or `30d`, up to 365 days. Defaults to
   /// 90 days. Runner tokens always expire.

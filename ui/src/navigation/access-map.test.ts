@@ -57,15 +57,14 @@ describe("visibleSections", () => {
   it("drops a section when the account can open none of its pages", () => {
     const sections = visibleSections(holding());
 
-    expect(sections).toEqual([
-      {
-        label: "Workspace",
-        items: [
-          { name: "projects", label: "Projects" },
-          { name: "audit", label: "Audit log" },
-        ],
-      },
-      { label: "Instance", items: [{ name: "status", label: "Status" }] },
+    expect(
+      sections.map((section) => [
+        section.label,
+        section.items.map((item) => item.name),
+      ]),
+    ).toEqual([
+      ["Workspace", ["projects", "audit"]],
+      ["Instance", ["status"]],
     ]);
   });
 
@@ -92,15 +91,16 @@ describe("features", () => {
     (feature: Feature) =>
       features.includes(feature);
 
-  it("closes a page whose feature the server has off, even to root", () => {
-    const all = () => true;
-    expect(canOpen("groups", all, on("sso"))).toBe(false);
-    expect(canOpen("roles", all, on("rbac"))).toBe(false);
-    expect(canOpen("sso", all, on("rbac", "rbac.roles"))).toBe(false);
-    expect(canOpen("groups", all, on("rbac"))).toBe(true);
+  it.each([
+    ["groups", ["sso"], false],
+    ["roles", ["rbac"], false],
+    ["sso", ["rbac", "rbac.roles"], false],
+    ["groups", ["rbac"], true],
     // Users and AI agents never depend on a feature.
-    expect(canOpen("users", all, on())).toBe(true);
-    expect(canOpen("agents", all, on())).toBe(true);
+    ["users", [], true],
+    ["agents", [], true],
+  ] as const)("opens %s to root with %j on: %s", (name, features, expected) => {
+    expect(canOpen(name, () => true, on(...features))).toBe(expected);
   });
 
   it("drops those pages from the sidebar", () => {

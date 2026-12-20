@@ -4,7 +4,8 @@ use crate::utils::time::Stamp;
 use crate::{
   constants::{
     errors::{
-      IMPORT_DUPLICATE_KEY, SECRET_COUNT_LIMIT_MESSAGE, SECRET_LIMIT_EXCEEDED,
+      EXPORT_KEYS_INVALID, IMPORT_DUPLICATE_KEY, SECRET_COUNT_LIMIT_MESSAGE, SECRET_FILE_INVALID,
+      SECRET_GENERATE_INVALID, SECRET_IS_FILE, SECRET_LIMIT_EXCEEDED,
       SECRET_TOTAL_SIZE_LIMIT_MESSAGE,
     },
     limits::{
@@ -22,13 +23,14 @@ use chrono::Utc;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use zeroize::Zeroizing;
 pub fn validate_entry(entry: &SecretInput) -> Result<(), HttpError> {
-  static KEY: OnceLock<Regex> = OnceLock::new();
-  let valid = KEY.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
+  static KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("the pattern is a literal that compiles")
+  });
   let mut errors = BTreeMap::new();
-  if entry.key.len() > 128 || !valid.is_match(&entry.key) {
+  if entry.key.len() > 128 || !KEY.is_match(&entry.key) {
     errors.insert(
       "SECRET_KEY_INVALID".into(),
       "Secret keys must use letters, digits, and underscores and may not begin with a digit."
@@ -54,6 +56,19 @@ async fn environment(
   needed: Level,
 ) -> Result<crate::modules::environments::model::EnvironmentResponse, HttpError> {
   crate::modules::environments::service::authorize(state, identity, id, needed).await
+}
+
+/// Like [`environment`], on the caller's write transaction, so a grant
+/// revoked a moment ago is seen.
+async fn environment_in(
+  conn: &mut sqlx::SqliteConnection,
+  identity: &AuthIdentity,
+  id: &str,
+  needed: Level,
+) -> Result<crate::modules::environments::model::EnvironmentResponse, HttpError> {
+  crate::modules::environments::service::authorize_in(conn, identity, id, needed)
+    .await
+    .map(|(environment, _)| environment)
 }
 pub async fn list(
   state: &AppState,
@@ -84,17 +99,28 @@ pub async fn set(
   key: String,
   request: SetSecretRequest,
 ) -> Result<SecretMetadata, HttpError> {
+  let SetSecretRequest {
+    value,
+    generate,
+    create_only,
+    file,
+  } = request;
   let input = SecretInput {
     key: key.clone(),
-    value: request.value,
+    value: value_to_store(value, generate.as_ref(), file.is_some())?,
   };
   validate_entry(&input)?;
+  let file = file
+    .as_ref()
+    .map(|file| store::file_tag(file, &input.value))
+    .transpose()?;
   let account = require_account(identity)?;
-  let env = environment(state, identity, id, Level::Write).await?;
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // Checked under the write lock, so a grant revoked a moment ago is seen.
+  let env = environment_in(&mut tx, identity, id, Level::Write).await?;
   let current = current_version(&mut tx, id, &key).await?;
   let existed = current.is_some();
-  if request.create_only && existed {
+  if create_only && existed {
     return Err(version_conflict());
   }
   store::require_room(&mut tx, id, &[(&key, input.value.len())], &[]).await?;
@@ -106,6 +132,7 @@ pub async fn set(
     id,
     &key,
     &input.value,
+    file.as_ref(),
     current,
   )
   .await?;
@@ -124,11 +151,73 @@ pub async fn set(
     Some(id),
     Some("secret"),
     Some(&key),
-    serde_json::json!({"key":key,"version":metadata.version}),
+    set_detail(&key, &metadata, generate.as_ref()),
   )
   .await?;
   tx.commit().await?;
   Ok(metadata)
+}
+/// The sent value, or a new random one when the request asks for
+/// `generate`. A generated value is always stored as a plain value, so
+/// `generate` with `file` is refused.
+fn value_to_store(
+  value: Option<String>,
+  generate: Option<&GenerateSpec>,
+  is_file: bool,
+) -> Result<String, HttpError> {
+  use crate::utils::generator;
+  match (value, generate) {
+    (Some(value), None) => Ok(value),
+    (None, Some(spec)) => {
+      if is_file {
+        return Err(generate_invalid(
+          "A generated value can't be stored as a file.",
+        ));
+      }
+      if !generator::GENERATE_BYTES.contains(&spec.bytes) {
+        return Err(generate_invalid(&format!(
+          "generate.bytes must be from {} to {}.",
+          generator::GENERATE_BYTES.start(),
+          generator::GENERATE_BYTES.end()
+        )));
+      }
+      generator::secret_value(spec.format, spec.bytes).map_err(|error| {
+        tracing::error!(%error, "secret generation failed");
+        HttpError::internal()
+      })
+    }
+    (Some(_), Some(_)) => Err(generate_invalid("Send value or generate, not both.")),
+    (None, None) => Err(generate_invalid("Send value or generate.")),
+  }
+}
+fn generate_invalid(message: &str) -> HttpError {
+  HttpError::validation(BTreeMap::from([(
+    SECRET_GENERATE_INVALID.to_owned(),
+    message.to_owned(),
+  )]))
+}
+/// What a create or update event records: the key, the new version, a
+/// file's name, and how a generated value was made. Never the value.
+fn set_detail(
+  key: &str,
+  metadata: &SecretMetadata,
+  generated: Option<&GenerateSpec>,
+) -> serde_json::Value {
+  let mut detail = serde_json::json!({"key":key,"version":metadata.version});
+  if let Some(file) = &metadata.file {
+    detail["file"] = file.name.clone().into();
+  }
+  if let Some(spec) = generated {
+    detail["generated"] = serde_json::json!(spec);
+  }
+  detail
+}
+/// Which of `rows` are files, by key.
+pub(crate) fn file_map(rows: &[repository::SecretRow]) -> BTreeMap<String, SecretFile> {
+  rows
+    .iter()
+    .filter_map(|row| Some((row.key.clone(), row.file.file()?)))
+    .collect()
 }
 /// The key's current version and creation time, on the write transaction.
 async fn current_version(
@@ -149,6 +238,7 @@ async fn write_value(
   id: &str,
   key: &str,
   value: &str,
+  file: Option<&SecretFile>,
   current: Option<(i64, String)>,
 ) -> Result<SecretMetadata, HttpError> {
   store::put(
@@ -162,6 +252,7 @@ async fn write_value(
     id,
     key,
     value,
+    file,
     current,
     None,
   )
@@ -181,24 +272,39 @@ pub async fn copy(
   if request.from == id {
     return Err(copy_source_invalid("Copy from a different environment."));
   }
-  let target = environment(state, identity, id, Level::Write).await?;
-  let source = environment(state, identity, &request.from, Level::Read).await?;
+  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // Both checks and the source read run under the write lock, so a grant
+  // revoked a moment ago is seen.
+  let target = environment_in(&mut tx, identity, id, Level::Write).await?;
+  let source = environment_in(&mut tx, identity, &request.from, Level::Read).await?;
   if source.project_id != target.project_id {
     return Err(copy_source_invalid(
       "Copy from an environment in the same project.",
     ));
   }
-  let row = repository::find(state.db.pool(), &source.id, &key)
+  let row = repository::find(&mut *tx, &source.id, &key)
     .await?
     .ok_or_else(secret_not_found)?;
   let value = Zeroizing::new(decrypt_row(state, &source.id, &row)?);
-  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // A copied file stays a file.
+  let file = row.file.file();
   let current = current_version(&mut tx, id, &key).await?;
   if current.as_ref().map(|(version, _)| *version) != request.expected_version {
     return Err(version_conflict());
   }
   store::require_room(&mut tx, id, &[(&key, value.len())], &[]).await?;
-  let metadata = write_value(state, &mut tx, identity, account, id, &key, &value, current).await?;
+  let metadata = write_value(
+    state,
+    &mut tx,
+    identity,
+    account,
+    id,
+    &key,
+    &value,
+    file.as_ref(),
+    current,
+  )
+  .await?;
   common::audit(
     &mut tx,
     identity.audit_actor_type(),
@@ -247,23 +353,24 @@ pub async fn copy_many(
   if keys.len() > MAX_SECRETS_PER_ENVIRONMENT {
     return Err(secret_count_limit());
   }
-  let target = environment(state, identity, id, Level::Write).await?;
   let needed = if request.values {
     Level::Read
   } else {
     Level::Metadata
   };
-  let source = environment(state, identity, &request.from, needed).await?;
+  // The checks and the source read run in the write transaction, so a
+  // grant revoked a moment ago is seen, and what is copied and the versions
+  // the audit event records are the source as it is at the write. Only the
+  // chosen keys are read, and ciphertext only when values are copied, since
+  // the write lock is held meanwhile.
+  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  let target = environment_in(&mut tx, identity, id, Level::Write).await?;
+  let source = environment_in(&mut tx, identity, &request.from, needed).await?;
   if source.project_id != target.project_id {
     return Err(copy_source_invalid(
       "Copy from an environment in the same project.",
     ));
   }
-  // The source is read in the write transaction, so what is copied and the
-  // versions the audit event records are the source as it is at the write.
-  // Only the chosen keys are read, and ciphertext only when values are
-  // copied, since the write lock is held meanwhile.
-  let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
   let chosen: Vec<&String> = keys.iter().collect();
   let source_versions: HashMap<String, i64> =
     repository::versions_of(&mut *tx, &source.id, &chosen)
@@ -297,22 +404,39 @@ pub async fn copy_many(
   };
   let mut values = Vec::with_capacity(copied.len());
   for key in &copied {
-    let value = if request.values {
+    // A key copied with its value keeps its file tag; a key copied empty
+    // is no file.
+    let (value, file) = if request.values {
       let row = source_rows.get(key).ok_or_else(secret_not_found)?;
-      Zeroizing::new(decrypt_row(state, &source.id, row)?)
+      (
+        Zeroizing::new(decrypt_row(state, &source.id, row)?),
+        row.file.file(),
+      )
     } else {
-      Zeroizing::new(String::new())
+      (Zeroizing::new(String::new()), None)
     };
-    values.push((key, source_versions[key], value));
+    let version = *source_versions.get(key).ok_or_else(secret_not_found)?;
+    values.push((key, version, value, file));
   }
   let writes: Vec<(&str, usize)> = values
     .iter()
-    .map(|(key, _, value)| (key.as_str(), value.len()))
+    .map(|(key, _, value, _)| (key.as_str(), value.len()))
     .collect();
   store::require_room(&mut tx, id, &writes, &[]).await?;
   let mut from_versions = serde_json::Map::new();
-  for (key, version, value) in &values {
-    write_value(state, &mut tx, identity, account, id, key, value, None).await?;
+  for (key, version, value, file) in &values {
+    write_value(
+      state,
+      &mut tx,
+      identity,
+      account,
+      id,
+      key,
+      value,
+      file.as_ref(),
+      None,
+    )
+    .await?;
     from_versions.insert((*key).clone(), (*version).into());
   }
   common::audit(
@@ -493,8 +617,9 @@ pub async fn delete(
   key: &str,
 ) -> Result<(), HttpError> {
   let (admin_id, email) = require_account(identity)?;
-  let env = environment(state, identity, id, Level::Write).await?;
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // Checked under the write lock, so a grant revoked a moment ago is seen.
+  let env = environment_in(&mut tx, identity, id, Level::Write).await?;
   // The version history goes with it through the foreign key cascade.
   let deleted = sqlx::query("DELETE FROM secrets WHERE environment_id=$1 AND key=$2")
     .bind(id)
@@ -530,28 +655,66 @@ fn decrypt_row(
 ) -> Result<String, HttpError> {
   let clear = state
     .crypto
-    .decrypt(&row.encrypted(), id, &row.key, row.version)
+    .decrypt(&row.encrypted, id, &row.key, row.version)
     .map_err(|error| {
       tracing::error!(%error,"secret decryption failed");
       HttpError::internal()
     })?;
   String::from_utf8(clear.to_vec()).map_err(|_| HttpError::internal())
 }
+/// `key`'s value with its references filled in, read from one snapshot of
+/// the environment the way an app gets it, the references left in it, and
+/// the row it came from.
+async fn resolved_value(
+  state: &AppState,
+  id: &str,
+  key: &str,
+) -> Result<(String, Vec<UnfilledReference>, repository::SecretRow), HttpError> {
+  let Snapshot { mut rows, .. } = snapshot(state, id).await?;
+  let index = rows
+    .iter()
+    .position(|row| row.key == key)
+    .ok_or_else(secret_not_found)?;
+  let mut entries = decrypt_rows(state, id, &rows)?;
+  let files = super::references::file_keys(&rows);
+  // `decrypt_rows` keeps one entry per row, in order, so `index` is in both.
+  let unfilled = super::references::resolve_explained(&mut entries, &files, index);
+  Ok((
+    entries.swap_remove(index).value,
+    unfilled,
+    rows.swap_remove(index),
+  ))
+}
 pub async fn reveal(
   state: &AppState,
   identity: &AuthIdentity,
   id: &str,
   key: &str,
+  references: Option<ExportReferences>,
 ) -> Result<RevealedSecret, HttpError> {
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   let (admin_id, email) = require_account(identity)?;
   let env = environment(state, identity, id, Level::Read).await?;
-  let row = repository::find(state.db.pool(), id, key)
-    .await?
-    .ok_or_else(|| {
-      HttpError::not_found("SECRET_NOT_FOUND", "The requested secret was not found.")
-    })?;
-  let value = decrypt_row(state, id, &row)?;
+  // Asking for filled-in values while references are off gets the stored
+  // value, as export does.
+  let resolve = references == Some(ExportReferences::Resolve)
+    && state
+      .config
+      .features
+      .enabled(crate::services::features::Feature::SecretReferences);
+  let (value, unfilled, row) = if resolve {
+    resolved_value(state, id, key).await?
+  } else {
+    let row = repository::find(state.db.pool(), id, key)
+      .await?
+      .ok_or_else(secret_not_found)?;
+    (decrypt_row(state, id, &row)?, Vec::new(), row)
+  };
+  let detail = if resolve {
+    serde_json::json!({"key":key,"references":"resolve"})
+  } else {
+    serde_json::json!({"key":key})
+  };
   common::audit_standalone(
     state.db.pool(),
     identity.audit_actor_type(),
@@ -562,13 +725,15 @@ pub async fn reveal(
     Some(id),
     Some("secret"),
     Some(key),
-    serde_json::json!({"key":key}),
+    detail,
   )
   .await?;
   Ok(RevealedSecret {
     key: key.into(),
     value,
     version: row.version,
+    file: row.file.file(),
+    unfilled,
   })
 }
 fn secret_not_found() -> HttpError {
@@ -596,10 +761,10 @@ fn decrypt_version(
   key: &str,
   stored: &repository::StoredVersion,
 ) -> Result<zeroize::Zeroizing<String>, HttpError> {
-  let encrypted = stored.encrypted().ok_or_else(version_expired)?;
+  let encrypted = stored.encrypted.as_ref().ok_or_else(version_expired)?;
   let clear = state
     .crypto
-    .decrypt(&encrypted, id, key, stored.version)
+    .decrypt(encrypted, id, key, stored.version)
     .map_err(|error| {
       tracing::error!(%error, version = stored.version, "secret version decryption failed");
       HttpError::internal()
@@ -633,6 +798,7 @@ pub async fn versions(
     items: rows
       .into_iter()
       .map(|row| SecretVersion {
+        file: row.file.file(),
         current: row.version == current.version,
         restorable: row.expired_at.is_none(),
         version: row.version,
@@ -654,7 +820,7 @@ pub async fn reveal_version(
   key: &str,
   version: i64,
 ) -> Result<RevealedSecret, HttpError> {
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   let (admin_id, email) = require_account(identity)?;
   let env = environment(state, identity, id, Level::Read).await?;
   let mut conn = state.db.pool().acquire().await?;
@@ -680,6 +846,8 @@ pub async fn reveal_version(
     key: key.into(),
     value: value.to_string(),
     version,
+    file: stored.file.file(),
+    unfilled: Vec::new(),
   })
 }
 /// Saves the value of an earlier version as a new current version. Earlier
@@ -691,12 +859,13 @@ pub async fn rollback(
   key: &str,
   request: RollbackSecretRequest,
 ) -> Result<RollbackSecretResponse, HttpError> {
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   let (admin_id, email) = require_account(identity)?;
-  let env = environment(state, identity, id, Level::Write).await?;
-  // The write reservation is taken before reading, so the version check,
-  // the new version number, and the write are one state transition.
+  // The write reservation is taken before reading, so the access check,
+  // the version check, the new version number, and the write are one state
+  // transition.
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  let env = environment_in(&mut tx, identity, id, Level::Write).await?;
   let current: repository::SecretRow = repository::find(&mut *tx, id, key)
     .await?
     .ok_or_else(secret_not_found)?;
@@ -719,6 +888,8 @@ pub async fn rollback(
     .await?
     .ok_or_else(version_not_found)?;
   let value = decrypt_version(state, id, key, &stored)?;
+  // Rolling back to a file brings its tag back with the value.
+  let file = stored.file.file();
   let version = current.version + 1;
   let encrypted = state
     .crypto
@@ -736,6 +907,7 @@ pub async fn rollback(
       now: &now,
       change: repository::ChangeType::RolledBack,
       source_version: Some(request.version),
+      file: file.as_ref(),
       actor: repository::VersionActor {
         actor_type: identity.audit_actor_type(),
         actor_id: Some(admin_id),
@@ -824,20 +996,55 @@ fn validate_import(request: &ImportSecretsRequest) -> Result<(), HttpError> {
   }
   Ok(())
 }
+/// The checked file tags of an import, by key. Every tag has to name an
+/// entry of the same import.
+fn import_file_tags(
+  request: &ImportSecretsRequest
+) -> Result<HashMap<&str, SecretFile>, HttpError> {
+  if request.files.is_empty() {
+    return Ok(HashMap::new());
+  }
+  let values: HashMap<&str, &str> = request
+    .entries
+    .iter()
+    .map(|entry| (entry.key.as_str(), entry.value.as_str()))
+    .collect();
+  request
+    .files
+    .iter()
+    .map(|(key, input)| {
+      let value = values.get(key.as_str()).ok_or_else(|| {
+        HttpError::validation(BTreeMap::from([(
+          SECRET_FILE_INVALID.to_owned(),
+          format!("The file tag for {key} names a key that is not in this import."),
+        )]))
+      })?;
+      Ok((key.as_str(), store::file_tag(input, value)?))
+    })
+    .collect()
+}
+fn secret_is_file(key: &str) -> HttpError {
+  HttpError::validation(BTreeMap::from([(
+    SECRET_IS_FILE.to_owned(),
+    format!("{key} is a file secret. Change it on its own, not as .env text."),
+  )]))
+}
 pub async fn import(
   state: &AppState,
   identity: &AuthIdentity,
   id: &str,
   request: ImportSecretsRequest,
 ) -> Result<ImportSecretsResponse, HttpError> {
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   validate_import(&request)?;
+  let tags = import_file_tags(&request)?;
   let (admin_id, email) = require_account(identity)?;
-  let env = environment(state, identity, id, Level::Write).await?;
-  // The write lock comes first, so the diff, version selection, replacement
-  // deletes, layout, and audit are one serializable state transition. A
-  // preview reads under it too, rolls back, and only records its event.
+  // The write lock comes first, so the access check, diff, version
+  // selection, replacement deletes, layout, and audit are one serializable
+  // state transition. A preview reads under it too, rolls back, and only
+  // records its event.
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  let env = environment_in(&mut tx, identity, id, Level::Write).await?;
   let rows: Vec<repository::SecretRow> = repository::rows(&mut *tx, id).await?;
   let layout: Option<String> = repository::layout(&mut *tx, id).await?;
   let revision = collection_revision(id, rows.iter(), layout.as_deref());
@@ -848,6 +1055,17 @@ pub async fn import(
     .iter()
     .map(|entry| (entry.key.as_str(), entry))
     .collect();
+  // The .env editors never load file secrets, so one named in their text
+  // was typed by hand over a file they can't see.
+  if request.keep_files
+    && let Some(entry) = request.entries.iter().find(|entry| {
+      existing
+        .get(&entry.key)
+        .is_some_and(|row| row.file.is_file())
+    })
+  {
+    return Err(secret_is_file(&entry.key));
+  }
   let mut added = Vec::new();
   let mut updated = Vec::new();
   let mut unchanged = Vec::new();
@@ -858,11 +1076,13 @@ pub async fn import(
       Some(_) => updated.push(entry.key.clone()),
     }
   }
-  let mut deleted = if request.mode == ImportMode::Replace {
+  let mut deleted: Vec<String> = if request.mode == ImportMode::Replace {
     existing
-      .keys()
-      .filter(|key| !incoming.contains_key(key.as_str()))
-      .cloned()
+      .iter()
+      .filter(|(key, row)| {
+        !incoming.contains_key(key.as_str()) && !(request.keep_files && row.file.is_file())
+      })
+      .map(|(key, _)| key.clone())
       .collect()
   } else {
     Vec::new()
@@ -871,6 +1091,14 @@ pub async fn import(
   updated.sort();
   unchanged.sort();
   deleted.sort();
+  // Files this import would overwrite or delete, so a review can say so.
+  let mut file_keys: Vec<String> = updated
+    .iter()
+    .chain(&deleted)
+    .filter(|key| existing.get(*key).is_some_and(|row| row.file.is_file()))
+    .cloned()
+    .collect();
+  file_keys.sort();
   if request
     .expected_revision
     .as_deref()
@@ -903,6 +1131,7 @@ pub async fn import(
       updated_keys: updated,
       unchanged_keys: unchanged,
       deleted_keys: deleted,
+      file_keys,
       dry_run: true,
       revision,
     });
@@ -953,6 +1182,7 @@ pub async fn import(
         now: &now,
         change: repository::ChangeType::Imported,
         source_version: None,
+        file: tags.get(entry.key.as_str()),
         actor: repository::VersionActor {
           actor_type: identity.audit_actor_type(),
           actor_id: Some(admin_id),
@@ -984,6 +1214,7 @@ pub async fn import(
     updated_keys: updated,
     unchanged_keys: unchanged,
     deleted_keys: deleted,
+    file_keys,
     dry_run: false,
     revision,
   })
@@ -1091,7 +1322,8 @@ pub(crate) async fn runtime_entries(
   id: &str,
   snapshot: &Snapshot,
 ) -> Result<Vec<SecretInput>, HttpError> {
-  let entries = decrypt_rows(state, id, &snapshot.rows)?;
+  let mut entries = decrypt_rows(state, id, &snapshot.rows)?;
+  super::references::resolve_when_on(state, &mut entries, &snapshot.rows);
   common::audit_standalone(
     state.db.pool(),
     reader.actor_type,
@@ -1124,10 +1356,14 @@ pub async fn export(
   state: &AppState,
   identity: &AuthIdentity,
   id: &str,
+  files: Option<ExportFiles>,
+  references: Option<ExportReferences>,
+  keys: Option<&str>,
 ) -> Result<ExportSecretsResponse, HttpError> {
+  let keys = export_keys(keys)?;
   let (actor_type, actor_id, actor_label) = match identity {
     AuthIdentity::Admin { .. } => {
-      require_recent_browser_auth(identity)?;
+      require_recent_browser_auth(state, identity)?;
       let (admin_id, email) = require_account(identity)?;
       (identity.audit_actor_type(), admin_id, Some(email))
     }
@@ -1147,10 +1383,32 @@ pub async fn export(
   let env = environment(state, identity, id, Level::Read).await?;
   let Snapshot {
     revision,
-    rows,
-    env_layout,
+    mut rows,
+    mut env_layout,
   } = snapshot(state, id).await?;
-  let entries = decrypt_rows(state, id, &rows)?;
+  // Left-out files are never decrypted.
+  if files == Some(ExportFiles::Exclude) {
+    rows.retain(|row| !row.file.is_file());
+  }
+  let resolve = references == Some(ExportReferences::Resolve);
+  let named = |key: &str| keys.as_ref().is_none_or(|keys| keys.contains(key));
+  // Filling in references reads the keys left out, so only then are they
+  // decrypted.
+  if !resolve {
+    rows.retain(|row| named(&row.key));
+  }
+  let mut entries = decrypt_rows(state, id, &rows)?;
+  if resolve {
+    super::references::resolve_when_on(state, &mut entries, &rows);
+    entries.retain(|entry| named(&entry.key));
+    rows.retain(|row| named(&row.key));
+  }
+  let mut details = serde_json::json!({"count":entries.len()});
+  if keys.is_some() {
+    // The layout names every key, so a partial export leaves it out.
+    env_layout = None;
+    details["keys"] = entries.iter().map(|entry| entry.key.as_str()).collect();
+  }
   common::audit_standalone(
     state.db.pool(),
     actor_type,
@@ -1161,14 +1419,34 @@ pub async fn export(
     Some(id),
     Some("environment"),
     Some(id),
-    serde_json::json!({"count":entries.len()}),
+    details,
   )
   .await?;
   Ok(ExportSecretsResponse {
     entries,
     revision,
     env_layout,
+    files: file_map(&rows),
   })
+}
+/// The `keys` an export is limited to, or `None` for every key. Names are
+/// split on commas and trimmed; a list that names nothing is refused.
+fn export_keys(keys: Option<&str>) -> Result<Option<HashSet<&str>>, HttpError> {
+  let Some(keys) = keys else {
+    return Ok(None);
+  };
+  let named: HashSet<&str> = keys
+    .split(',')
+    .map(str::trim)
+    .filter(|key| !key.is_empty())
+    .collect();
+  if named.is_empty() {
+    return Err(HttpError::bad_request(
+      EXPORT_KEYS_INVALID,
+      "Name at least one key in keys, such as keys=API_KEY.",
+    ));
+  }
+  Ok(Some(named))
 }
 pub async fn runtime(
   state: &AppState,
@@ -1180,11 +1458,17 @@ pub async fn runtime(
   let (actor_type, actor_id, actor_label) = match identity {
     AuthIdentity::Admin {
       admin_id, email, ..
-    } => (
-      identity.audit_actor_type(),
-      admin_id.as_str(),
-      Some(email.as_str()),
-    ),
+    } => {
+      // The same values reveal and export hand out, so a browser session
+      // needs the same recent sign-in. A CLI session passes, which keeps
+      // `dopbase run` working.
+      require_recent_browser_auth(state, identity)?;
+      (
+        identity.audit_actor_type(),
+        admin_id.as_str(),
+        Some(email.as_str()),
+      )
+    }
     AuthIdentity::Runner { token_id, .. } => {
       crate::modules::tokens::access::runner_may_access_environment(state.db.pool(), identity, id)
         .await?;
@@ -1211,5 +1495,6 @@ pub async fn runtime(
     environment: env.name,
     environment_id: env.id,
     entries,
+    files: file_map(&snapshot.rows),
   })
 }

@@ -6,6 +6,7 @@ import {
   DbButton,
   DbConfirmDialog,
   DbEmptyState,
+  DbExpand,
   DbInput,
   DbMenu,
   DbMenuItem,
@@ -118,13 +119,10 @@ const createSummary = computed(() => {
 const createdScope = ref("");
 
 async function submitCreate(): Promise<void> {
+  // Left empty, the server picks a random name.
   const name = newName.value.trim();
-  if (name === "") {
-    createError.value = "Enter a token name.";
-    return;
-  }
   // Same rule as environment names, so a name works in scripts and logs.
-  if (!isValidSlug(name)) {
+  if (name !== "" && !isValidSlug(name)) {
     createError.value =
       "Use lowercase letters, numbers and single hyphens, starting with a letter. 63 characters at most.";
     return;
@@ -206,7 +204,9 @@ const expiresClass: Record<string, string> = {
       </DbButton>
     </div>
 
-    <DbAlert v-if="actionError && !showCreate">{{ actionError }}</DbAlert>
+    <DbExpand gap="1rem">
+      <DbAlert v-if="actionError && !showCreate">{{ actionError }}</DbAlert>
+    </DbExpand>
 
     <div
       v-if="loading"
@@ -320,7 +320,7 @@ const expiresClass: Record<string, string> = {
             placeholder="deploy-prod"
             mono
             :error="createError"
-            hint="Lowercase letters, numbers and hyphens. Name it after the app or pipeline that will use it."
+            hint="Optional. Lowercase letters, numbers and hyphens. Leave it empty for a random name."
             @input="createError = null" />
           <DbInput
             :model-value="
@@ -349,32 +349,36 @@ const expiresClass: Record<string, string> = {
             :options="runnerTokenExpiryPresets"
             label="Expires" />
         </div>
-        <div v-if="expiryChoice === 'custom'" class="grid grid-cols-2 gap-2">
-          <DbInput
-            v-model="customAmount"
-            label="Duration"
-            type="number"
-            :min="1"
-            :max="
-              customUnit === 'h'
-                ? RUNNER_TOKEN_MAX_DAYS * 24
-                : RUNNER_TOKEN_MAX_DAYS
-            "
-            :step="1"
-            :error="expiryError"
-            @input="expiryError = null" />
-          <DbSelect
-            v-model="customUnit"
-            label="Unit"
-            :options="tokenExpiryUnits" />
-        </div>
+        <DbExpand gap="1rem">
+          <div v-if="expiryChoice === 'custom'" class="grid grid-cols-2 gap-2">
+            <DbInput
+              v-model="customAmount"
+              label="Duration"
+              type="number"
+              :min="1"
+              :max="
+                customUnit === 'h'
+                  ? RUNNER_TOKEN_MAX_DAYS * 24
+                  : RUNNER_TOKEN_MAX_DAYS
+              "
+              :step="1"
+              :error="expiryError"
+              @input="expiryError = null" />
+            <DbSelect
+              v-model="customUnit"
+              label="Unit"
+              :options="tokenExpiryUnits" />
+          </div>
+        </DbExpand>
         <p
           class="flex items-start gap-2.5 rounded-control bg-raised px-3.5 py-3 text-sm text-ink"
           data-testid="token-summary">
           <InfoIcon class="mt-0.5 h-4 w-4 shrink-0 text-accent-strong" />
           {{ createSummary }}
         </p>
-        <DbAlert v-if="actionError">{{ actionError }}</DbAlert>
+        <DbExpand gap="1rem">
+          <DbAlert v-if="actionError">{{ actionError }}</DbAlert>
+        </DbExpand>
       </form>
       <template #footer>
         <DbButton

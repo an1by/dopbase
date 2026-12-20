@@ -1,8 +1,10 @@
 use super::{
   local_config::{ResolvedServer, normalize},
-  prompt, session, version_check,
+  prompt,
+  session::{self, Slot},
+  trust, version_check,
 };
-use crate::constants::{api, client::USER_AGENT, config::ENV_TOKEN};
+use crate::constants::{api, client::USER_AGENT, config::ENV_TOKEN, limits};
 use anyhow::{Context, Result, bail};
 use reqwest::Method;
 use serde::Serialize;
@@ -10,6 +12,8 @@ use serde_json::{Value, json};
 use std::{
   env, fmt,
   io::{self, IsTerminal},
+  path::PathBuf,
+  sync::atomic::{AtomicBool, Ordering},
   time::Duration,
 };
 use zeroize::Zeroizing;
@@ -147,6 +151,49 @@ pub(crate) fn response_status(error: &anyhow::Error) -> Option<reqwest::StatusCo
   Some(error.downcast_ref::<ResponseError>()?.status)
 }
 
+/// The status of a server refusing the credential itself: 401 for one it
+/// doesn't know or that expired, 403 for one that can't be used here, such
+/// as a runner token on a person's command. Any other failure says nothing
+/// about the credential.
+fn refused_status(error: &anyhow::Error) -> Option<reqwest::StatusCode> {
+  response_status(error).filter(|status| {
+    *status == reqwest::StatusCode::UNAUTHORIZED || *status == reqwest::StatusCode::FORBIDDEN
+  })
+}
+
+/// What to tell someone whose credential the server refused with `status`
+/// when no prompt can sign them in. Where the credential came from decides
+/// the fix.
+#[doc(hidden)]
+pub fn refused_credential(
+  source: CredentialSource,
+  status: reqwest::StatusCode,
+) -> &'static str {
+  let unusable = status == reqwest::StatusCode::FORBIDDEN;
+  match source {
+    CredentialSource::Environment if unusable => {
+      "the token in DOPBASE_TOKEN can't run this command. Use a personal token, or unset DOPBASE_TOKEN to use your login"
+    }
+    CredentialSource::Environment => {
+      "the token in DOPBASE_TOKEN is invalid, expired or revoked. Set a valid token, or unset DOPBASE_TOKEN to use your login"
+    }
+    CredentialSource::FolderToken if unusable => {
+      "this project's saved token can't run this command. Run `dopbase login` in a terminal, or set DOPBASE_TOKEN to a personal token"
+    }
+    CredentialSource::FolderToken => {
+      "this project's saved token is invalid, expired or revoked. Run `dopbase login` in a terminal, or set DOPBASE_TOKEN"
+    }
+    // The saved login can hold a runner token, which the session route
+    // refuses with 403, so it gets the same split as the other sources.
+    CredentialSource::EncryptedSession if unusable => {
+      "your saved login can't run this command. Run `dopbase login` in a terminal, or set DOPBASE_TOKEN to a personal token"
+    }
+    CredentialSource::EncryptedSession | CredentialSource::None => {
+      "your saved login has expired. Run `dopbase login` in a terminal, or set DOPBASE_TOKEN for automation"
+    }
+  }
+}
+
 #[doc(hidden)]
 pub fn is_conflict_error(error: &anyhow::Error) -> bool {
   error
@@ -154,10 +201,13 @@ pub fn is_conflict_error(error: &anyhow::Error) -> bool {
     .is_some_and(|error| error.status == reqwest::StatusCode::CONFLICT)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CredentialSource {
   Environment,
+  /// A token saved for the project folder the command runs in.
+  FolderToken,
   EncryptedSession,
+  #[default]
   None,
 }
 
@@ -165,22 +215,74 @@ impl CredentialSource {
   pub fn as_str(self) -> &'static str {
     match self {
       Self::Environment => "environment",
+      Self::FolderToken => "folder_token",
       Self::EncryptedSession => "encrypted_session",
       Self::None => "none",
     }
   }
 }
 
+#[derive(Default)]
 pub struct Credential {
   pub token: Option<String>,
   pub source: CredentialSource,
   pub email: Option<String>,
+  /// The folder a folder token was saved for.
+  pub folder: Option<PathBuf>,
+  /// Your login for the same server, tried once when the server refuses a
+  /// folder token.
+  pub fallback: Option<String>,
+}
+
+impl Credential {
+  /// Names the run cache this credential reads and writes. Each saved
+  /// credential gets its own, so two on one server don't reset each other.
+  pub fn cache_slot(&self) -> String {
+    match (self.source, &self.folder) {
+      (CredentialSource::FolderToken, Some(folder)) => folder_cache_slot(folder),
+      (CredentialSource::Environment, _) => ENVIRONMENT_CACHE_SLOT.into(),
+      _ => LOGIN_CACHE_SLOT.into(),
+    }
+  }
+}
+
+const ENVIRONMENT_CACHE_SLOT: &str = "environment";
+/// The run cache for your login, which is also the one listed while no
+/// cache exists yet.
+pub const LOGIN_CACHE_SLOT: &str = "login";
+
+fn folder_cache_slot(folder: &std::path::Path) -> String {
+  format!("folder:{}", folder.display())
+}
+
+/// Every run cache a command on `server` in this folder could use, whatever
+/// credential it ends up with.
+pub fn cache_slots(server: &ResolvedServer) -> Vec<String> {
+  let mut slots = vec![
+    ENVIRONMENT_CACHE_SLOT.to_owned(),
+    LOGIN_CACHE_SLOT.to_owned(),
+  ];
+  if let Some(file) = &server.project_file {
+    slots.push(folder_cache_slot(&file.folder));
+  }
+  slots
 }
 
 pub struct ApiClient {
   pub base_url: String,
   client: reqwest::Client,
-  token: Option<String>,
+  /// Wiped when the client is dropped.
+  token: Option<Zeroizing<String>>,
+  /// Your login, for when the server refuses `token`, a folder token.
+  fallback: Option<Zeroizing<String>>,
+  /// Set once a refusal switched this client to `fallback`, so later
+  /// requests in the same command don't try the refused token again.
+  /// Atomic because requests take `&self`.
+  on_fallback: AtomicBool,
+  cache_slot: String,
+  request_timeout: Duration,
+  /// For backups sent or fetched whole and for a restore.
+  transfer_timeout: Duration,
 }
 
 const MAX_RUNTIME_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
@@ -191,29 +293,76 @@ impl ApiClient {
     token: Option<String>,
   ) -> Result<Self> {
     let base_url = normalize(&server.url)?;
-    let https_only = base_url.starts_with("https://");
     Ok(Self {
+      client: http_client(&base_url, limits::CONNECT_TIMEOUT)?,
       base_url,
-      // Every request goes to `base_url` and redirects are off, so a plain
-      // HTTP server never needs root certificates. Loading them from the
-      // macOS keychain costs about 100 ms per command.
-      client: reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(https_only)
-        .tls_built_in_root_certs(https_only)
-        .build()?,
-      token,
+      // Moved in, so the buffer wiped on drop is the caller's own.
+      token: token.map(Zeroizing::new),
+      fallback: None,
+      on_fallback: AtomicBool::new(false),
+      cache_slot: LOGIN_CACHE_SLOT.into(),
+      request_timeout: limits::REQUEST_TIMEOUT,
+      transfer_timeout: limits::TRANSFER_TIMEOUT,
     })
   }
+
+  /// The client for a saved or given credential, with its login fallback
+  /// and its own run cache.
+  pub fn for_credential(
+    server: &ResolvedServer,
+    credential: Credential,
+  ) -> Result<Self> {
+    let cache_slot = credential.cache_slot();
+    let mut client = Self::new(server, credential.token)?;
+    client.fallback = credential.fallback.map(Zeroizing::new);
+    client.cache_slot = cache_slot;
+    Ok(client)
+  }
+
+  /// Shorter limits, so tests can reach them without waiting minutes.
+  #[doc(hidden)]
+  pub fn with_timeouts(
+    mut self,
+    request: Duration,
+    transfer: Duration,
+  ) -> Self {
+    self.request_timeout = request;
+    self.transfer_timeout = transfer;
+    self
+  }
+
+  /// A shorter connect limit, for the same reason.
+  #[doc(hidden)]
+  pub fn with_connect_timeout(
+    mut self,
+    connect: Duration,
+  ) -> Result<Self> {
+    self.client = http_client(&self.base_url, connect)?;
+    Ok(self)
+  }
+
   pub async fn request(
     &self,
     method: Method,
     path: &str,
     body: Option<Value>,
   ) -> Result<Value> {
-    self.request_inner(method, path, body, false).await
+    self
+      .request_inner(method, path, body, false, self.request_timeout)
+      .await
+  }
+
+  /// [`ApiClient::request`] for a call that copies a whole instance, such as
+  /// a restore, under the transfer limit.
+  pub(crate) async fn request_transfer(
+    &self,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+  ) -> Result<Value> {
+    self
+      .request_inner(method, path, body, false, self.transfer_timeout)
+      .await
   }
 
   pub(crate) async fn request_json<T>(
@@ -225,8 +374,10 @@ impl ApiClient {
   where
     T: Serialize + ?Sized,
   {
-    let request = self.request_builder(method, path).json(body);
-    self.send_request(request, false).await
+    let body = serde_json::to_value(body).context("failed to encode the request body")?;
+    self
+      .request_inner(method, path, Some(body), false, self.request_timeout)
+      .await
   }
 
   pub(crate) async fn request_runtime(
@@ -235,52 +386,136 @@ impl ApiClient {
     path: &str,
     body: Option<Value>,
   ) -> Result<Value> {
-    self.request_inner(method, path, body, true).await
+    self
+      .request_inner(method, path, body, true, self.request_timeout)
+      .await
   }
 
+  /// Sends a request once, and once more with your login when the server
+  /// refuses a folder token. A refusal comes before the server changes
+  /// anything, so the retry can't apply a change twice.
   async fn request_inner(
     &self,
     method: Method,
     path: &str,
     body: Option<Value>,
     classify_availability: bool,
+    limit: Duration,
+  ) -> Result<Value> {
+    // Copied only when a retry is possible.
+    let retry_body = self.can_fall_back().then(|| body.clone());
+    let result = self
+      .send_once(method.clone(), path, body, classify_availability, limit)
+      .await;
+    match (result, retry_body) {
+      (Err(error), Some(body)) if self.falls_back(&error, &method) => {
+        self
+          .send_once(method, path, body, classify_availability, limit)
+          .await
+      }
+      (result, _) => result,
+    }
+  }
+
+  fn can_fall_back(&self) -> bool {
+    self.fallback.is_some() && !self.on_fallback.load(Ordering::Relaxed)
+  }
+
+  /// Whether `error` refuses the folder token in a way your login may not
+  /// be refused. A 401 (revoked or expired) switches for every request. A
+  /// 403 switches only for a change: a read the token can't make is not one
+  /// to make with another identity behind your back.
+  fn falls_back(
+    &self,
+    error: &anyhow::Error,
+    method: &Method,
+  ) -> bool {
+    let Some(status) = response_status(error) else {
+      return false;
+    };
+    let write = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+      eprintln!(
+        "Dopbase warning: this project's token was refused, so your login is used instead. Run `dopbase login` to replace it."
+      );
+    } else if status == reqwest::StatusCode::FORBIDDEN && write {
+      eprintln!("Dopbase: this project's token can't do that, so your login is used instead.");
+    } else {
+      return false;
+    }
+    self.on_fallback.store(true, Ordering::Relaxed);
+    true
+  }
+
+  async fn send_once(
+    &self,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    classify_availability: bool,
+    limit: Duration,
   ) -> Result<Value> {
     let empty_post = method == Method::POST && body.is_none();
-    let mut request = self.request_builder(method, path);
+    let mut request = self.request_builder(method, path)?;
     if let Some(body) = body {
       request = request.json(&body);
     } else if empty_post {
       request = request.header(reqwest::header::CONTENT_LENGTH, 0);
     }
-    self.send_request(request, classify_availability).await
+    self
+      .send_request(request, classify_availability, limit)
+      .await
   }
 
   fn request_builder(
     &self,
     method: Method,
     path: &str,
-  ) -> reqwest::RequestBuilder {
-    let request = self
-      .client
-      .request(method, format!("{}{}", self.base_url, path));
-    if let Some(token) = &self.token {
-      request.bearer_auth(token)
+  ) -> Result<reqwest::RequestBuilder> {
+    let request = self.client.request(method, self.url(path)?);
+    Ok(if let Some(token) = self.active_token() {
+      request.bearer_auth(token.as_str())
     } else {
       request
-    }
+    })
   }
 
-  /// Send one request. Every response goes through here so the CLI always
-  /// sees the server's version header.
+  /// The address for `path` on this server. Path values are encoded when the
+  /// path is built, but a URL parser still reads a segment of `.` or `..`
+  /// (encoded or not) as a step up, so a path that comes out different from
+  /// the one built is refused before anything is sent.
+  fn url(
+    &self,
+    path: &str,
+  ) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(&format!("{}{}", self.base_url, path))
+      .with_context(|| format!("could not build a request address for {path}"))?;
+    let base_path = reqwest::Url::parse(&self.base_url)
+      .context("the server address is not a valid URL")?
+      .path()
+      .trim_end_matches('/')
+      .to_owned();
+    let built = path.split_once('?').map_or(path, |(path, _)| path);
+    if url.fragment().is_some() || url.path() != format!("{base_path}{built}") {
+      bail!("refusing to send a request for {path}: a name or id in it would change where it goes");
+    }
+    Ok(url)
+  }
+
+  /// Send one request, which must finish within `limit`, body included.
+  /// Every response goes through here so the CLI always sees the server's
+  /// version header.
   async fn send(
     &self,
     request: reqwest::RequestBuilder,
     classify_availability: bool,
+    limit: Duration,
   ) -> Result<reqwest::Response> {
     let response = request
+      .timeout(limit)
       .send()
       .await
-      .map_err(|error| transport_error(error, &self.base_url, classify_availability))?;
+      .map_err(|error| transport_error(&error, &self.base_url, classify_availability, limit))?;
     version_check::note(response.headers());
     Ok(response)
   }
@@ -289,8 +524,9 @@ impl ApiClient {
     &self,
     request: reqwest::RequestBuilder,
     classify_availability: bool,
+    limit: Duration,
   ) -> Result<Value> {
-    let response = self.send(request, classify_availability).await?;
+    let response = self.send(request, classify_availability, limit).await?;
     let status = response.status();
     if classify_availability && status.is_server_error() {
       return Err(
@@ -300,11 +536,14 @@ impl ApiClient {
     let bytes = if classify_availability {
       read_limited_response(response, MAX_RUNTIME_RESPONSE_BYTES).await?
     } else {
-      response
-        .bytes()
-        .await
-        .context("failed to read server response body")?
-        .to_vec()
+      // Takes the buffer over when this is its only owner, so the wipe
+      // below reaches the body itself. A shared buffer is still copied.
+      Vec::from(
+        response
+          .bytes()
+          .await
+          .context("failed to read server response body")?,
+      )
     };
     let bytes = Zeroizing::new(bytes);
     let mut value: Value = match serde_json::from_slice(&bytes) {
@@ -349,6 +588,7 @@ impl ApiClient {
         .unwrap_or(Value::Null),
     )
   }
+
   pub async fn health(&self) -> Result<Value> {
     self.request(Method::GET, api::health::ROOT, None).await
   }
@@ -357,13 +597,8 @@ impl ApiClient {
     &self,
     path: &str,
   ) -> Result<Vec<u8>> {
-    let mut request = self
-      .client
-      .request(Method::GET, format!("{}{}", self.base_url, path));
-    if let Some(token) = &self.token {
-      request = request.bearer_auth(token);
-    }
-    let response = self.send(request, false).await?;
+    let request = self.request_builder(Method::GET, path)?;
+    let response = self.send(request, false, self.transfer_timeout).await?;
     let status = response.status();
     if !status.is_success() {
       let value: Value = response.json().await.unwrap_or(Value::Null);
@@ -382,8 +617,15 @@ impl ApiClient {
         .unwrap_or_else(|| format!("server returned {status}"));
       bail!(errors);
     }
-    let bytes = response.bytes().await?.to_vec();
-    Ok(bytes)
+    // No copy of a download that can be hundreds of megabytes.
+    let bytes = response.bytes().await.map_err(|error| {
+      if error.is_timeout() {
+        transport_error(&error, &self.base_url, false, self.transfer_timeout)
+      } else {
+        anyhow::Error::new(error).context("failed to read the download")
+      }
+    })?;
+    Ok(Vec::from(bytes))
   }
 
   pub async fn upload_multipart(
@@ -454,15 +696,15 @@ impl ApiClient {
     }
     let mut request = self
       .client
-      .request(Method::POST, format!("{}{}", self.base_url, path))
+      .request(Method::POST, self.url(path)?)
       .multipart(form);
     if let Some(setup_token) = setup_token {
       request = request.header(api::bootstrap::SETUP_TOKEN_HEADER, setup_token);
     }
-    if let Some(token) = &self.token {
-      request = request.bearer_auth(token);
+    if let Some(token) = self.active_token() {
+      request = request.bearer_auth(token.as_str());
     }
-    let response = self.send(request, false).await?;
+    let response = self.send(request, false, self.transfer_timeout).await?;
     let status = response.status();
     let value: Value = response
       .json()
@@ -489,26 +731,68 @@ impl ApiClient {
 
   pub(crate) fn credential_token(&self) -> Result<&str> {
     self
-      .token
-      .as_deref()
+      .active_token()
+      .map(|token| token.as_str())
       .context("Dopbase authentication is required")
+  }
+
+  /// The run cache for the credential in use.
+  pub(crate) fn cache_slot(&self) -> &str {
+    if self.on_fallback.load(Ordering::Relaxed) {
+      LOGIN_CACHE_SLOT
+    } else {
+      &self.cache_slot
+    }
+  }
+
+  fn active_token(&self) -> Option<&Zeroizing<String>> {
+    if self.on_fallback.load(Ordering::Relaxed) {
+      self.fallback.as_ref()
+    } else {
+      self.token.as_ref()
+    }
   }
 }
 
+/// The client every request goes through. The total limit is set per
+/// request in [`ApiClient::send`]; only connecting has a limit of its own.
+fn http_client(
+  base_url: &str,
+  connect: Duration,
+) -> Result<reqwest::Client> {
+  let https_only = base_url.starts_with("https://");
+  // Every request goes to `base_url` and redirects are off, so a plain HTTP
+  // server never needs root certificates. Loading them from the macOS
+  // keychain costs about 100 ms per command.
+  Ok(
+    reqwest::Client::builder()
+      .user_agent(USER_AGENT)
+      .connect_timeout(connect)
+      .redirect(reqwest::redirect::Policy::none())
+      .https_only(https_only)
+      .tls_built_in_root_certs(https_only)
+      .build()?,
+  )
+}
+
 fn transport_error(
-  error: reqwest::Error,
+  error: &reqwest::Error,
   base_url: &str,
   classify_availability: bool,
+  limit: Duration,
 ) -> anyhow::Error {
-  let message = if error.is_timeout() {
-    format!(
-      "Dopbase at {base_url} did not respond within 30 seconds.\n\
-Check the server health and network connection, then try again."
-    )
-  } else if error.is_connect() {
+  // Connect first: reqwest marks a connect timeout as a timeout too, and
+  // `limit` is the request's limit, not the connect limit that ran out.
+  let message = if error.is_connect() {
     format!(
       "Could not connect to Dopbase at {base_url}.\n\
-Check that the server is running and verify the active endpoint with `dopbase client status`."
+Check that the server is running and verify the active server with `dopbase status`."
+    )
+  } else if error.is_timeout() {
+    format!(
+      "Dopbase at {base_url} did not respond within {}.\n\
+Check the network connection and that the server is running, then try again.",
+      describe_limit(limit)
     )
   } else {
     format!(
@@ -519,10 +803,22 @@ Check DNS, TLS, proxy, and network settings, then try again."
   if classify_availability {
     return AvailabilityError::new(message).into();
   }
-  if connection_refused(&error) {
+  if connection_refused(error) {
     return UnreachableError { message }.into();
   }
   anyhow::anyhow!(message)
+}
+
+/// `30 seconds`, `1 second` or `15 minutes`.
+fn describe_limit(limit: Duration) -> String {
+  let seconds = limit.as_secs();
+  let (count, unit) = if seconds >= 60 && seconds.is_multiple_of(60) {
+    (seconds / 60, "minute")
+  } else {
+    (seconds, "second")
+  };
+  let plural = if count == 1 { "" } else { "s" };
+  format!("{count} {unit}{plural}")
 }
 
 /// The address refused the connection, so nothing is listening there.
@@ -564,17 +860,36 @@ async fn read_limited_response(
   }
   Ok(body)
 }
+/// The credential for the active server, after checking that a server a
+/// project file named may receive it.
 pub fn credential(server: &ResolvedServer) -> Result<Credential> {
-  credential_from_sources(env::var(ENV_TOKEN), || session::load(server))
+  trust::ensure(server)?;
+  saved_credential(server)
 }
 
+/// The credential without the trust check, for showing status. Its token
+/// must not be sent unless [`trust::is_trusted`] says so.
+pub fn saved_credential(server: &ResolvedServer) -> Result<Credential> {
+  let folder = server.project_file.as_ref().map(|file| file.folder.clone());
+  credential_from_sources(
+    env::var(ENV_TOKEN),
+    folder,
+    |folder| session::load_slot(server, Slot::Folder(folder)),
+    || session::load(server),
+  )
+}
+
+/// `DOPBASE_TOKEN`, then the token saved for `folder`, then your login.
 #[doc(hidden)]
-pub fn credential_from_sources<F>(
+pub fn credential_from_sources<F, G>(
   environment: Result<String, env::VarError>,
-  saved: F,
+  folder: Option<PathBuf>,
+  folder_token: F,
+  saved: G,
 ) -> Result<Credential>
 where
-  F: FnOnce() -> Result<Option<session::StoredSession>>,
+  F: FnOnce(&std::path::Path) -> Result<Option<session::StoredSession>>,
+  G: FnOnce() -> Result<Option<session::StoredSession>>,
 {
   match environment {
     Ok(token) => {
@@ -584,23 +899,31 @@ where
       return Ok(Credential {
         token: Some(token),
         source: CredentialSource::Environment,
-        email: None,
+        ..Credential::default()
       });
     }
     Err(env::VarError::NotUnicode(_)) => bail!("DOPBASE_TOKEN contains invalid Unicode"),
     Err(env::VarError::NotPresent) => {}
+  }
+  if let Some(folder) = folder
+    && let Some(stored) = folder_token(&folder)?
+  {
+    return Ok(Credential {
+      token: Some(stored.token),
+      source: CredentialSource::FolderToken,
+      email: stored.email,
+      folder: Some(folder),
+      fallback: saved()?.map(|login| login.token),
+    });
   }
   Ok(match saved()? {
     Some(session) => Credential {
       token: Some(session.token),
       source: CredentialSource::EncryptedSession,
       email: session.email,
+      ..Credential::default()
     },
-    None => Credential {
-      token: None,
-      source: CredentialSource::None,
-      email: None,
-    },
+    None => Credential::default(),
   })
 }
 
@@ -632,6 +955,28 @@ pub fn validate_runner_token(token: &str) -> Result<()> {
   }
   Ok(())
 }
+
+/// Where a new sign-in is saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveTo {
+  /// Your login for the server, used in every folder.
+  Login,
+  /// A token for the project folder the command runs in, used only there.
+  Folder,
+}
+
+pub fn save_to(
+  server: &ResolvedServer,
+  destination: SaveTo,
+  token: &str,
+  email: Option<&str>,
+) -> Result<()> {
+  match destination {
+    SaveTo::Login => save_credential(server, token, email),
+    SaveTo::Folder => save_folder_credential(server, token, email),
+  }
+}
+
 pub fn save_credential(
   server: &ResolvedServer,
   token: &str,
@@ -642,9 +987,22 @@ pub fn save_credential(
 pub fn remove_credential(server: &ResolvedServer) -> Result<bool> {
   session::remove(server)
 }
+
+/// Saves `token` for the project folder the command runs in.
+pub fn save_folder_credential(
+  server: &ResolvedServer,
+  token: &str,
+  email: Option<&str>,
+) -> Result<()> {
+  let file = server
+    .project_file
+    .as_ref()
+    .context("no project file applies here, so there is no folder to save a token for")?;
+  session::save_slot(server, Slot::Folder(&file.folder), token, email)
+}
 pub async fn login(
   server: &ResolvedServer,
-  save: bool,
+  save: Option<SaveTo>,
 ) -> Result<ApiClient> {
   if !io::stdin().is_terminal() {
     bail!("interactive login requires a terminal. Set DOPBASE_TOKEN for automation");
@@ -654,7 +1012,7 @@ pub async fn login(
   let request = client.request(
     Method::POST,
     api::auth::LOGIN,
-    Some(json!({"email":email,"password":password,"sessionKind":"cli"})),
+    Some(json!({"email":email,"password":password.as_str(),"sessionKind":"cli"})),
   );
   let data = tokio::select! {
     result = request => result?,
@@ -672,8 +1030,8 @@ pub async fn login(
     .get("email")
     .and_then(Value::as_str)
     .context("login response did not contain an email")?;
-  if save {
-    save_credential(server, &token, Some(email))?;
+  if let Some(save) = save {
+    save_to(server, save, &token, Some(email))?;
   }
   ApiClient::new(server, Some(token))
 }
@@ -683,28 +1041,30 @@ pub async fn login(
 /// endpoint keep the password prompt.
 pub async fn interactive_login(
   server: &ResolvedServer,
-  save: bool,
+  save: Option<SaveTo>,
 ) -> Result<ApiClient> {
   if !io::stdin().is_terminal() {
     bail!("interactive login requires a terminal. Set DOPBASE_TOKEN for automation");
   }
-  if prefers_browser_login(server).await {
+  if prefers_browser_login(server).await? {
     browser_login(server, false, save).await
   } else {
     login(server, save).await
   }
 }
 
-async fn prefers_browser_login(server: &ResolvedServer) -> bool {
-  let Ok(client) = ApiClient::new(server, None) else {
-    return false;
-  };
+/// A server that answers without the methods route predates it, so it gets
+/// the password prompt. A server that doesn't answer at all is an error:
+/// asking for a password would hide that it is down.
+async fn prefers_browser_login(server: &ResolvedServer) -> Result<bool> {
+  let client = ApiClient::new(server, None)?;
   match client.request(Method::GET, api::auth::METHODS, None).await {
-    Ok(methods) => {
+    Ok(methods) => Ok(
       methods.get("password").and_then(Value::as_bool) == Some(false)
-        || methods.get("sso").is_some_and(|sso| !sso.is_null())
-    }
-    Err(_) => false,
+        || methods.get("sso").is_some_and(|sso| !sso.is_null()),
+    ),
+    Err(error) if response_status(&error).is_some() => Ok(false),
+    Err(error) => Err(error),
   }
 }
 
@@ -713,7 +1073,7 @@ async fn prefers_browser_login(server: &ResolvedServer) -> bool {
 pub async fn browser_login(
   server: &ResolvedServer,
   open_browser: bool,
-  save: bool,
+  save: Option<SaveTo>,
 ) -> Result<ApiClient> {
   let client = ApiClient::new(server, None)?;
   let session = browser_approval(
@@ -732,8 +1092,8 @@ pub async fn browser_login(
     .get("email")
     .and_then(Value::as_str)
     .context("login response did not contain an email")?;
-  if save {
-    save_credential(server, &token, Some(email))?;
+  if let Some(save) = save {
+    save_to(server, save, &token, Some(email))?;
   }
   ApiClient::new(server, Some(token))
 }
@@ -885,7 +1245,7 @@ pub(crate) fn local_hostname() -> Option<String> {
   }
 }
 
-async fn prompt_login(server: &ResolvedServer) -> Result<(String, String)> {
+async fn prompt_login(server: &ResolvedServer) -> Result<(String, Zeroizing<String>)> {
   let server_url = server.url.clone();
   let mut prompt = tokio::task::spawn_blocking(move || prompt_credentials(&server_url));
   tokio::select! {
@@ -898,7 +1258,7 @@ async fn prompt_login(server: &ResolvedServer) -> Result<(String, String)> {
   }
 }
 
-fn prompt_credentials(server_url: &str) -> Result<(String, String)> {
+fn prompt_credentials(server_url: &str) -> Result<(String, Zeroizing<String>)> {
   eprintln!("Dopbase login\nServer: {server_url}\n");
   let email = prompt::email("Email:", CliCancelled::Login)?;
   let password = prompt::password("Password:", false, CliCancelled::Login)?;
@@ -931,26 +1291,57 @@ async fn acquire_human_client_with_credential(
   server: &ResolvedServer,
   credential: Credential,
 ) -> Result<HumanClient> {
-  if let Some(token) = credential.token {
+  let Credential {
+    token,
+    source,
+    fallback,
+    ..
+  } = credential;
+  if let Some(token) = token {
     if is_personal_token(&token) {
-      return Ok(HumanClient::PersonalToken(ApiClient::new(
+      let client = ApiClient::for_credential(
         server,
-        Some(token),
-      )?));
+        Credential {
+          token: Some(token),
+          source,
+          fallback,
+          ..Credential::default()
+        },
+      )?;
+      return Ok(HumanClient::PersonalToken(client));
     }
     let client = ApiClient::new(server, Some(token))?;
-    if client
-      .request(Method::GET, api::auth::SESSION, None)
-      .await
-      .is_ok()
+    let refused = match client.request(Method::GET, api::auth::SESSION, None).await {
+      Ok(_) => return Ok(HumanClient::Existing(client)),
+      // Only a refused credential leads to signing in again. A server that
+      // is down or failing is reported as that.
+      Err(error) => match refused_status(&error) {
+        Some(status) => status,
+        None => return Err(error),
+      },
+    };
+    // A folder token that can't act for a person, such as a runner token,
+    // steps aside for your login before anything asks you to sign in.
+    if source == CredentialSource::FolderToken
+      && let Some(login) = fallback
     {
-      return Ok(HumanClient::Existing(client));
+      eprintln!("Dopbase: this project's token can't do that, so your login is used instead.");
+      return Box::pin(acquire_human_client_with_credential(
+        server,
+        Credential {
+          token: Some(login),
+          source: CredentialSource::EncryptedSession,
+          ..Credential::default()
+        },
+      ))
+      .await;
     }
-    if credential.source == CredentialSource::Environment || !io::stdin().is_terminal() {
-      bail!("the configured Dopbase credential is invalid or expired");
+    if source == CredentialSource::Environment || !io::stdin().is_terminal() {
+      bail!(refused_credential(source, refused));
     }
   }
-  interactive_login(server, true)
+  // A new sign-in is saved as your login, never over a folder's token.
+  interactive_login(server, Some(SaveTo::Login))
     .await
     .map(HumanClient::NewlyAuthenticated)
 }
@@ -1011,7 +1402,7 @@ impl HumanClient {
         let request = client.request(
           Method::POST,
           api::auth::REAUTHENTICATE,
-          Some(json!({"password":password})),
+          Some(json!({"password":password.as_str()})),
         );
         tokio::select! {
           result = request => { result?; }
@@ -1032,7 +1423,9 @@ pub async fn recently_authenticated_client(server: &ResolvedServer) -> Result<Ap
     return authenticated_client(server, credential);
   }
   if !io::stdin().is_terminal() {
-    bail!("interactive password confirmation is required for plaintext secret access");
+    bail!(
+      "interactive password confirmation is required for plaintext secret access. Run this in a terminal, or set DOPBASE_TOKEN to a personal token"
+    );
   }
   acquire_human_client(server)
     .await?
@@ -1056,7 +1449,9 @@ pub(crate) async fn export_client(server: &ResolvedServer) -> Result<ApiClient> 
     _ => {}
   }
   if !io::stdin().is_terminal() {
-    bail!("interactive password confirmation is required for plaintext secret access");
+    bail!(
+      "interactive password confirmation is required for plaintext secret access. Run this in a terminal, or set DOPBASE_TOKEN to a runner or personal token"
+    );
   }
   acquire_human_client_with_credential(server, credential)
     .await?
@@ -1085,13 +1480,13 @@ pub(crate) async fn ensure_recent_authentication(client: &ApiClient) -> Result<(
     .request(
       Method::POST,
       api::auth::REAUTHENTICATE,
-      Some(json!({"password":password})),
+      Some(json!({"password":password.as_str()})),
     )
     .await?;
   Ok(())
 }
 
-async fn prompt_password_confirmation() -> Result<String> {
+async fn prompt_password_confirmation() -> Result<Zeroizing<String>> {
   eprintln!("Password confirmation required.");
   let mut prompt = tokio::task::spawn_blocking(|| {
     prompt::password("Password:", false, CliCancelled::PasswordConfirmation)
@@ -1115,8 +1510,8 @@ pub fn authenticated_client(
   server: &ResolvedServer,
   credential: Credential,
 ) -> Result<ApiClient> {
-  if let Some(token) = credential.token {
-    return ApiClient::new(server, Some(token));
+  if credential.token.is_some() {
+    return ApiClient::for_credential(server, credential);
   }
   bail!("Dopbase authentication is required. Run `dopbase login` first or set DOPBASE_TOKEN.")
 }

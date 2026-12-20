@@ -754,6 +754,7 @@ async fn http_and_a_missing_public_url_only_matter_off_this_machine() {
     // Only this machine connects: nothing to fix.
     ("http://localhost:8840", LoopbackDefault, "ok", "ok"),
     ("http://127.0.0.1:9000", Explicit, "ok", "ok"),
+    ("http://[::1]:9000", Explicit, "ok", "ok"),
     // Reachable over the network without TLS: critical.
     ("http://secrets.example.com", Explicit, "ok", "crit"),
     (
@@ -830,5 +831,217 @@ async fn secret_reads_by_ai_agents_are_not_counted_as_people() {
   assert_eq!(reads["aiAgents"], 1);
   assert_eq!(reads["people"], 0);
   assert_eq!(reads["runnerTokens"], 0);
+  state.db.close().await;
+}
+
+/// Moves the backup's file time `days` into the past, as if it was made then.
+fn age_backup(
+  state: &app::state::AppState,
+  key: &str,
+  days: u64,
+) {
+  let archive = state.config.data_dir.join("backups").join(key);
+  let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
+  std::fs::File::options()
+    .write(true)
+    .open(archive)
+    .unwrap()
+    .set_modified(then)
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_recent_backup_counts_the_secret_changes_made_since() {
+  let (_dir, state, router) = test_app().await;
+  let (root, environments) = instance(&state, &router).await;
+  let dev = &environments["payments/dev"];
+  let (status_code, created) = send(
+    &router,
+    "POST",
+    "/api/v1/backups",
+    root.cli(),
+    Some(json!({})),
+  )
+  .await;
+  assert_eq!(status_code, 201, "{created}");
+  let key = created["data"]["key"].as_str().unwrap().to_owned();
+  put_secret(&router, &root, dev, "API_KEY").await;
+  put_secret(&router, &root, dev, "DB_URL").await;
+
+  for (days, value) in [(1, "1 day old"), (3, "3 days old")] {
+    age_backup(&state, &key, days);
+    let data = status(&router, &root).await;
+    let age = check(&data, "backup.age");
+    assert_eq!(age["status"], "ok", "{age}");
+    assert_eq!(age["value"], value, "{age}");
+    assert!(
+      age["detail"].as_str().unwrap().contains("changed 2 times"),
+      "{age}"
+    );
+  }
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn more_than_three_expiring_tokens_are_summed_up_after_the_first_three() {
+  let (_dir, state, router) = test_app().await;
+  let (root, environments) = instance(&state, &router).await;
+  let prod = &environments["payments/prod"];
+  for (name, expires) in [("a", "1d"), ("b", "2d"), ("c", "3d"), ("d", "4d")] {
+    let (status_code, body) = send(
+      &router,
+      "POST",
+      &format!("/api/v1/environments/{prod}/tokens"),
+      root.cli(),
+      Some(json!({"name":name,"role":"runner","expiresIn":expires})),
+    )
+    .await;
+    assert_eq!(status_code, 201, "{body}");
+  }
+
+  let data = status(&router, &root).await;
+  let tokens = check(&data, "tokens.expiring");
+
+  assert_eq!(tokens["title"], "4 tokens expire this week", "{tokens}");
+  assert!(
+    tokens["detail"]
+      .as_str()
+      .unwrap()
+      .starts_with("a · prod, b · prod, c · prod and 1 more stop working on"),
+    "{tokens}"
+  );
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn https_behind_trusted_proxies_says_how_many() {
+  let (_dir, state, _) = app_with_public_url(
+    "https://secrets.example.com",
+    app::config::PublicUrlSource::Explicit,
+  )
+  .await;
+  let mut proxied = state.clone();
+  proxied.config = std::sync::Arc::new(app::config::ServerConfig {
+    trusted_proxies: vec![
+      "10.0.0.0/8".parse().unwrap(),
+      "192.168.0.0/16".parse().unwrap(),
+    ],
+    ..(*state.config).clone()
+  });
+  let router = app::server::router(proxied);
+  let (root, _) = instance(&state, &router).await;
+
+  let data = status(&router, &root).await;
+
+  let https = check(&data, "config.https");
+  assert_eq!(https["status"], "ok", "{https}");
+  assert_eq!(https["value"], "through 2 trusted proxies", "{https}");
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn a_database_kept_outside_the_data_directory_counts_toward_disk_use() {
+  let outside = TempDir::new().unwrap();
+  let data = TempDir::new().unwrap();
+  let config = ServerConfig {
+    data_dir: data.path().to_path_buf(),
+    database_url: format!("sqlite://{}", outside.path().join("dopbase.db").display()),
+    master_key: app::config::MasterKeyConfig {
+      provider: "file".into(),
+      path: data.path().join("master.key"),
+    },
+    features: app::services::features::Features::all(),
+    ..ServerConfig::default()
+  };
+  let state = server::build_setup_state(config).await.unwrap();
+  let router = server::router(state.clone());
+  let (root, _) = instance(&state, &router).await;
+
+  let report = status(&router, &root).await;
+
+  let database = report["health"]["database"]["sizeBytes"].as_u64().unwrap();
+  let used = report["health"]["disk"]["usedBytes"].as_u64().unwrap();
+  assert!(used >= database, "{used} < {database}");
+  state.db.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_data_directory_leaves_disk_use_out() {
+  if !crate::permissions::enforced() {
+    return;
+  }
+  use std::os::unix::fs::PermissionsExt;
+  let (dir, state, router) = test_app().await;
+  let (root, _) = instance(&state, &router).await;
+  let locked = dir.path().join("locked");
+  std::fs::create_dir(&locked).unwrap();
+  std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+  let data = status(&router, &root).await;
+
+  std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+  assert!(data["health"]["disk"].is_null(), "{data}");
+  assert!(data["health"]["database"]["sizeBytes"].as_u64().unwrap() > 0);
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn an_account_check_that_cannot_run_is_reported_as_a_warning() {
+  let (_dir, state, router) = test_app().await;
+  let (root, _) = instance(&state, &router).await;
+  sqlx::query("ALTER TABLE agents RENAME TO agents_away")
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+
+  let data = status(&router, &root).await;
+
+  let split = check(&data, "accounts.split");
+  assert_eq!(split["status"], "warn", "{split}");
+  assert_eq!(split["title"], "Couldn't check accounts", "{split}");
+  assert_eq!(check(&data, "database.ping")["status"], "ok");
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn an_older_off_site_copy_says_how_long_ago_it_was_made() {
+  let (_dir, state, router) = test_app().await;
+  let (root, environments) = instance(&state, &router).await;
+  put_secret(&router, &root, &environments["payments/dev"], "API_KEY").await;
+  let (status_code, created) = send(
+    &router,
+    "POST",
+    "/api/v1/backups",
+    root.cli(),
+    Some(json!({})),
+  )
+  .await;
+  assert_eq!(status_code, 201, "{created}");
+  let key = created["data"]["key"].as_str().unwrap().to_owned();
+  let (status_code, _) = send(
+    &router,
+    "GET",
+    &format!("/api/v1/backups/{key}"),
+    root.cli(),
+    None,
+  )
+  .await;
+  assert_eq!(status_code, 200);
+  // Backdating sealed records needs the guard trigger out of the way.
+  sqlx::query("DROP TRIGGER audit_events_sealed_immutable")
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+  let three_days_ago = chrono::Utc::now() - chrono::Duration::days(3);
+  sqlx::query("UPDATE audit_events SET created_at = ? WHERE action = 'backup.downloaded'")
+    .bind(three_days_ago.to_rfc3339())
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+
+  let data = status(&router, &root).await;
+  assert_eq!(check(&data, "backup.offsite")["status"], "ok");
+  assert_eq!(check(&data, "backup.offsite")["value"], "3 days ago");
   state.db.close().await;
 }

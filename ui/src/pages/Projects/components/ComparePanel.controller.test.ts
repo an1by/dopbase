@@ -115,7 +115,7 @@ afterEach(() => {
 });
 
 describe("useComparePanelController — which environments", () => {
-  it("starts with one environment and takes at most three", async () => {
+  it("starts by comparing the first other environment", () => {
     const { c } = panel(prod, [prod, staging, dev, qa, uat]);
 
     expect(c.selected.value.map((env) => env.name)).toEqual(["staging"]);
@@ -124,20 +124,30 @@ describe("useComparePanelController — which environments", () => {
       ["env_staging"],
       expect.any(AbortSignal),
     );
+  });
 
+  it("takes at most three environments", () => {
+    const { c } = panel(prod, [prod, staging, dev, qa, uat]);
     c.add("env_dev");
     c.add("env_qa");
+
+    expect(c.canAdd.value).toBe(false);
+    c.add("env_uat");
     expect(c.selected.value.map((env) => env.name)).toEqual([
       "staging",
       "dev",
       "qa",
     ]);
-    expect(c.canAdd.value).toBe(false);
-    c.add("env_uat");
-    expect(c.selected.value).toHaveLength(3);
+  });
+
+  it("offers a removed environment again", async () => {
+    const { c } = panel(prod, [prod, staging, dev, qa, uat]);
+    c.add("env_dev");
+    c.add("env_qa");
 
     c.remove("env_dev");
     await nextTick();
+
     expect(c.canAdd.value).toBe(true);
     expect(c.addable.value.map((env) => env.name)).toEqual(["dev", "uat"]);
   });
@@ -155,17 +165,12 @@ describe("useComparePanelController — which environments", () => {
   it("swaps the old base in when the base changes", async () => {
     const { c, baseRef } = panel();
     c.add("env_dev");
-    await vi.waitFor(() => expect(c.result.value).not.toBeNull());
-    vi.mocked(compareApi.compareEnvironments).mockReturnValueOnce(
-      new Promise(() => {}),
-    );
+    await nextTick();
 
     baseRef.value = staging;
     await nextTick();
 
     expect(c.selected.value.map((env) => env.name)).toEqual(["prod", "dev"]);
-    // The old table read against prod, so it goes until staging's arrives.
-    expect(c.result.value).toBeNull();
     await vi.waitFor(() =>
       expect(compareApi.compareEnvironments).toHaveBeenLastCalledWith(
         "env_staging",
@@ -174,10 +179,90 @@ describe("useComparePanelController — which environments", () => {
       ),
     );
   });
+
+  it("drops the old table when the base changes", async () => {
+    const { c, baseRef } = panel();
+    await vi.waitFor(() => expect(c.result.value).not.toBeNull());
+    vi.mocked(compareApi.compareEnvironments).mockReturnValueOnce(
+      new Promise(() => {}),
+    );
+
+    baseRef.value = staging;
+    await nextTick();
+
+    // The old table read against prod, so it goes until staging's arrives.
+    expect(c.result.value).toBeNull();
+  });
+
+  it("keeps the old table while columns change", async () => {
+    const { c } = panel();
+    await vi.waitFor(() => expect(c.result.value).not.toBeNull());
+    vi.mocked(compareApi.compareEnvironments).mockReturnValueOnce(
+      new Promise(() => {}),
+    );
+
+    c.add("env_dev");
+    await nextTick();
+
+    expect(c.result.value).toEqual(result);
+  });
+});
+
+describe("useComparePanelController — base and list changes", () => {
+  it("keeps the columns when the new base wasn't compared", async () => {
+    const { c, baseRef } = panel(prod, [prod, staging, dev, qa]);
+
+    baseRef.value = dev;
+    await nextTick();
+
+    expect(c.selected.value.map((env) => env.name)).toEqual(["staging"]);
+  });
+
+  it("forgets an environment that left the list", async () => {
+    const { c, listRef } = panel();
+    c.add("env_dev");
+    await nextTick();
+
+    listRef.value = [prod, staging];
+    await nextTick();
+    listRef.value = [prod, staging, dev];
+    await nextTick();
+
+    expect(c.selected.value.map((env) => env.name)).toEqual(["staging"]);
+  });
+
+  it("starts another project from its own first environment", async () => {
+    const { c, baseRef, listRef } = panel();
+    c.add("env_dev");
+    await nextTick();
+
+    const other = environment("env_x", "x", { projectId: "prj_other" });
+    const otherStaging = environment("env_y", "y", { projectId: "prj_other" });
+    listRef.value = [other, otherStaging];
+    baseRef.value = other;
+    await nextTick();
+
+    expect(c.selected.value.map((env) => env.name)).toEqual(["y"]);
+  });
+
+  it("opens nothing for a cell that can't be filled", async () => {
+    const { c } = panel();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(4));
+    const row = c.rows.value.find(
+      (candidate) => candidate.key === "STRIPE_KEY",
+    )!;
+
+    c.openFill(row, row.base);
+    await c.confirmFill();
+
+    expect(c.fillDialog.value).toBeNull();
+    expect(compareApi.copySecret).not.toHaveBeenCalled();
+    expect(secretsApi.setSecret).not.toHaveBeenCalled();
+  });
 });
 
 describe("useComparePanelController — rows", () => {
-  it("reads every cell against the base and lists differences first", async () => {
+  it("reads every cell against the base", async () => {
     const { c } = panel();
     await vi.waitFor(() => expect(c.rows.value).toHaveLength(4));
 
@@ -193,20 +278,38 @@ describe("useComparePanelController — rows", () => {
       STRIPE_KEY: ["base-set", "differs", "same"],
       API_URL: ["base-set", "same", "same"],
     });
+  });
+
+  it("shows only the differences to start", async () => {
+    const { c } = panel();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(4));
+
     expect(c.visibleRows.value.map((row) => row.key)).toEqual([
       "FEATURE_FLAGS",
       "SENTRY_DSN",
       "STRIPE_KEY",
     ]);
+  });
+
+  it("counts each kind of difference", async () => {
+    const { c } = panel();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(4));
+
     expect(c.summary.value).toEqual({
       missingInBase: 1,
       missingElsewhere: 1,
       differs: 1,
       same: 1,
     });
+  });
+
+  it("filters all keys by name, ignoring case", async () => {
+    const { c } = panel();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(4));
 
     c.view.value = "all";
-    c.filter.value = "api";
+    c.filter.value = " Api ";
+
     expect(c.visibleRows.value.map((row) => row.key)).toEqual(["API_URL"]);
   });
 
@@ -294,7 +397,7 @@ describe("useComparePanelController — filling a Not set cell", () => {
     ]);
   });
 
-  it("saves a value of its own", async () => {
+  it("asks for a value before saving one of its own", async () => {
     const { c } = panel();
     await vi.waitFor(() => expect(c.rows.value).toHaveLength(4));
     const flags = c.rows.value.find((r) => r.key === "FEATURE_FLAGS")!;
@@ -302,18 +405,67 @@ describe("useComparePanelController — filling a Not set cell", () => {
     c.fillDialog.value!.choice = "own";
 
     await c.confirmFill();
+
     expect(c.fillError.value).toBe(
       "Enter a value, or match another environment.",
     );
     expect(secretsApi.setSecret).not.toHaveBeenCalled();
+  });
 
+  it("saves a value of its own", async () => {
+    const { c } = panel();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(4));
+    const flags = c.rows.value.find((r) => r.key === "FEATURE_FLAGS")!;
+    c.openFill(flags, flags.base);
+    c.fillDialog.value!.choice = "own";
     c.fillDialog.value!.value = "beta";
+
     await c.confirmFill();
     expect(secretsApi.setSecret).toHaveBeenCalledWith(
       "env_prod",
       "FEATURE_FLAGS",
       "beta",
       { createOnly: true },
+    );
+    expect(compareApi.copySecret).not.toHaveBeenCalled();
+    expect(c.fillDialog.value).toBeNull();
+  });
+
+  it("asks for a file before uploading one", async () => {
+    const { c } = panel();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(4));
+    const flags = c.rows.value.find((r) => r.key === "FEATURE_FLAGS")!;
+    c.openFill(flags, flags.base);
+    c.fillDialog.value!.choice = "file";
+
+    await c.confirmFill();
+
+    expect(c.fillError.value).toBe(
+      "Choose a file to upload, or match another environment.",
+    );
+    expect(secretsApi.setSecret).not.toHaveBeenCalled();
+  });
+
+  it("saves an uploaded file, with its name and encoding", async () => {
+    const { c } = panel();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(4));
+    const flags = c.rows.value.find((r) => r.key === "FEATURE_FLAGS")!;
+    c.openFill(flags, flags.base);
+    c.fillDialog.value!.choice = "file";
+    c.fillDialog.value!.file = {
+      name: "flags.json",
+      size: 2,
+      encoding: "text",
+      value: "{}",
+    };
+    // A value typed before switching to a file is not what gets saved.
+    c.fillDialog.value!.value = "typed-first";
+    await c.confirmFill();
+    expect(secretsApi.setSecret).toHaveBeenCalledWith(
+      "env_prod",
+      "FEATURE_FLAGS",
+      "{}",
+      { createOnly: true, file: { name: "flags.json", encoding: "text" } },
     );
     expect(compareApi.copySecret).not.toHaveBeenCalled();
     expect(c.fillDialog.value).toBeNull();

@@ -171,4 +171,7 @@ pub struct DeviceRequestDetails {
   /// at most. It also ends after a shorter stretch without use.
   #[schema(example = 90)]
   pub session_days: u32,
+  /// How many minutes approving a confirmation keeps recent authentication valid.
+  #[schema(example = 60)]
+  pub reauth_interval_minutes: u32,
 }

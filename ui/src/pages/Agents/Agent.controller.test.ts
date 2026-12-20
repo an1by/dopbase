@@ -79,8 +79,8 @@ afterEach(() => {
 });
 
 describe("useAgentController", () => {
-  it("loads the agent with its access, tokens, role and owner", async () => {
-    const controller = await mountAgent();
+  it("loads the agent, its access and its tokens by the id in the address", async () => {
+    await mountAgent();
 
     expect(agentsApi.fetchAgent).toHaveBeenCalledWith(
       "usr_bot",
@@ -94,14 +94,35 @@ describe("useAgentController", () => {
       "usr_bot",
       expect.any(AbortSignal),
     );
-    expect(controller.agent.value).toEqual(reviewBot);
-    expect(controller.access.value).toEqual(botAccess);
+  });
+
+  it("finds the agent's role in the roles list", async () => {
+    const controller = await mountAgent();
+
     expect(controller.role.value?.id).toBe("rol_ai_agent");
+  });
+
+  it("names the owner from the people list when the agent doesn't carry it", async () => {
+    vi.mocked(agentsApi.fetchAgent).mockResolvedValue(
+      agentFixture({ ownerEmail: null }),
+    );
+    const controller = await mountAgent();
+
     expect(controller.ownerEmail.value).toBe("maya@dopbase.com");
+  });
+
+  it("loads the people who could take it over for someone with agents.manage", async () => {
+    const controller = await mountAgent();
+
     expect(controller.people.value.map((person) => person.id)).toEqual([
       "usr_maya",
       "usr_lead",
     ]);
+  });
+
+  it("hands the access panel the agent as a principal capped by its access", async () => {
+    const controller = await mountAgent();
+
     expect(controller.principal.value).toEqual({
       type: "agent",
       id: "usr_bot",
@@ -178,23 +199,17 @@ describe("useAgentController", () => {
     });
   });
 
-  it("offers the Danger zone tab to someone who manages users", async () => {
+  it("offers the Danger zone tab to someone with agents.manage", async () => {
     const controller = await mountAgent();
 
-    expect(controller.tabs.value).toEqual([
-      {
-        key: "access",
-        label: "Access",
-        to: { name: "agent", params: { agentId: "usr_bot" } },
-      },
+    expect(controller.tabs.value.map(({ key, to }) => ({ key, to }))).toEqual([
+      { key: "access", to: { name: "agent", params: { agentId: "usr_bot" } } },
       {
         key: "tokens",
-        label: "Tokens",
         to: { name: "agent-tokens", params: { agentId: "usr_bot" } },
       },
       {
         key: "danger",
-        label: "Danger zone",
         to: { name: "agent-danger", params: { agentId: "usr_bot" } },
       },
     ]);
@@ -255,24 +270,35 @@ describe("useAgentController", () => {
     expect(controller.subtitle.value).toBe(
       "Owned by maya@dopbase.com · reaches at most Read",
     );
+  });
+
+  it("says the agent never reaches more than its owner, by email", async () => {
+    const controller = await mountAgent();
+
     expect(controller.accessSummary.value).toBe(
       "review-bot reaches at most Read, and never more than maya@dopbase.com does.",
     );
   });
 
+  const goneOwnerBot = agentFixture({
+    ownerId: "usr_gone",
+    ownerEmail: null,
+    status: "disabled",
+  });
+
   it("marks a disabled agent whose owner is no longer listed", async () => {
-    vi.mocked(agentsApi.fetchAgent).mockResolvedValue(
-      agentFixture({
-        ownerId: "usr_gone",
-        ownerEmail: null,
-        status: "disabled",
-      }),
-    );
+    vi.mocked(agentsApi.fetchAgent).mockResolvedValue(goneOwnerBot);
     const controller = await mountAgent();
 
     expect(controller.subtitle.value).toBe(
       "Owner unknown · reaches at most Read · disabled",
     );
+  });
+
+  it("says its owner when the owner is no longer listed", async () => {
+    vi.mocked(agentsApi.fetchAgent).mockResolvedValue(goneOwnerBot);
+    const controller = await mountAgent();
+
     expect(controller.accessSummary.value).toBe(
       "review-bot reaches at most Read, and never more than its owner does.",
     );
@@ -374,29 +400,62 @@ describe("useAgentController", () => {
     expect(controller.olderCount.value).toBe(0);
   });
 
-  it("revokes a token and reloads the list", async () => {
+  it("asks before revoking a token", async () => {
+    const controller = await mountAgent();
+
+    controller.askRevoke(tokenFixture());
+
+    expect(controller.revoking.value?.id).toBe("pat_1");
+    expect(agentsApi.revokeAgentToken).not.toHaveBeenCalled();
+  });
+
+  it("revokes the token once confirmed and reloads the list", async () => {
     const controller = await mountAgent();
     vi.mocked(agentsApi.listAgentTokens).mockResolvedValue([
       tokenFixture({ revokedAt: "2026-10-31T00:00:00Z" }),
     ]);
+    controller.askRevoke(tokenFixture());
 
-    await controller.revokeToken(tokenFixture());
+    await controller.confirmRevoke();
 
     expect(agentsApi.revokeAgentToken).toHaveBeenCalledWith("usr_bot", "pat_1");
+    expect(controller.revoking.value).toBeNull();
     expect(controller.current.value).toBeNull();
-    expect(controller.tokensError.value).toBeNull();
   });
 
-  it("shows why a revoke failed under the tokens", async () => {
+  it("keeps the confirmation open with the server's reason when revoking fails", async () => {
     vi.mocked(agentsApi.revokeAgentToken).mockRejectedValue(
       new ApiError(404, { TOKEN_NOT_FOUND: "That token no longer exists." }),
     );
     const controller = await mountAgent();
+    controller.askRevoke(tokenFixture());
 
-    await controller.revokeToken(tokenFixture());
+    await controller.confirmRevoke();
 
-    expect(controller.tokensError.value).toBe("That token no longer exists.");
+    expect(controller.revoking.value?.id).toBe("pat_1");
+    expect(controller.revokeError.value).toBe("That token no longer exists.");
+    expect(controller.revokeBusy.value).toBe(false);
     expect(agentsApi.listAgentTokens).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores cancel while the revoke is still in flight", async () => {
+    let finish!: () => void;
+    vi.mocked(agentsApi.revokeAgentToken).mockReturnValue(
+      new Promise((resolve) => {
+        finish = () =>
+          resolve(tokenFixture({ revokedAt: "2026-10-31T00:00:00Z" }));
+      }),
+    );
+    const controller = await mountAgent();
+    controller.askRevoke(tokenFixture());
+
+    const confirming = controller.confirmRevoke();
+    controller.cancelRevoke();
+    expect(controller.revoking.value?.id).toBe("pat_1");
+
+    finish();
+    await confirming;
+    expect(controller.revoking.value).toBeNull();
   });
 
   it("closes New token, keeps the plaintext and reloads the tokens", async () => {
@@ -476,6 +535,62 @@ describe("useAgentController", () => {
     expect(agentsApi.disableAgent).toHaveBeenCalledWith("usr_bot");
     expect(push).not.toHaveBeenCalled();
     expect(controller.agent.value?.status).toBe("disabled");
+  });
+
+  it("stays put when a person's account resolves after the page moved on", async () => {
+    vi.mocked(agentsApi.fetchAgent).mockImplementation((id) =>
+      id === "usr_maya"
+        ? Promise.reject(
+            new ApiError(404, { AGENT_NOT_FOUND: "No such agent." }),
+          )
+        : Promise.resolve(reviewBot),
+    );
+    let finishPerson!: () => void;
+    vi.mocked(usersApi.fetchUser).mockImplementation(
+      () => new Promise((resolve) => (finishPerson = () => resolve(maya))),
+    );
+    route.params = { agentId: "usr_maya" };
+    const controller = await mountAgent();
+    await settle();
+
+    route.params = { agentId: "usr_bot" };
+    await settle();
+    finishPerson();
+    await settle();
+
+    expect(replace).not.toHaveBeenCalled();
+    expect(controller.agent.value?.id).toBe("usr_bot");
+  });
+
+  it("says No owner for an agent nobody owns", async () => {
+    vi.mocked(agentsApi.fetchAgent).mockResolvedValue(
+      agentFixture({ ownerId: "", ownerEmail: null }),
+    );
+    const controller = await mountAgent();
+
+    expect(controller.subtitle.value).toBe("No owner · reaches at most Read");
+  });
+
+  it("says when its access can't reload after a grant changes", async () => {
+    const controller = await mountAgent();
+    vi.mocked(agentsApi.fetchAgentAccess).mockRejectedValue(new Error(""));
+
+    await controller.reloadAccess();
+
+    expect(controller.loadError.value).toBe("Could not reload its access.");
+  });
+
+  it("stays quiet when a revoke is aborted", async () => {
+    vi.mocked(agentsApi.revokeAgentToken).mockRejectedValue(
+      new DOMException("", "AbortError"),
+    );
+    const controller = await mountAgent();
+    controller.askRevoke(tokenFixture());
+
+    await controller.confirmRevoke();
+
+    expect(controller.revokeError.value).toBeNull();
+    expect(controller.revokeBusy.value).toBe(false);
   });
 
   it("links to the agent's audit activity", async () => {

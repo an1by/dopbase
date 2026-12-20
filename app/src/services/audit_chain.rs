@@ -28,7 +28,7 @@ use std::{
   time::Duration,
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row, SqlitePool, sqlite::SqliteConnection};
 
@@ -43,49 +43,47 @@ const VERIFY_PAGE: i64 = 500;
 pub const GENESIS: &str = "";
 
 /// A record as stored in `audit_events`, including its chain columns.
-#[derive(sqlx::FromRow)]
+/// Serialized, it is one line of an archive file: every stored column in
+/// the camelCase shape the audit list API returns.
+///
+/// Fields are declared in the order of their JSON keys, which is the order
+/// archive lines have always had (sorted, as `json!` wrote them). sqlx reads
+/// columns by name, so the order here is free to follow the file format.
+#[derive(sqlx::FromRow, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Record {
-  id: String,
-  actor_type: String,
+  action: String,
   actor_id: Option<String>,
   actor_label: Option<String>,
-  action: String,
-  project_id: Option<String>,
-  environment_id: Option<String>,
-  resource_type: Option<String>,
-  resource_id: Option<String>,
-  ip_address: Option<String>,
-  metadata: String,
+  actor_type: String,
   created_at: String,
-  seq: Option<i64>,
+  environment_id: Option<String>,
+  id: String,
+  ip_address: Option<String>,
+  #[serde(serialize_with = "stored_json")]
+  metadata: String,
   prev_hash: Option<String>,
+  project_id: Option<String>,
   record_hash: Option<String>,
+  resource_id: Option<String>,
+  resource_type: Option<String>,
+  seq: Option<i64>,
+}
+
+/// Metadata is stored as JSON text. An archive line embeds it as JSON, or
+/// as a string when the stored text does not parse.
+fn stored_json<S: serde::Serializer>(
+  text: &str,
+  serializer: S,
+) -> Result<S::Ok, S::Error> {
+  use serde::Serialize;
+  match serde_json::from_str::<Value>(text) {
+    Ok(value) => value.serialize(serializer),
+    Err(_) => serializer.serialize_str(text),
+  }
 }
 
 impl Record {
-  /// The record as retention archives it: every stored column, chain fields
-  /// included, in the same camelCase shape the audit list API returns.
-  fn archived(&self) -> Value {
-    json!({
-      "id": self.id,
-      "actorType": self.actor_type,
-      "actorId": self.actor_id,
-      "actorLabel": self.actor_label,
-      "action": self.action,
-      "projectId": self.project_id,
-      "environmentId": self.environment_id,
-      "resourceType": self.resource_type,
-      "resourceId": self.resource_id,
-      "ipAddress": self.ip_address,
-      "metadata": serde_json::from_str::<Value>(&self.metadata)
-        .unwrap_or_else(|_| Value::String(self.metadata.clone())),
-      "createdAt": self.created_at,
-      "seq": self.seq,
-      "prevHash": self.prev_hash,
-      "recordHash": self.record_hash,
-    })
-  }
-
   /// The stored values the chain hashes, borrowed from this record.
   fn entry(&self) -> AuditEntry<'_> {
     AuditEntry {
@@ -414,9 +412,7 @@ async fn verify_snapshot(connection: &mut SqliteConnection) -> Result<ChainRepor
     }
     for record in page {
       let seq = record.seq.unwrap_or_default();
-      let expected_prev = previous
-        .as_ref()
-        .map_or(GENESIS.to_owned(), |(_, hash)| hash.clone());
+      let expected_prev = previous.as_ref().map_or(GENESIS, |(_, hash)| hash.as_str());
       let reason = if previous
         .as_ref()
         .is_some_and(|(previous_seq, _)| seq != *previous_seq + 1)
@@ -425,7 +421,7 @@ async fn verify_snapshot(connection: &mut SqliteConnection) -> Result<ChainRepor
       } else if record.prev_hash.as_deref().unwrap_or(GENESIS) != expected_prev {
         Some("previous record hash does not match")
       } else if record.record_hash.as_deref()
-        != Some(record.entry().hash(seq, &expected_prev).as_str())
+        != Some(record.entry().hash(seq, expected_prev).as_str())
       {
         Some("record hash does not match its contents")
       } else {
@@ -434,7 +430,7 @@ async fn verify_snapshot(connection: &mut SqliteConnection) -> Result<ChainRepor
       if let Some(reason) = reason {
         report.broken = Some(ChainBreak {
           seq,
-          id: record.id.clone(),
+          id: record.id,
           reason: reason.into(),
         });
         report.ok = false;
@@ -442,10 +438,15 @@ async fn verify_snapshot(connection: &mut SqliteConnection) -> Result<ChainRepor
       }
       report.records += 1;
       report.head_seq = Some(seq);
-      report.head_hash = record.record_hash.clone();
-      previous = Some((seq, record.record_hash.clone().unwrap_or_default()));
+      // Moved once per record. The head hash is filled in after the walk.
+      previous = Some((seq, record.record_hash.unwrap_or_default()));
       after = Some(seq);
     }
+  }
+  // A record that passed its hash check has a hash, so the last verified
+  // record's is the head's. With none verified, `previous` is the anchor.
+  if report.records > 0 {
+    report.head_hash = previous.as_ref().map(|(_, hash)| hash.clone());
   }
   if let (None, Some((pruned_seq, pruned_hash))) = (&report.broken, &anchor)
     && !pruning_is_evidenced(connection, *pruned_seq, pruned_hash).await?
@@ -481,14 +482,40 @@ async fn pruning_is_evidenced(
   .bind(pruned_seq)
   .fetch_all(&mut *connection)
   .await?;
-  let newest = records.iter().find_map(|metadata| {
-    let value: Value = serde_json::from_str(metadata).ok()?;
-    let through_seq = value.get("throughSeq")?.as_i64()?;
-    let through_hash = value.get("throughHash")?.as_str()?.to_owned();
-    Some((through_seq, through_hash))
-  });
-  Ok(newest.is_some_and(|(seq, hash)| seq == pruned_seq && hash == pruned_hash))
+  // The newest record that carries both fields. Other keys are ignored, so
+  // records written by earlier releases (some with `null` for both) parse
+  // or are skipped exactly as before.
+  let newest = records
+    .iter()
+    .find_map(|metadata| serde_json::from_str::<PrunedThrough>(metadata).ok());
+  Ok(newest.is_some_and(|through| {
+    through.through_seq == pruned_seq && through.through_hash == pruned_hash
+  }))
 }
+
+/// Where a retention pass stopped. The `audit.pruned` record stores it and
+/// [`pruning_is_evidenced`] reads it back, so both sides share this type.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrunedThrough {
+  through_hash: String,
+  through_seq: i64,
+}
+
+/// The metadata of an `audit.pruned` record. Fields are in key order, the
+/// order `json!` wrote them in, so the stored text does not change.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrunedMetadata<'a> {
+  archive: &'a str,
+  from_seq: i64,
+  records: u64,
+  #[serde(flatten)]
+  through: &'a PrunedThrough,
+}
+
+/// Records one retention pass may remove.
+const PRUNE_BATCH: u32 = 5_000;
 
 /// How long the audit log is kept.
 ///
@@ -502,6 +529,10 @@ async fn pruning_is_evidenced(
 pub struct Retention {
   archive_dir: PathBuf,
   keep_days: u64,
+  /// Records one pass removes at most. A larger backlog takes several
+  /// passes, each with its own archive file, anchor and `audit.pruned`
+  /// record.
+  batch: u32,
 }
 
 impl Retention {
@@ -512,10 +543,21 @@ impl Retention {
     Self {
       archive_dir,
       keep_days,
+      batch: PRUNE_BATCH,
     }
   }
 
-  /// Archive and delete every record older than the retention window.
+  /// Passes of at most `records`, for tests that need several passes.
+  pub fn with_batch(
+    mut self,
+    records: u32,
+  ) -> Self {
+    self.batch = records.max(1);
+    self
+  }
+
+  /// Archive and delete the oldest records older than the retention
+  /// window, at most one batch of them.
   ///
   /// The caller's connection must hold SQLite's write lock. The work runs in
   /// a savepoint, so a failure part-way never leaves a deletion without its
@@ -525,10 +567,19 @@ impl Retention {
     &self,
     connection: &mut SqliteConnection,
   ) -> anyhow::Result<u64> {
+    self
+      .apply_pass(connection, &cutoff_for(self.keep_days))
+      .await
+  }
+
+  /// One pass of [`apply`](Self::apply) against a cutoff the caller fixed.
+  async fn apply_pass(
+    &self,
+    connection: &mut SqliteConnection,
+    cutoff: &str,
+  ) -> anyhow::Result<u64> {
     let mut savepoint = connection.begin().await?;
-    let pruned = self
-      .apply_before(&mut savepoint, &cutoff_for(self.keep_days))
-      .await?;
+    let pruned = self.apply_before(&mut savepoint, cutoff).await?;
     savepoint.commit().await?;
     Ok(pruned)
   }
@@ -546,13 +597,12 @@ impl Retention {
       return Ok(0);
     };
     let removed = chained.records;
-    let metadata = json!({
-      "records": chained.records,
-      "archive": chained.archive,
-      "fromSeq": chained.from_seq,
-      "throughSeq": chained.through_seq,
-      "throughHash": chained.through_hash,
-    });
+    let metadata = serde_json::to_string(&PrunedMetadata {
+      archive: &chained.archive,
+      from_seq: chained.from_seq,
+      records: chained.records,
+      through: &chained.through,
+    })?;
     append(
       connection,
       &AuditEntry {
@@ -566,7 +616,7 @@ impl Retention {
         resource_type: Some("audit"),
         resource_id: None,
         ip_address: None,
-        metadata: &metadata.to_string(),
+        metadata: &metadata,
         created_at: &chrono::Utc::now().stamp(),
       },
     )
@@ -580,9 +630,10 @@ impl Retention {
     cutoff: &str,
   ) -> anyhow::Result<Option<Pruned>> {
     let expired = sqlx::query_as::<_, Record>(&format!(
-      "SELECT {COLUMNS} FROM audit_events WHERE created_at < $1 ORDER BY seq"
+      "SELECT {COLUMNS} FROM audit_events WHERE created_at < $1 ORDER BY seq LIMIT $2"
     ))
     .bind(cutoff)
+    .bind(i64::from(self.batch))
     .fetch_all(&mut *connection)
     .await?;
     // Only the oldest contiguous run of records can be removed: an expired
@@ -613,7 +664,9 @@ impl Retention {
     // after a failed transaction rewrites the same file instead of leaving
     // two copies of one range for an offline verifier to double-count.
     let archive = format!("audit-{:06}-{:06}.jsonl", position(first), position(latest));
-    write_archive(&self.archive_dir, &archive, &prefix).await?;
+    let mut contents = Vec::new();
+    archive_lines(&mut contents, &prefix)?;
+    write_archive(&self.archive_dir, &archive, contents).await?;
     sqlx::query("DELETE FROM audit_events WHERE seq <= $1")
       .bind(position(latest))
       .execute(&mut *connection)
@@ -631,23 +684,32 @@ impl Retention {
       records: prefix.len() as u64,
       archive,
       from_seq: position(first),
-      through_seq: position(latest),
-      through_hash,
+      through: PrunedThrough {
+        through_hash,
+        through_seq: position(latest),
+      },
     }))
   }
 }
 
-/// Write records as JSON lines, owner-only, into the archive directory.
+/// Appends records to an archive as JSON lines.
+fn archive_lines(
+  contents: &mut Vec<u8>,
+  records: &[Record],
+) -> serde_json::Result<()> {
+  for record in records {
+    serde_json::to_writer(&mut *contents, record)?;
+    contents.push(b'\n');
+  }
+  Ok(())
+}
+
+/// Writes an archive's JSON lines, owner-only, into the archive directory.
 async fn write_archive(
   archive_dir: &Path,
   name: &str,
-  records: &[Record],
+  contents: Vec<u8>,
 ) -> anyhow::Result<()> {
-  let mut contents = Vec::new();
-  for record in records {
-    serde_json::to_writer(&mut contents, &record.archived())?;
-    contents.push(b'\n');
-  }
   let archive_dir = archive_dir.to_owned();
   let path = archive_dir.join(name);
   // Callers hold SQLite's write lock, so blocking file I/O stays off the
@@ -677,12 +739,34 @@ pub async fn archive_all(
   connection: &mut SqliteConnection,
   archive_dir: &Path,
 ) -> anyhow::Result<ArchivedLog> {
-  let records =
-    sqlx::query_as::<_, Record>(&format!("SELECT {COLUMNS} FROM audit_events ORDER BY seq"))
-      .fetch_all(&mut *connection)
-      .await?;
+  // Read a page at a time and written into the file's bytes as it comes,
+  // so only the archive itself is held in memory, never every record too.
+  // It runs inside the restore's one transaction and its file is named in
+  // the `backup.restored` record, so it can't be split into passes.
+  let mut contents = Vec::new();
+  let mut records: u64 = 0;
+  let mut after: Option<i64> = None;
+  loop {
+    let page = sqlx::query_as::<_, Record>(&format!(
+      "SELECT {COLUMNS} FROM audit_events WHERE ($1 IS NULL OR seq > $1) ORDER BY seq ASC LIMIT {VERIFY_PAGE}"
+    ))
+    .bind(after)
+    .fetch_all(&mut *connection)
+    .await?;
+    let Some(last) = page.last() else {
+      break;
+    };
+    // The schema gives every record a position. Without one the next page
+    // would start over from the beginning.
+    let Some(seq) = last.seq else {
+      anyhow::bail!("an audit record has no position");
+    };
+    after = Some(seq);
+    records += page.len() as u64;
+    archive_lines(&mut contents, &page)?;
+  }
   let head = head(connection).await?;
-  if records.is_empty() {
+  if records == 0 {
     return Ok(ArchivedLog {
       records: 0,
       archive: None,
@@ -693,9 +777,9 @@ pub async fn archive_all(
     "pre-restore-{}.jsonl",
     chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
   );
-  write_archive(archive_dir, &archive, &records).await?;
+  write_archive(archive_dir, &archive, contents).await?;
   Ok(ArchivedLog {
-    records: records.len() as u64,
+    records,
     archive: Some(archive),
     head,
   })
@@ -706,8 +790,7 @@ struct Pruned {
   records: u64,
   archive: String,
   from_seq: i64,
-  through_seq: i64,
-  through_hash: String,
+  through: PrunedThrough,
 }
 
 fn cutoff_for(keep_days: u64) -> String {
@@ -721,19 +804,31 @@ pub async fn apply_retention(
   pool: &SqlitePool,
   retention: &Retention,
 ) -> anyhow::Result<u64> {
-  let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-  let pruned = retention.apply(&mut transaction).await?;
-  transaction.commit().await?;
-  Ok(pruned)
+  // One cutoff for the whole run. Every record a pass appends is stamped
+  // after it, so each pass removes only records that were already there
+  // and the loop ends whatever the window is.
+  let cutoff = cutoff_for(retention.keep_days);
+  let mut total = 0;
+  loop {
+    // One pass per transaction, so the write lock is free between passes.
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let pruned = retention.apply_pass(&mut transaction, &cutoff).await?;
+    transaction.commit().await?;
+    total += pruned;
+    // A short pass means nothing expired is left at the front of the log.
+    if pruned < u64::from(retention.batch) {
+      return Ok(total);
+    }
+  }
 }
 
 /// Apply a retention policy every `period`, starting one period from now,
 /// until the returned task is aborted. Startup applies the policy itself,
 /// so the first pass here is not due yet.
 ///
-/// Running on a timer keeps one pass, one archive file, and one
-/// `audit.pruned` record per period. Pruning on every audit write would
-/// produce one of each per request once records start expiring. A failed
+/// Running on a timer keeps the archive files and `audit.pruned` records to
+/// one per pass of up to 5,000 records each period. Pruning on every audit
+/// write would produce one of each per request once records start expiring. A failed
 /// pass is logged and retried on the next tick; it never stops the server.
 pub fn spawn_retention(
   pool: SqlitePool,

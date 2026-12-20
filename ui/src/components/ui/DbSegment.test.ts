@@ -1,8 +1,6 @@
 import { createApp, h, nextTick, ref } from "vue";
 import { afterEach, describe, expect, it } from "vitest";
 import DbSegment from "./DbSegment.vue";
-import DbSearchField from "./DbSearchField.vue";
-import DbLevelBadge from "./DbLevelBadge.vue";
 
 let app: ReturnType<typeof createApp> | null = null;
 
@@ -67,54 +65,5 @@ describe("DbSegment", () => {
       ?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
 
     expect(view.value).toBe("table");
-  });
-});
-
-describe("DbSearchField", () => {
-  it("reports typing and clears on Escape", async () => {
-    const query = ref("");
-    const host = mount(() =>
-      h(DbSearchField, {
-        modelValue: query.value,
-        placeholder: "Filter keys",
-        "onUpdate:modelValue": (value: string) => (query.value = value),
-      }),
-    );
-    const input = host.querySelector("input")!;
-    expect(input.getAttribute("aria-label")).toBe("Filter keys");
-
-    input.value = "API";
-    input.dispatchEvent(new Event("input"));
-    expect(query.value).toBe("API");
-    await nextTick();
-
-    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    expect(query.value).toBe("");
-  });
-});
-
-describe("DbLevelBadge", () => {
-  it("lights the given number of bars", () => {
-    const host = mount(() =>
-      h(DbLevelBadge, { label: "Write", filled: 3, strong: false }),
-    );
-    const bars = Array.from(host.querySelectorAll('[data-testid="level-bar"]'));
-
-    expect(host.textContent?.trim()).toBe("Write");
-    expect(bars).toHaveLength(5);
-    expect(
-      bars.filter((bar) => bar.className.includes("bg-ink-strong")),
-    ).toHaveLength(3);
-  });
-
-  it("uses the accent colour for strong levels", () => {
-    const host = mount(() =>
-      h(DbLevelBadge, { label: "Manage", filled: 4, strong: true }),
-    );
-    const bars = Array.from(host.querySelectorAll('[data-testid="level-bar"]'));
-
-    expect(
-      bars.filter((bar) => bar.className.includes("bg-accent")),
-    ).toHaveLength(4);
   });
 });

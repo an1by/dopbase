@@ -20,16 +20,24 @@ import AccountMenu from "./AccountMenu.vue";
  * sheet on narrow screens, so both stay in sync. The sections arrive
  * already filtered by the capability map.
  */
-defineProps<{
+const props = defineProps<{
   sections: SidebarSection[];
   activePage: PageName | null;
+  /** The item just clicked, while its page loads. */
+  pendingPage?: PageName | null;
   email: string;
   roleName: string;
   showPersonalTokens: boolean;
+  cloudConsoleUrl: string | null;
   loggingOut: boolean;
 }>();
 
-const emit = defineEmits<{ logout: [] }>();
+const emit = defineEmits<{ logout: []; prefetch: [name: PageName] }>();
+
+/** The item drawn as current: the one just clicked, or the open page. */
+function shownAsCurrent(name: PageName): boolean {
+  return name === (props.pendingPage ?? props.activePage);
+}
 
 const icons: Record<PageName, Component> = {
   projects: FolderIcon,
@@ -63,16 +71,20 @@ const icons: Record<PageName, Component> = {
         :to="{ name: item.name }"
         class="group flex h-[34px] items-center gap-2.5 rounded-control px-2.5 text-sm font-medium leading-5 transition-colors pointer-coarse:min-h-11"
         :class="
-          item.name === activePage
+          shownAsCurrent(item.name)
             ? 'bg-accent-soft text-ink-strong'
             : 'text-ink hover:bg-raised hover:text-ink-strong'
         "
-        :aria-current="item.name === activePage ? 'page' : undefined">
+        :aria-current="item.name === activePage ? 'page' : undefined"
+        :data-pending="item.name === pendingPage || undefined"
+        @pointerenter="emit('prefetch', item.name)"
+        @focus="emit('prefetch', item.name)"
+        @touchstart.passive="emit('prefetch', item.name)">
         <component
           :is="icons[item.name]"
           class="h-4 w-4 shrink-0"
           :class="
-            item.name === activePage
+            shownAsCurrent(item.name)
               ? 'text-accent-strong'
               : 'text-ink-muted group-hover:text-ink-strong'
           " />
@@ -86,6 +98,7 @@ const icons: Record<PageName, Component> = {
       :email="email"
       :role-name="roleName"
       :show-personal-tokens="showPersonalTokens"
+      :cloud-console-url="cloudConsoleUrl"
       :logging-out="loggingOut"
       @logout="emit('logout')" />
   </div>

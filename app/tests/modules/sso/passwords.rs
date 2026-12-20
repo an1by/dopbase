@@ -275,13 +275,9 @@ async fn single_sign_on_confirms_an_account_without_a_password() {
     }
   };
 
-  // The provider reused an old sign-in, or did not say when it was.
+  // The provider reused an old sign-in.
   assert_eq!(
     reauth("stale", "sso-only-subject", Some(600)).await,
-    "/sso/confirmed?sso_error=reauth_not_fresh"
-  );
-  assert_eq!(
-    reauth("missing", "sso-only-subject", None).await,
     "/sso/confirmed?sso_error=reauth_not_fresh"
   );
   // Someone else signed in at the provider.
@@ -307,6 +303,12 @@ async fn single_sign_on_confirms_an_account_without_a_password() {
   .unwrap();
   assert_eq!(mismatch, "sso-only@dopbase.com");
 
+  // Providers that omit `auth_time` (such as Google and default Entra ID)
+  // still confirm the session.
+  assert_eq!(
+    reauth("missing", "sso-only-subject", None).await,
+    "/sso/confirmed"
+  );
   assert_eq!(
     reauth("fresh", "sso-only-subject", Some(0)).await,
     "/sso/confirmed"
@@ -328,6 +330,30 @@ async fn single_sign_on_confirms_an_account_without_a_password() {
   .await
   .unwrap();
   assert_eq!(method, "sso");
+}
+
+#[tokio::test]
+async fn requiring_single_sign_on_stops_confirming_with_a_password() {
+  let fixture = sso_fixture().await;
+  let (status, body) = set_required(&fixture, true).await;
+  assert_eq!(status, 200, "{body}");
+  // The member still has a password; single sign-on is how they get in now.
+  let (cookie, csrf) = sso_session(&fixture, "m1", "member-subject", "member@dopbase.com").await;
+
+  let (status, body, _) = send(
+    &fixture.router,
+    "POST",
+    "/api/v1/auth/reauthenticate",
+    &[&cookie],
+    Some(&csrf),
+    Some(json!({"password":"correct-horse-456"})),
+  )
+  .await;
+  assert_eq!(status, 403, "{body}");
+  assert!(
+    body["error"]["PASSWORD_LOGIN_DISABLED"].is_string(),
+    "{body}"
+  );
 }
 
 #[tokio::test]

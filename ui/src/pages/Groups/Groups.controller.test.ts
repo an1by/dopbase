@@ -62,26 +62,40 @@ beforeEach(() => {
 });
 
 describe("group rows", () => {
-  it("stacks three avatars and counts the rest", () => {
-    const row = toGroupRow(backend);
-    expect(row.preview.map((member) => member.email)).toEqual([
+  it("previews the first three members", () => {
+    expect(toGroupRow(backend).preview.map((member) => member.email)).toEqual([
       "maya@dopbase.com",
       "reader@dopbase.com",
       "sam@dopbase.com",
     ]);
-    expect(row.more).toBe(1);
-    expect(row.memberLabel).toBe("4 members");
-    expect(row.reach).toEqual(["payments"]);
-    expect(row.createdBy).toBe("lead@dopbase.com");
   });
 
-  it("shows an empty group with no access and a deleted creator", () => {
-    const row = toGroupRow(contractors);
-    expect(row.preview).toEqual([]);
-    expect(row.more).toBe(0);
-    expect(row.memberLabel).toBe("No members");
-    expect(row.reach).toEqual([]);
-    expect(row.createdBy).toBe("Unknown");
+  it("counts the members past the preview", () => {
+    expect(toGroupRow(backend).more).toBe(1);
+  });
+
+  it("counts nobody past the preview of an empty group", () => {
+    expect(toGroupRow(contractors).more).toBe(0);
+  });
+
+  it("labels a row by its member count", () => {
+    expect(toGroupRow(backend).memberLabel).toBe("4 members");
+  });
+
+  it("labels an empty group No members", () => {
+    expect(toGroupRow(contractors).memberLabel).toBe("No members");
+  });
+
+  it("lists where each grant reaches", () => {
+    expect(toGroupRow(backend).reach).toEqual(["payments"]);
+  });
+
+  it("names who made the group", () => {
+    expect(toGroupRow(backend).createdBy).toBe("lead@dopbase.com");
+  });
+
+  it("says Unknown when the account that made the group is gone", () => {
+    expect(toGroupRow(contractors).createdBy).toBe("Unknown");
   });
 
   it("calls an all-projects grant what it is", () => {
@@ -99,17 +113,29 @@ describe("group rows", () => {
 });
 
 describe("useGroupsController", () => {
-  it("loads groups and the people and agents who could join them", async () => {
+  it("lists a row per group", async () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupsController);
+    await controller.load();
+    expect(controller.rows.value.map((row) => row.group.id)).toEqual([
+      "grp_backend",
+      "grp_contractors",
+    ]);
+  });
+
+  it("asks for people and AI agents with users.view and agents.view_all", async () => {
     signInAs(["users.view", "agents.view_all", "groups.manage"]);
     const { controller } = mountController(useGroupsController);
     await controller.load();
-    expect(controller.rows.value.map((row) => row.group.name)).toEqual([
-      "Backend",
-      "Contractors",
+    expect(controller.people.value.map((person) => person.id)).toEqual([
+      "usr_root",
+      "usr_lead",
+      "usr_maya",
+      "usr_reader",
     ]);
-    expect(controller.people.value).toHaveLength(4);
-    expect(controller.agents.value).toEqual([reviewBot]);
-    expect(controller.canManage.value).toBe(true);
+    expect(controller.agents.value.map((agent) => agent.id)).toEqual([
+      "usr_bot",
+    ]);
   });
 
   it("doesn't ask for AI agents with users.view alone, which shows none", async () => {
@@ -130,7 +156,13 @@ describe("useGroupsController", () => {
     expect(controller.people.value).toEqual([]);
   });
 
-  it("hides the row menu from someone who can't manage groups", async () => {
+  it("lets someone with groups.manage manage groups", () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupsController);
+    expect(controller.canManage.value).toBe(true);
+  });
+
+  it("doesn't let someone without groups.manage manage groups", () => {
     signInAs(["users.view"]);
     const { controller } = mountController(useGroupsController);
     expect(controller.canManage.value).toBe(false);
@@ -188,7 +220,7 @@ describe("useGroupsController", () => {
     expect(accessApi.fetchGroups).toHaveBeenCalledTimes(1);
   });
 
-  it("adds members to the group the row belongs to, skipping current ones", async () => {
+  it("adds members to the group the row belongs to, skipping current ones", () => {
     signInAs(["groups.manage"]);
     const { controller } = mountController(useGroupsController);
     controller.openMembers(backend);
@@ -197,8 +229,17 @@ describe("useGroupsController", () => {
       name: "Backend",
       memberIds: ["usr_maya", "usr_reader", "usr_sam", "usr_kai"],
     });
+  });
+
+  it("closes Add members and reloads the list once members are added", async () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupsController);
+    await settle();
+    vi.mocked(accessApi.fetchGroups).mockClear();
+    controller.openMembers(backend);
     await controller.membersAdded();
     expect(controller.membersTarget.value).toBeNull();
+    expect(accessApi.fetchGroups).toHaveBeenCalledTimes(1);
   });
 
   it("opens the Give access page for the group", () => {
@@ -248,5 +289,41 @@ describe("useGroupsController", () => {
     finish();
     await pending;
     expect(controller.deleting.value).toBeNull();
+  });
+
+  it("does nothing on confirm with no group picked", async () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupsController);
+    await controller.confirmDelete();
+    expect(accessApi.deleteGroup).not.toHaveBeenCalled();
+    expect(controller.deleteError.value).toBeNull();
+  });
+
+  it("says nothing and keeps the dialog when sign-in is cancelled", async () => {
+    signInAs(["groups.manage"]);
+    const { controller } = mountController(useGroupsController);
+    vi.mocked(accessApi.deleteGroup).mockRejectedValueOnce(
+      new DOMException("cancelled", "AbortError"),
+    );
+    controller.askDelete(contractors);
+    await controller.confirmDelete();
+    expect(controller.deleteError.value).toBeNull();
+    expect(controller.deleting.value).toStrictEqual(contractors);
+  });
+
+  it("shows the groups once a failed load is tried again", async () => {
+    signInAs(["groups.manage"]);
+    vi.mocked(accessApi.fetchGroups).mockRejectedValueOnce(
+      new ApiError(500, { INTERNAL: "Something broke." }),
+    );
+    const { controller } = mountController(useGroupsController);
+    await settle();
+    expect(controller.loadError.value).toBe("Something broke.");
+    await controller.load();
+    expect(controller.loadError.value).toBeNull();
+    expect(controller.groups.value?.map((group) => group.id)).toEqual([
+      "grp_backend",
+      "grp_contractors",
+    ]);
   });
 });

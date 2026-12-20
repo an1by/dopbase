@@ -115,6 +115,28 @@ describe("redirectLegacyProject", () => {
 
     await expect(enter(at("billing"))).resolves.toEqual(oldLink("billing"));
   });
+
+  it.each(["constructor", "toString", "__proto__"])(
+    "opens project p's environment %s, which is no tab",
+    async (ref) => {
+      projectP([ref]);
+
+      await expect(enter(at(ref))).resolves.toEqual({
+        name: "environment",
+        params: { projectRef: "p", environmentName: ref },
+        ...kept,
+      });
+    },
+  );
+
+  it.each(["constructor", "toString", "__proto__"])(
+    "sends the old link to project %s when p has no environment by that name",
+    async (ref) => {
+      projectP(["staging"]);
+
+      await expect(enter(at(ref))).resolves.toEqual(oldLink(ref));
+    },
+  );
 });
 
 describe("redirectLegacyEnvironment", () => {
@@ -150,6 +172,40 @@ describe("redirectLegacyEnvironment", () => {
       name: "project",
       params: { projectRef: "billing" },
       replace: true,
+    });
+  });
+
+  it("keeps the hash on the named address", async () => {
+    vi.mocked(environmentsApi.showEnvironment).mockResolvedValue({
+      id: "env_1",
+      projectId: "prj_1",
+      projectName: "billing",
+      name: "prod",
+      createdAt: "",
+      updatedAt: "",
+    });
+
+    await expect(
+      redirect({ ...legacy("tokens"), hash: "#latest" }),
+    ).resolves.toMatchObject({ name: "environment-tokens", hash: "#latest" });
+  });
+
+  it("treats a missing tail as the environment page", async () => {
+    vi.mocked(environmentsApi.showEnvironment).mockResolvedValue({
+      id: "env_1",
+      projectId: "prj_1",
+      projectName: "billing",
+      name: "prod",
+      createdAt: "",
+      updatedAt: "",
+    });
+    const noTail = {
+      params: { projectRef: "billing", environmentId: "env_1" },
+      query: {},
+    } as unknown as RouteLocationNormalized;
+
+    await expect(redirect(noTail)).resolves.toMatchObject({
+      name: "environment",
     });
   });
 });

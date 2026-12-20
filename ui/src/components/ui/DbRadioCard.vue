@@ -2,7 +2,8 @@
 /**
  * DbRadioCard — one choice in a list of cards, with a title and a line of
  * explanation. Group several under one `name`; the parent owns which is
- * checked. Presentation-only.
+ * checked. The title names the radio and the explanation describes it, so
+ * a screen reader says the title first. Presentation-only.
  */
 withDefaults(
   defineProps<{
@@ -17,6 +18,8 @@ withDefaults(
 );
 
 const emit = defineEmits<{ select: [value: string] }>();
+
+const id = `db-radio-card-${Math.random().toString(36).slice(2)}`;
 </script>
 
 <template>
@@ -35,6 +38,8 @@ const emit = defineEmits<{ select: [value: string] }>();
       :value="value"
       :checked="checked"
       :disabled="disabled"
+      :aria-labelledby="`${id}-label`"
+      :aria-describedby="description ? `${id}-description` : undefined"
       @change="emit('select', value)" />
     <span
       class="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2"
@@ -43,8 +48,15 @@ const emit = defineEmits<{ select: [value: string] }>();
       <span v-if="checked" class="h-1.5 w-1.5 rounded-full bg-accent" />
     </span>
     <span class="min-w-0">
-      <span class="block text-sm font-medium text-ink-strong">{{ label }}</span>
-      <span v-if="description" class="block text-sm text-ink-muted">
+      <span
+        :id="`${id}-label`"
+        class="block text-sm font-medium text-ink-strong">
+        {{ label }}
+      </span>
+      <span
+        v-if="description"
+        :id="`${id}-description`"
+        class="block text-sm text-ink-muted">
         {{ description }}
       </span>
     </span>

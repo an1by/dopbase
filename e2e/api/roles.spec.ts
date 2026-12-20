@@ -71,6 +71,21 @@ test(
         expect(updated.capabilities).toContain("users.view");
       },
     );
+    await step(
+      "PATCH /roles/{id} with only a new description keeps its capabilities",
+      async () => {
+        const renamed = expectOk(
+          await app.api.patch(`/roles/${role.id}`, {
+            description: "Ships and rolls back releases.",
+          }),
+        );
+        expect([...renamed.capabilities].sort()).toEqual([
+          "audit.read",
+          "tokens.personal",
+          "users.view",
+        ]);
+      },
+    );
     const holder = await userWithRole(app, role.id);
     await step("A person holding it gets its capabilities", async () => {
       const session = expectOk(
@@ -106,6 +121,44 @@ test(
         404,
         "ROLE_NOT_FOUND",
       );
+    });
+  },
+);
+
+test(
+  "two deletes of one role at once remove it once",
+  {
+    tag: "@access",
+    annotation: about(
+      "Two DELETE /roles/{id} sent together: one is 200 and the other 404 ROLE_NOT_FOUND, and role.deleted is recorded once.",
+    ),
+  },
+  async () => {
+    const role = await app.api.must(
+      "POST",
+      "/roles",
+      { name: app.uniq("Temporary"), maxLevel: "read", capabilities: [] },
+      QUIET,
+    );
+    await step("Two DELETE /roles/{id} at once", async () => {
+      const answers = await Promise.all([
+        app.api.delete(`/roles/${role.id}`),
+        app.api.delete(`/roles/${role.id}`),
+      ]);
+      expect(answers.map((answer) => answer.status).sort()).toEqual([200, 404]);
+    });
+    await step("role.deleted is recorded once", async () => {
+      const events = await app.api.must(
+        "GET",
+        "/audit-events?action=role.deleted",
+        undefined,
+        QUIET,
+      );
+      expect(
+        events.items.filter(
+          (event: { resourceId: string }) => event.resourceId === role.id,
+        ),
+      ).toHaveLength(1);
     });
   },
 );

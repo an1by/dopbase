@@ -13,6 +13,7 @@ import {
   DbBadge,
   DbButton,
   DbConfirmDialog,
+  DbExpand,
   DbLevelBadge,
   DbSkeleton,
   DbTabNav,
@@ -47,6 +48,9 @@ const {
   tokensError,
   tokenOpen,
   createdToken,
+  revoking,
+  revokeBusy,
+  revokeError,
   transferOpen,
   actions,
   activity,
@@ -83,7 +87,10 @@ const usage = computed(() =>
         <DbButton size="sm" @click="controller.load">Try again</DbButton>
       </div>
 
-      <div v-else-if="!agent" class="flex flex-col gap-3">
+      <div
+        v-else-if="!agent"
+        class="flex flex-col gap-3"
+        data-testid="agent-loading">
         <DbSkeleton class="h-8 w-72 rounded-control" />
         <DbSkeleton class="h-48 w-full rounded-card" />
       </div>
@@ -142,7 +149,9 @@ const usage = computed(() =>
               New token
             </DbButton>
           </div>
-          <DbAlert v-if="tokensError">{{ tokensError }}</DbAlert>
+          <DbExpand gap="1rem">
+            <DbAlert v-if="tokensError">{{ tokensError }}</DbAlert>
+          </DbExpand>
           <div
             v-if="!tokenRows.length"
             class="rounded-card border border-dashed border-line px-6 py-10 text-center text-sm text-ink-muted">
@@ -271,7 +280,7 @@ const usage = computed(() =>
                         v-if="canManage && row.state === 'active'"
                         variant="ghost"
                         size="sm"
-                        @click="controller.revokeToken(row.token)">
+                        @click="controller.askRevoke(row.token)">
                         Revoke
                       </DbButton>
                     </td>
@@ -385,6 +394,16 @@ const usage = computed(() =>
       :roles="roles"
       @close="transferOpen = false"
       @saved="controller.transferred" />
+
+    <DbConfirmDialog
+      :open="revoking !== null"
+      :title="`Revoke ${revoking?.name ?? 'the token'}?`"
+      :description="`${agent?.name ?? 'The agent'} stops working wherever this token is used, right away.`"
+      confirm-label="Revoke token"
+      :loading="revokeBusy"
+      :error="revokeError"
+      @confirm="controller.confirmRevoke"
+      @close="controller.cancelRevoke" />
 
     <DbConfirmDialog
       :open="pending !== null"

@@ -8,10 +8,18 @@ const PROJECT_TABS: Record<string, string> = {
   settings: "project-settings",
 };
 
+/**
+ * The route of the project tab called `name`. Own keys only: a plain-object
+ * lookup would take `constructor` or `__proto__` for a tab.
+ */
+function projectTab(name: string): string | undefined {
+  return Object.hasOwn(PROJECT_TABS, name) ? PROJECT_TABS[name] : undefined;
+}
+
 /** Whether the viewer reaches a project `p` page called `name`. */
 async function projectPOwns(name: string): Promise<boolean> {
   try {
-    if (PROJECT_TABS[name]) {
+    if (projectTab(name)) {
       await showProject("p");
       return true;
     }
@@ -36,7 +44,7 @@ export const redirectLegacyProject: NavigationGuardWithThis<undefined> = async (
   if (!(await projectPOwns(ref))) {
     return { name: "project", params: { projectRef: ref }, ...kept };
   }
-  const tab = PROJECT_TABS[ref];
+  const tab = projectTab(ref);
   return tab
     ? { name: tab, params: { projectRef: "p" }, ...kept }
     : {
@@ -72,6 +80,7 @@ export const redirectLegacyEnvironment: NavigationGuardWithThis<
         environmentName: environment.name,
       },
       query: to.query,
+      hash: to.hash,
       replace: true,
     };
   } catch {

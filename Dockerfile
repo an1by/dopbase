@@ -6,6 +6,8 @@ WORKDIR /workspace
 
 COPY package.json bun.lock ./
 COPY ui/package.json ./ui/
+COPY docs/package.json ./docs/
+COPY e2e/package.json ./e2e/
 RUN --mount=type=cache,target=/root/.bun/install/cache \
   bun install --frozen-lockfile
 

@@ -6,7 +6,6 @@ import { ApiError } from "~/services/http.client";
 import { useAuthStore } from "~/stores/auth.store";
 import { publicAuthMethodsQuery } from "~/queries/auth";
 import { publicHealthQuery } from "~/queries/health";
-import { formatHosting } from "~/utils/format";
 import { ssoErrorMessage } from "~/utils/sso";
 import { isSafeRedirect, isValidEmail } from "~/utils/validation";
 
@@ -42,8 +41,6 @@ export function useLoginController() {
   const ssoError = computed(() => ssoErrorMessage(route.query.sso_error));
   /** The server this page belongs to, so people know where they sign in. */
   const host = window.location.host;
-  /** `Secure cloud` or `Self-hosted`, for the footer. */
-  const hosting = formatHosting(window.location.hostname);
   /** The server's version for the footer; empty until it answers. */
   const version = computed(() => health.data.value?.version ?? "");
   /** Caps Lock is on while the password field has focus. */
@@ -120,9 +117,18 @@ export function useLoginController() {
     submitting.value = true;
     try {
       await auth.login(email.value.trim().toLowerCase(), password.value);
-      router.push(safeRedirect() ?? { name: "projects" });
     } catch (error) {
       mapApiError(error);
+      submitting.value = false;
+      return;
+    }
+    // The button stays busy until the next page is on screen: over a slow
+    // network its file can take a moment to arrive.
+    try {
+      await router.push(safeRedirect() ?? { name: "projects" });
+    } catch {
+      // A page that didn't load is reported by the navigation progress
+      // dialog. The person is signed in either way.
     } finally {
       submitting.value = false;
     }
@@ -142,7 +148,6 @@ export function useLoginController() {
     ssoError,
     loadMethods,
     host,
-    hosting,
     version,
     capsLock,
     trackCapsLock,

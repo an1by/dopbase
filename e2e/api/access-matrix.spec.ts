@@ -32,6 +32,7 @@ import {
   agent,
   ALL_FEATURES,
   customRole,
+  dropStartingGrant,
   expectOk,
   personalToken,
   QUIET,
@@ -191,21 +192,6 @@ async function giveLevel(
   return "via a group, above the ceiling";
 }
 
-/** Removes the all-projects grant root gives every Admin it creates. */
-async function dropStartingGrant(userId: string): Promise<void> {
-  const access = await app.api.must(
-    "GET",
-    `/users/${userId}/access`,
-    undefined,
-    QUIET,
-  );
-  for (const g of access.grants) {
-    if (g.scopeType === "all") {
-      await app.api.must("DELETE", `/grants/${g.id}`, undefined, QUIET);
-    }
-  }
-}
-
 test(
   "built-in and custom roles at every level",
   {
@@ -254,7 +240,7 @@ test(
             const user = await userWithRole(app, roleIds[subject]);
             // Root gives a new Admin project manager on all projects. Drop
             // it, so the row shows what the project grant alone does.
-            await dropStartingGrant(user.id);
+            await dropStartingGrant(app, user.id);
             await giveLevel(
               { type: "user", id: user.id },
               level,
@@ -296,7 +282,7 @@ test(
         const where = await target({ protected: true });
         const [kind, level] = label.split(" · ") as [string, Level];
         const user = await app.make.user({ role: "Admin" });
-        await dropStartingGrant(user.id);
+        await dropStartingGrant(app, user.id);
         await grant(
           app,
           user,

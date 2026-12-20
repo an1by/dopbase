@@ -29,13 +29,15 @@ interface RawBackupItem {
 export function upgradeSummary(report: UpgradeReport): string {
   const count = (notes: UpgradeReport["dropped"]) =>
     notes.reduce((total, note) => total + note.rows, 0);
+  const amount = (n: number, one: string, many: string) =>
+    `${n} ${n === 1 ? one : many}`;
   const parts = [
-    `${count(report.dropped)} rows left out`,
-    `${count(report.changed)} values changed`,
+    `${amount(count(report.dropped), "row", "rows")} left out`,
+    `${amount(count(report.changed), "value", "values")} changed`,
   ];
   if (report.archivedAuditRecords > 0) {
     parts.push(
-      `${report.archivedAuditRecords} audit records from before the hash chain archived`,
+      `${amount(report.archivedAuditRecords, "audit record", "audit records")} from before the hash chain archived`,
     );
   }
   return `It was made by Dopbase 0.1.x and upgraded: ${parts.join(", ")}. Restoring it signs everyone out.`;

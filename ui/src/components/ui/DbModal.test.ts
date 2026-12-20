@@ -77,4 +77,28 @@ describe("DbModal layers", () => {
     expect(overlay("Session expired")).not.toBeNull();
     expect(document.body.style.overflow).toBe("hidden");
   });
+  it("closes on a backdrop press unless it is persistent", async () => {
+    const onClose = vi.fn();
+    const persistent = ref(false);
+    const host = document.createElement("div");
+    document.body.append(host);
+    app = createApp({
+      render: () =>
+        h(DbModal, {
+          open: true,
+          title: "Rename",
+          persistent: persistent.value,
+          onClose,
+        }),
+    });
+    app.mount(host);
+    await nextTick();
+    const backdrop = () => overlay("Rename")!;
+    backdrop().dispatchEvent(new MouseEvent("mousedown"));
+    expect(onClose).toHaveBeenCalledOnce();
+    persistent.value = true;
+    await nextTick();
+    backdrop().dispatchEvent(new MouseEvent("mousedown"));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use axum::{
   Json,
-  http::StatusCode,
+  http::{HeaderValue, StatusCode, header},
   response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -20,6 +20,9 @@ pub struct ErrorBody {
 pub struct HttpError {
   pub status: StatusCode,
   pub errors: BTreeMap<String, String>,
+  /// Seconds the client should wait before trying again, sent as
+  /// `Retry-After`.
+  pub retry_after: Option<u64>,
 }
 
 impl HttpError {
@@ -31,6 +34,7 @@ impl HttpError {
     Self {
       status,
       errors: BTreeMap::from([(code.into(), message.into())]),
+      retry_after: None,
     }
   }
 
@@ -38,7 +42,17 @@ impl HttpError {
     Self {
       status: StatusCode::UNPROCESSABLE_ENTITY,
       errors,
+      retry_after: None,
     }
+  }
+
+  /// Tells the client how long to wait, rounded up to whole seconds.
+  pub fn with_retry_after(
+    mut self,
+    wait: std::time::Duration,
+  ) -> Self {
+    self.retry_after = Some(wait.as_secs() + u64::from(wait.subsec_nanos() > 0));
+    self
   }
 
   pub fn bad_request(
@@ -82,14 +96,20 @@ impl HttpError {
 
 impl IntoResponse for HttpError {
   fn into_response(self) -> Response {
-    (
+    let mut response = (
       self.status,
       Json(ErrorBody {
         success: false,
         error: self.errors,
       }),
     )
-      .into_response()
+      .into_response();
+    if let Some(seconds) = self.retry_after {
+      response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
   }
 }
 

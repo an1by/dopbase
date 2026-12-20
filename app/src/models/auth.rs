@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use zeroize::Zeroizing;
 
 use crate::services::authx::{Access, Level, Scope};
 
@@ -21,7 +22,7 @@ pub enum AuthIdentity {
     kind: SessionKind,
     recent_auth_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
-    csrf_hash: Option<Vec<u8>>,
+    csrf_hash: Option<CsrfHash>,
     /// The account's capabilities and level ceiling, from its role.
     access: Access,
   },
@@ -50,6 +51,31 @@ pub enum AuthIdentity {
     /// project data.
     audit: bool,
   },
+}
+
+/// The stored hash of the CSRF token a browser session got at sign-in. Tab
+/// CSRF tokens are derived from it, so it is wiped on drop and never
+/// printed.
+#[derive(Clone)]
+pub struct CsrfHash(Zeroizing<Vec<u8>>);
+
+impl CsrfHash {
+  pub fn new(hash: Vec<u8>) -> Self {
+    Self(Zeroizing::new(hash))
+  }
+
+  pub fn as_bytes(&self) -> &[u8] {
+    &self.0
+  }
+}
+
+impl std::fmt::Debug for CsrfHash {
+  fn fmt(
+    &self,
+    formatter: &mut std::fmt::Formatter<'_>,
+  ) -> std::fmt::Result {
+    formatter.write_str("CsrfHash([redacted])")
+  }
 }
 
 impl AuthIdentity {

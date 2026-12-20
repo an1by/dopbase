@@ -68,8 +68,9 @@ pub async fn get(
 /// Set a secret
 ///
 /// Create the secret or store a new encrypted version of its value. With
-/// `createOnly`, only create it. Requires the CSRF header for browser
-/// sessions.
+/// `createOnly`, only create it. Send `generate` instead of `value` to have
+/// the server make a random value, which the response leaves out. Requires
+/// the CSRF header for browser sessions.
 #[utoipa::path(
   put,
   path = crate::constants::api::secrets::ITEM,
@@ -83,7 +84,7 @@ pub async fn get(
     (status = 403, description = "Administrator with a valid CSRF token is required", body = crate::http::ErrorBody),
     (status = 404, description = "The environment was not found", body = crate::http::ErrorBody),
     (status = 409, description = "createOnly was set and the key already exists", body = crate::http::ErrorBody),
-    (status = 422, description = "The secret key or value is invalid", body = crate::http::ErrorBody),
+    (status = 422, description = "The secret key or value is invalid, or the generate request is invalid (SECRET_GENERATE_INVALID)", body = crate::http::ErrorBody),
   ),
 )]
 pub async fn set(
@@ -132,13 +133,14 @@ pub async fn delete(
 ///
 /// Decrypt and return a secret value. Requires recent password
 /// authentication and the CSRF header for browser sessions. The access is
-/// recorded in the audit log.
+/// recorded in the audit log. With `references=resolve`, the value's
+/// `${KEY}` references are filled in while secret references are on.
 #[utoipa::path(
   post,
   path = crate::constants::api::secrets::REVEAL,
   tag = "secrets",
   security(("bearerAuth" = []), ("cookieAuth" = [])),
-  params(("environment_id" = String, Path, description = "Environment id"), ("key" = String, Path, description = "Secret key")),
+  params(("environment_id" = String, Path, description = "Environment id"), ("key" = String, Path, description = "Secret key"), RevealQuery),
   responses(
     (status = 200, description = "Secret value revealed", body = inline(HttpResponseFormat<RevealedSecret>)),
     (status = 401, description = "Authentication is required", body = crate::http::ErrorBody),
@@ -151,10 +153,11 @@ pub async fn reveal(
   headers: HeaderMap,
   identity: AuthIdentity,
   Path((id, key)): Path<(String, String)>,
+  Query(query): Query<RevealQuery>,
 ) -> Result<HttpResponse<RevealedSecret>, SecretError> {
   require_mutation(&identity, &headers)?;
   Ok(HttpResponse::ok(
-    service::reveal(&state, &identity, &id, &key).await?,
+    service::reveal(&state, &identity, &id, &key, query.references).await?,
     "SECRET_REVEALED",
   ))
 }
@@ -262,8 +265,8 @@ pub async fn rollback(
 ///
 /// Merge or replace a batch of secrets, optionally as a dry run that only
 /// reports what would change. Expected revisions are checked during both
-/// preview and apply. Browser sessions require a valid CSRF header and password
-/// confirmation within the last ten minutes. Successful previews are audited
+/// preview and apply. Browser sessions require a valid CSRF header and recent
+/// password confirmation. Successful previews are audited
 /// without changing secrets or editor layout.
 #[utoipa::path(
   post,
@@ -327,6 +330,10 @@ pub async fn layout(
 /// Export all secrets
 ///
 /// Decrypt and return every secret with layout and revision from one snapshot.
+/// `files` says which entries are files. With `?files=exclude` file secrets
+/// are left out and never decrypted. With `?references=resolve` and secret
+/// references on, `${KEY}` references are filled in; otherwise values come
+/// back as stored. With `?keys=A,B` only those keys are exported and audited.
 /// Browser sessions require recent password authentication and the CSRF header.
 /// Runner tokens may export only their assigned environment.
 /// Every successful export is recorded in the audit log.
@@ -335,7 +342,7 @@ pub async fn layout(
   path = crate::constants::api::secrets::EXPORT,
   tag = "secrets",
   security(("bearerAuth" = []), ("cookieAuth" = [])),
-  params(("environment_id" = String, Path, description = "Environment id")),
+  params(("environment_id" = String, Path, description = "Environment id"), ExportQuery),
   responses(
     (status = 200, description = "Secrets, layout, and collection revision exported from one snapshot", body = inline(HttpResponseFormat<ExportSecretsResponse>)),
     (status = 401, description = "Authentication is required", body = crate::http::ErrorBody),
@@ -348,12 +355,21 @@ pub async fn export(
   headers: HeaderMap,
   identity: AuthIdentity,
   Path(id): Path<String>,
+  Query(query): Query<ExportQuery>,
 ) -> Result<HttpResponse<ExportSecretsResponse>, SecretError> {
   if !matches!(identity, AuthIdentity::Runner { .. }) {
     require_mutation(&identity, &headers)?;
   }
   Ok(HttpResponse::ok(
-    service::export(&state, &identity, &id).await?,
+    service::export(
+      &state,
+      &identity,
+      &id,
+      query.files,
+      query.references,
+      query.keys.as_deref(),
+    )
+    .await?,
     "SECRETS_EXPORTED",
   ))
 }
@@ -362,8 +378,9 @@ pub async fn export(
 ///
 /// Return every decrypted secret of an environment for use by a runner.
 /// Administrators may fetch any environment. Runner tokens are restricted
-/// to the environment their token belongs to. The access is recorded in
-/// the audit log.
+/// to the environment their token belongs to. A browser session needs a
+/// recent password confirmation, as for reveal and export; CLI sessions and
+/// tokens do not. The access is recorded in the audit log.
 #[utoipa::path(
   get,
   path = crate::constants::api::secrets::RUNTIME,
@@ -373,7 +390,7 @@ pub async fn export(
   responses(
     (status = 200, description = "Runtime secrets fetched", body = inline(HttpResponseFormat<RuntimeSecretsResponse>)),
     (status = 401, description = "Authentication is required", body = crate::http::ErrorBody),
-    (status = 403, description = "A runner token names an environment other than its own, whether or not it exists", body = crate::http::ErrorBody),
+    (status = 403, description = "A runner token names an environment other than its own, whether or not it exists, or a browser session has no recent password confirmation", body = crate::http::ErrorBody),
     (status = 404, description = "The environment was not found (not returned to runner tokens)", body = crate::http::ErrorBody),
   ),
 )]

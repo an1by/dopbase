@@ -1,6 +1,6 @@
 use crate::{
   cli::local_config::ResolvedServer, config::ensure_data_dir, models::SecretInput,
-  utils::private_file,
+  modules::secrets::model::SecretFile, utils::private_file,
 };
 use anyhow::{Context, Result, bail};
 use chacha20poly1305::{
@@ -12,6 +12,7 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 use std::{
+  borrow::Cow,
   collections::BTreeMap,
   fs::{self, OpenOptions},
   io::ErrorKind,
@@ -22,7 +23,7 @@ use zeroize::Zeroizing;
 const CACHE_DIRECTORY: &str = "run-cache";
 const CACHE_KEY_FILENAME: &str = "run-cache-key";
 const MAGIC: &[u8; 8] = b"DOPRUN\0\0";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const NONCE_LENGTH: usize = 24;
 const KEY_LENGTH: usize = 32;
 const HEADER_LENGTH: usize = MAGIC.len() + 1 + NONCE_LENGTH;
@@ -39,6 +40,8 @@ pub struct CachedRuntime {
   pub aliases: Vec<String>,
   pub fetched_at: DateTime<Utc>,
   pub entries: Vec<SecretInput>,
+  /// Which entries are files, by key.
+  pub files: BTreeMap<String, SecretFile>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -82,7 +85,7 @@ pub struct CacheCandidate {
 
 #[derive(Debug)]
 pub struct CacheSnapshot {
-  pub server_url: String,
+  pub server: String,
   pub entries: Vec<CacheMetadata>,
 }
 
@@ -93,20 +96,35 @@ pub struct CacheRemoval {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct StoredRuntime {
+struct StoredRuntime<'a> {
   project: String,
   environment: String,
   environment_id: String,
   aliases: Vec<String>,
   fetched_at: DateTime<Utc>,
-  entries: Vec<SecretInput>,
+  /// Borrowed from the caller when saving, so the secret values are not
+  /// copied to be written. Owned when read back from the file.
+  entries: Cow<'a, [SecretInput]>,
+  /// Absent in a cache written before file secrets, which had none.
+  #[serde(default)]
+  files: Cow<'a, BTreeMap<String, SecretFile>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct CacheDocument {
+struct CacheDocument<'a> {
   version: u8,
-  server_url: String,
-  environments: BTreeMap<String, StoredRuntime>,
+  server: String,
+  environments: BTreeMap<String, StoredRuntime<'a>>,
+}
+
+impl CacheDocument<'_> {
+  fn empty(server: &ResolvedServer) -> Self {
+    Self {
+      version: VERSION,
+      server: server.url.clone(),
+      environments: BTreeMap::new(),
+    }
+  }
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,17 +141,18 @@ struct MetadataRuntime {
 #[derive(Debug, Deserialize)]
 struct MetadataDocument {
   version: u8,
-  server_url: String,
+  server: String,
   environments: BTreeMap<String, MetadataRuntime>,
 }
 
 pub fn save(
   server: &ResolvedServer,
   credential: &str,
+  slot: &str,
   reference: &str,
   runtime: &CachedRuntime,
 ) -> Result<()> {
-  let paths = paths(server)?;
+  let paths = paths(server, slot)?;
   secure_directory(
     paths
       .key
@@ -145,13 +164,24 @@ pub fn save(
   lock.lock().context("failed to lock run cache")?;
   let local_key = load_or_create_key(&paths.key)?;
   let derived_key = derive_key(&local_key, credential, &server.url)?;
-  let mut document = match read_document(&paths.cache, &derived_key[..]) {
-    Ok(document) if document.server_url == server.url && document.version == VERSION => document,
-    Ok(_) | Err(_) => CacheDocument {
-      version: VERSION,
-      server_url: server.url.clone(),
-      environments: BTreeMap::new(),
-    },
+  let mut document = match read_document(&paths.cache, &derived_key) {
+    Ok(document) if document.server == server.url && document.version == VERSION => document,
+    // Another server or version: this credential's cache starts again.
+    Ok(_) => CacheDocument::empty(server),
+    Err(error) => {
+      let unreadable = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| io.kind() != ErrorKind::NotFound);
+      if unreadable {
+        // The file is there and could not be read. Replacing it would
+        // drop every other environment's entry, so it stays and the
+        // caller says the cache was not updated.
+        return Err(error.context("the encrypted run cache was left as it is"));
+      }
+      // Missing, damaged, or locked by another credential.
+      CacheDocument::empty(server)
+    }
   };
   let canonical = format!("{}/{}", runtime.project, runtime.environment);
   let mut aliases = vec![
@@ -170,7 +200,8 @@ pub fn save(
       environment_id: runtime.environment_id.clone(),
       aliases,
       fetched_at: runtime.fetched_at,
-      entries: runtime.entries.clone(),
+      entries: Cow::Borrowed(&runtime.entries),
+      files: Cow::Borrowed(&runtime.files),
     },
   );
   while document.environments.len() > MAX_CACHED_ENVIRONMENTS {
@@ -182,15 +213,39 @@ pub fn save(
       .context("run cache contained no environment records")?;
     document.environments.remove(&oldest);
   }
-  write_document(&paths.cache, &derived_key[..], &document)
+  write_document(&paths.cache, &derived_key, &document)?;
+  remove_legacy(server, &paths)
+}
+
+/// Deletes the cache from before each credential had its own. It was named
+/// by the server alone and is never read again.
+fn remove_legacy(
+  server: &ResolvedServer,
+  paths: &CachePaths,
+) -> Result<()> {
+  let name = format!("{:x}", Sha256::digest(server.url.as_bytes()));
+  for path in [
+    paths.directory.join(&name),
+    paths.directory.join(format!("{name}.lock")),
+  ] {
+    match fs::remove_file(&path) {
+      Ok(()) => {}
+      Err(error) if error.kind() == ErrorKind::NotFound => {}
+      Err(error) => {
+        return Err(error).with_context(|| format!("failed to remove {}", path.display()));
+      }
+    }
+  }
+  Ok(())
 }
 
 pub fn load(
   server: &ResolvedServer,
   credential: &str,
+  slot: &str,
   reference: &str,
 ) -> Result<CachedRuntime> {
-  let paths = paths(server)?;
+  let paths = paths(server, slot)?;
   let lock = open_lock(&paths.lock)?;
   lock.lock_shared().context("failed to lock run cache")?;
   if !paths.cache.exists() {
@@ -198,7 +253,7 @@ pub fn load(
   }
   let local_key = read_key(&paths.key).context("encrypted run cache key is unavailable")?;
   let derived_key = derive_key(&local_key, credential, &server.url)?;
-  let document = read_document(&paths.cache, &derived_key[..])
+  let document = read_document(&paths.cache, &derived_key)
     .context("encrypted run cache could not be unlocked by the current credential or is damaged")?;
   validate_document(&document, server)?;
   let cached = document
@@ -213,19 +268,21 @@ pub fn load(
     environment_id: cached.environment_id,
     aliases: cached.aliases,
     fetched_at: cached.fetched_at,
-    entries: cached.entries,
+    entries: cached.entries.into_owned(),
+    files: cached.files.into_owned(),
   })
 }
 
 pub fn inspect(
   server: &ResolvedServer,
   credential: Option<&str>,
+  slot: &str,
   now: DateTime<Utc>,
 ) -> Result<CacheSnapshot> {
-  let paths = paths(server)?;
+  let paths = paths(server, slot)?;
   if !paths.cache.exists() {
     return Ok(CacheSnapshot {
-      server_url: server.url.clone(),
+      server: server.url.clone(),
       entries: Vec::new(),
     });
   }
@@ -235,9 +292,9 @@ pub fn inspect(
   let local_key =
     read_key_read_only(&paths.key).map_err(|error| recovery_error(&paths.cache, error))?;
   let derived_key = derive_key(&local_key, credential, &server.url)?;
-  let document = read_metadata_document(&paths.cache, &derived_key[..])
+  let document = read_metadata_document(&paths.cache, &derived_key)
     .map_err(|error| recovery_error(&paths.cache, error))?;
-  if document.version != VERSION || document.server_url != server.url {
+  if document.version != VERSION || document.server != server.url {
     return Err(recovery_error(
       &paths.cache,
       anyhow::anyhow!("encrypted run cache has an invalid scope or unsupported version"),
@@ -250,26 +307,30 @@ pub fn inspect(
     .collect::<Vec<_>>();
   sort_metadata(&mut entries);
   Ok(CacheSnapshot {
-    server_url: server.url.clone(),
+    server: server.url.clone(),
     entries,
   })
 }
 
-pub fn has_document(server: &ResolvedServer) -> Result<bool> {
-  Ok(paths(server)?.cache.exists())
+pub fn has_document(
+  server: &ResolvedServer,
+  slot: &str,
+) -> Result<bool> {
+  Ok(paths(server, slot)?.cache.exists())
 }
 
 pub fn remove(
   server: &ResolvedServer,
   credential: &str,
+  slot: &str,
   candidates: &[CacheCandidate],
   now: DateTime<Utc>,
 ) -> Result<CacheRemoval> {
-  let paths = paths(server)?;
+  let paths = paths(server, slot)?;
   if candidates.is_empty() || !paths.cache.exists() {
     return Ok(CacheRemoval {
       removed: Vec::new(),
-      remaining_count: inspect(server, Some(credential), now)?.entries.len(),
+      remaining_count: inspect(server, Some(credential), slot, now)?.entries.len(),
     });
   }
   let lock = open_lock(&paths.lock)?;
@@ -282,7 +343,7 @@ pub fn remove(
   }
   let local_key = read_key(&paths.key).map_err(|error| recovery_error(&paths.cache, error))?;
   let derived_key = derive_key(&local_key, credential, &server.url)?;
-  let mut document = read_document(&paths.cache, &derived_key[..])
+  let mut document = read_document(&paths.cache, &derived_key)
     .map_err(|error| recovery_error(&paths.cache, error))?;
   validate_document(&document, server).map_err(|error| recovery_error(&paths.cache, error))?;
 
@@ -292,11 +353,7 @@ pub fn remove(
       .environments
       .get(&candidate.environment_id)
       .is_some_and(|cached| cached.fetched_at == candidate.fetched_at);
-    if unchanged {
-      let cached = document
-        .environments
-        .remove(&candidate.environment_id)
-        .expect("cache candidate was checked immediately before removal");
+    if unchanged && let Some(cached) = document.environments.remove(&candidate.environment_id) {
       removed.push(metadata(cached.into(), now));
     }
   }
@@ -311,7 +368,7 @@ pub fn remove(
   if document.environments.is_empty() {
     remove_cache_file(&paths.cache)?;
   } else {
-    write_document(&paths.cache, &derived_key[..], &document)?;
+    write_document(&paths.cache, &derived_key, &document)?;
   }
   Ok(CacheRemoval {
     removed,
@@ -319,8 +376,8 @@ pub fn remove(
   })
 }
 
-impl From<StoredRuntime> for MetadataRuntime {
-  fn from(runtime: StoredRuntime) -> Self {
+impl From<StoredRuntime<'_>> for MetadataRuntime {
+  fn from(runtime: StoredRuntime<'_>) -> Self {
     Self {
       project: runtime.project,
       environment: runtime.environment,
@@ -365,10 +422,10 @@ fn sort_metadata(entries: &mut [CacheMetadata]) {
 }
 
 fn validate_document(
-  document: &CacheDocument,
+  document: &CacheDocument<'_>,
   server: &ResolvedServer,
 ) -> Result<()> {
-  if document.version != VERSION || document.server_url != server.url {
+  if document.version != VERSION || document.server != server.url {
     bail!("encrypted run cache has an invalid scope or unsupported version");
   }
   Ok(())
@@ -378,8 +435,10 @@ fn recovery_error(
   path: &Path,
   error: anyhow::Error,
 ) -> anyhow::Error {
+  // The whole chain, so the cause is named, such as "Permission denied".
+  // None of its messages quotes the cache's contents.
   anyhow::anyhow!(
-    "encrypted runtime cache at {} could not be read: {}. The file was not changed. Retry with the credential that created it. If the file is damaged or no longer needed, move it out of the run-cache directory and run `dopbase run` while the server is available",
+    "encrypted runtime cache at {} could not be read: {:#}. The file was not changed. Retry with the credential that created it. If the file is damaged or no longer needed, move it out of the run-cache directory and run `dopbase run` while the server is available",
     path.display(),
     error
   )
@@ -392,13 +451,21 @@ struct CachePaths {
   lock: PathBuf,
 }
 
-fn paths(server: &ResolvedServer) -> Result<CachePaths> {
+/// One cache per server and saved credential (`slot`), so a folder token
+/// and your login on the same server don't reset each other's cache.
+fn paths(
+  server: &ResolvedServer,
+  slot: &str,
+) -> Result<CachePaths> {
   let data_directory = server
     .config_path
     .parent()
     .context("client configuration path has no parent directory")?;
   let directory = data_directory.join(CACHE_DIRECTORY);
-  let name = format!("{:x}", Sha256::digest(server.url.as_bytes()));
+  let name = format!(
+    "{:x}",
+    Sha256::digest(format!("{}\0{slot}", server.url).as_bytes())
+  );
   Ok(CachePaths {
     key: data_directory.join(CACHE_KEY_FILENAME),
     cache: directory.join(&name),
@@ -488,8 +555,8 @@ fn derive_key(
 
 fn write_document(
   path: &Path,
-  key: &[u8],
-  document: &CacheDocument,
+  key: &[u8; KEY_LENGTH],
+  document: &CacheDocument<'_>,
 ) -> Result<()> {
   let clear = Zeroizing::new(serde_json::to_vec(document)?);
   if clear.len() as u64 > MAX_CACHE_DOCUMENT_BYTES {
@@ -500,12 +567,12 @@ fn write_document(
 }
 
 fn encrypt(
-  key: &[u8],
+  key: &[u8; KEY_LENGTH],
   clear: &[u8],
 ) -> Result<Vec<u8>> {
   let mut nonce = [0_u8; NONCE_LENGTH];
   getrandom::fill(&mut nonce)?;
-  let cipher = XChaCha20Poly1305::new_from_slice(key).expect("validated 32-byte run cache key");
+  let cipher = XChaCha20Poly1305::new(key.into());
   let ciphertext = cipher
     .encrypt(
       XNonce::from_slice(&nonce),
@@ -525,23 +592,29 @@ fn encrypt(
 
 fn read_document(
   path: &Path,
-  key: &[u8],
-) -> Result<CacheDocument> {
+  key: &[u8; KEY_LENGTH],
+) -> Result<CacheDocument<'static>> {
   let clear = decrypt(path, key, true)?;
-  serde_json::from_slice(&clear).context("encrypted run cache payload is invalid")
+  serde_json::from_slice(&clear).map_err(invalid_payload)
 }
 
 fn read_metadata_document(
   path: &Path,
-  key: &[u8],
+  key: &[u8; KEY_LENGTH],
 ) -> Result<MetadataDocument> {
   let clear = decrypt(path, key, false)?;
-  serde_json::from_slice(&clear).context("encrypted run cache payload is invalid")
+  serde_json::from_slice(&clear).map_err(invalid_payload)
+}
+
+/// serde's message can quote a value from the decrypted cache, so it is
+/// dropped on purpose.
+fn invalid_payload(_: serde_json::Error) -> anyhow::Error {
+  anyhow::anyhow!("encrypted run cache payload is invalid")
 }
 
 fn decrypt(
   path: &Path,
-  key: &[u8],
+  key: &[u8; KEY_LENGTH],
   secure_permissions: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
   if secure_permissions {
@@ -570,7 +643,7 @@ fn decrypt(
   }
   let nonce_start = MAGIC.len() + 1;
   let nonce_end = nonce_start + NONCE_LENGTH;
-  let cipher = XChaCha20Poly1305::new_from_slice(key).expect("validated 32-byte run cache key");
+  let cipher = XChaCha20Poly1305::new(key.into());
   cipher
     .decrypt(
       XNonce::from_slice(&stored[nonce_start..nonce_end]),

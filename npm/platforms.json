@@ -1,0 +1,37 @@
+[
+  {
+    "package": "@dopbase/darwin-arm64",
+    "asset": "darwin_arm64",
+    "os": "darwin",
+    "cpu": ["arm64"],
+    "label": "macOS on Apple silicon"
+  },
+  {
+    "package": "@dopbase/darwin-x64",
+    "asset": "darwin_amd64",
+    "os": "darwin",
+    "cpu": ["x64"],
+    "label": "macOS on Intel"
+  },
+  {
+    "package": "@dopbase/linux-arm64",
+    "asset": "linux_arm64",
+    "os": "linux",
+    "cpu": ["arm64"],
+    "label": "Linux on Arm64"
+  },
+  {
+    "package": "@dopbase/linux-x64",
+    "asset": "linux_amd64",
+    "os": "linux",
+    "cpu": ["x64"],
+    "label": "Linux on x64"
+  },
+  {
+    "package": "@dopbase/win32-x64",
+    "asset": "windows_amd64",
+    "os": "win32",
+    "cpu": ["x64", "arm64"],
+    "label": "Windows on x64, and on Arm under emulation"
+  }
+]

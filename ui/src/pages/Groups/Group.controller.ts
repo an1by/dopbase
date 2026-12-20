@@ -1,4 +1,4 @@
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router";
 import { useQuery, useQueryCache } from "@pinia/colada";
 import { deleteGroup, removeGroupMember } from "~/services/access.api";
@@ -92,6 +92,9 @@ export function useGroupController() {
   );
   /** The group changed but the new state didn't load. */
   const reloadError = ref<string | null>(null);
+  watch(groupId, () => {
+    reloadError.value = null;
+  });
   const loadError = computed(() => groupFailure.value ?? reloadError.value);
   const membersError = ref<string | null>(null);
 
@@ -102,6 +105,9 @@ export function useGroupController() {
       peopleList.refresh(),
       agentList.refresh(),
     ]);
+    // A failed refetch keeps the last group on screen, so only a fresh
+    // answer may drop the reload error.
+    if (!groupDetail.error.value) reloadError.value = null;
   }
 
   /** Shows a group the server just returned, then refreshes what it affects. */

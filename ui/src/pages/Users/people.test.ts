@@ -25,6 +25,11 @@ describe("isAgent", () => {
     expect(isAgent(reviewBot)).toBe(true);
     expect(isAgent(maya)).toBe(false);
     expect(isAgent(root)).toBe(false);
+  });
+});
+
+describe("accountName", () => {
+  it("names an AI agent by its name and a person by their email", () => {
     expect(accountName(reviewBot)).toBe("review-bot");
     expect(accountName(maya)).toBe("maya@dopbase.com");
   });

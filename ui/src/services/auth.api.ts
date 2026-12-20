@@ -31,7 +31,7 @@ export interface SessionResponse {
   adminId: string;
   email: string;
   sessionKind: SessionKind;
-  /** True when the password was confirmed within the last ten minutes. */
+  /** True while the last password or SSO confirmation is still within the server's window. */
   recentAuthentication: boolean;
   role?: AccountRole;
   /** The role's display name. */
@@ -135,6 +135,8 @@ export interface CliLoginRequest {
   client?: string | null;
   /** How long the CLI session an approval starts lasts. */
   sessionDays?: number;
+  /** How many minutes approving a confirmation keeps recent auth valid. */
+  reauthIntervalMinutes?: number;
 }
 
 export async function fetchAuthMethods(

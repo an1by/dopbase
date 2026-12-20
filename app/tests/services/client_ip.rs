@@ -102,3 +102,31 @@ fn rate_limit_buckets_group_ipv6_by_64_and_unmap_ipv4() {
   );
   assert_eq!(client_ip::bucket(None), "unknown");
 }
+
+#[test]
+fn pending_counts_group_stored_addresses_by_bucket() {
+  let stored: Vec<Option<String>> = [
+    Some("198.51.100.7"),
+    Some("198.51.100.8"),
+    Some("2001:db8:1:2::1"),
+    Some("2001:db8:1:2:aaaa:bbbb:cccc:dddd"),
+    Some("2001:db8:1:3::1"),
+    Some("::ffff:198.51.100.7"),
+    None,
+    Some("not an address"),
+  ]
+  .into_iter()
+  .map(|address| address.map(str::to_owned))
+  .collect();
+
+  let pending = client_ip::pending_from(Some(ip("2001:db8:1:2::99")), &stored);
+  assert_eq!((pending.total, pending.here), (8, 2));
+  // A mapped IPv4 address is the IPv4 client.
+  let pending = client_ip::pending_from(Some(ip("198.51.100.7")), &stored);
+  assert_eq!(pending.here, 2);
+  // Rows with no address, or one that does not parse, count together.
+  let pending = client_ip::pending_from(None, &stored);
+  assert_eq!(pending.here, 2);
+  let pending = client_ip::pending_from(Some(ip("203.0.113.9")), &stored);
+  assert_eq!(pending.here, 0);
+}

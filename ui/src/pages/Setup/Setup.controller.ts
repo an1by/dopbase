@@ -5,7 +5,6 @@ import { bootstrapRestore } from "~/services/bootstrap.api";
 import { downloadMasterKeyBlob } from "~/services/backups.api";
 import { errorMessage } from "~/services/api-errors";
 import { copyText } from "~/utils/clipboard";
-import { formatHosting } from "~/utils/format";
 import { useAuthStore } from "~/stores/auth.store";
 import {
   isValidEmail,
@@ -43,8 +42,6 @@ export function useSetupController() {
   const mode = ref<SetupMode>("setup");
   const step = ref<SetupStep>("account");
   const host = window.location.host;
-  /** `Secure cloud` or `Self-hosted`, for the footer. */
-  const hosting = formatHosting(window.location.hostname);
 
   // Setup form state
   const setupToken = ref("");
@@ -83,7 +80,8 @@ export function useSetupController() {
   const tokenParam = route.query.token;
   const emailParam = route.query.email;
   let consumedQuery = false;
-  // The page hides the token field when the link already carried it.
+  // The page hides the token field when the link already carried it, and
+  // shows it again once the server refuses that token.
   const tokenFromLink =
     typeof tokenParam === "string" && tokenParam.trim() !== "";
   if (tokenFromLink) {
@@ -241,7 +239,8 @@ export function useSetupController() {
       selectedFile.value = null;
       return;
     }
-    if (!file.name.endsWith(".dop")) {
+    // The picker's accept=".dop" ignores case, so this check does too.
+    if (!file.name.toLowerCase().endsWith(".dop")) {
       restoreError.value = "Please select a valid .dop backup file.";
       selectedFile.value = null;
       return;
@@ -269,6 +268,9 @@ export function useSetupController() {
     }
     if (restoring.value) return;
 
+    // Cleared only past the blank check: while the token error is set the
+    // page keeps the token field open, so emptying it can't hide the field.
+    fieldErrors.value.setupToken = undefined;
     restoring.value = true;
     try {
       const keyInput =
@@ -286,6 +288,11 @@ export function useSetupController() {
       });
     } catch (error) {
       if (error instanceof ApiError) {
+        if (error.hasCode("SETUP_TOKEN_INVALID")) {
+          fieldErrors.value.setupToken =
+            "The setup token is invalid or already used.";
+          return;
+        }
         if (error.hasCode("BACKUP_DECRYPT_FAILED")) {
           restoreError.value =
             "Failed to decrypt backup. When restoring from another server, provide its master key (master.key file or 64-character hex key).";
@@ -319,7 +326,6 @@ export function useSetupController() {
     mode,
     step,
     host,
-    hosting,
     strength,
     strengthLabel,
     masterKey,

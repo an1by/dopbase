@@ -103,7 +103,7 @@ async fn run_interactive_export(
   let output = directory.path().join("secrets.env");
   fs::write(
     &launcher,
-    "stty rows 24 cols 80\nexec \"$DOPBASE_BIN\" --server \"$DOPBASE_SERVER\" --data-dir \"$DOPBASE_DATA_DIR\" export demo/local --stdout > \"$DOPBASE_OUTPUT\"\n",
+    "stty rows 24 cols 80\nexec \"$DOPBASE_BIN\" --server \"$DOPBASE_TEST_SERVER\" --data-dir \"$DOPBASE_DATA_DIR\" export demo/local --stdout > \"$DOPBASE_OUTPUT\"\n",
   )
   .unwrap();
   let mut command = Command::new("script");
@@ -120,13 +120,14 @@ async fn run_interactive_export(
   ]);
   command
     .env("DOPBASE_BIN", env!("CARGO_BIN_EXE_dopbase"))
-    .env("DOPBASE_SERVER", &url)
+    .env("DOPBASE_TEST_SERVER", &url)
     .env("DOPBASE_DATA_DIR", directory.path())
     .env("DOPBASE_OUTPUT", &output)
     .env("DOPBASE_TEST_SCRIPT", &launcher)
     .env("DOPBASE_TOKEN", "dbc_export_fixture")
     .env("TERM", "xterm")
     .env_remove("DOPBASE_URL")
+    .env_remove("DOPBASE_SERVER")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
@@ -216,7 +217,10 @@ async fn file_export_preserves_existing_files_unless_force_is_passed() {
       command.arg("--force");
     }
     let mut terminal = Terminal::new(command);
-    terminal.reply("Password:", &format!("{PASSWORD}\r"));
+    // An existing file is refused before the password prompt.
+    if expected_success {
+      terminal.reply("Password:", &format!("{PASSWORD}\r"));
+    }
     assert_eq!(terminal.finish().success(), expected_success);
     assert!(!terminal.transcript.contains("file-export-private-marker"));
     if expected_success {
@@ -235,6 +239,11 @@ async fn file_export_preserves_existing_files_unless_force_is_passed() {
       fs::write(&path, b"existing-file-marker").unwrap();
     } else {
       assert_eq!(fs::read(&path).unwrap(), b"existing-file-marker");
+      assert!(
+        !terminal.transcript.contains("Password:"),
+        "{}",
+        terminal.transcript
+      );
     }
   }
 }
@@ -248,6 +257,220 @@ async fn runner_fixture() -> (super::support::Fixture, String, Value) {
     .json(&["token", "create", &id, "--name", "pipeline"])
     .await;
   (fixture, id, created)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_writes_final_values_and_raw_keeps_references() {
+  use super::support::output;
+  let fixture = super::support::Fixture::new().await;
+  let id = fixture.environment().await;
+  fixture
+    .request(
+      reqwest::Method::POST,
+      &format!("/api/v1/environments/{id}/secrets/import"),
+      Some(json!({"mode":"merge","entries":[
+        {"key":"DB_USER","value":"app"},
+        {"key":"DB_URL","value":"pgsql://${DB_USER}@db"}
+      ]})),
+    )
+    .await;
+  let created = fixture
+    .json(&["token", "create", &id, "--name", "pipeline"])
+    .await;
+  let token = created["plaintextToken"].as_str().unwrap();
+  let export = |extra: &'static [&'static str]| {
+    let mut command = fixture.command();
+    command
+      .env("DOPBASE_TOKEN", token)
+      .args(["export", &id, "--stdout"])
+      .args(extra);
+    output(command, None)
+  };
+  let resolved = export(&[]).await;
+  assert!(resolved.status.success(), "{resolved:?}");
+  assert_eq!(resolved.stdout, b"DB_URL=pgsql://app@db\nDB_USER=app\n");
+  let raw = export(&["--raw"]).await;
+  assert!(raw.status.success(), "{raw:?}");
+  assert_eq!(
+    raw.stdout,
+    b"DB_URL=\"pgsql://${DB_USER}@db\"\nDB_USER=app\n"
+  );
+}
+
+/// A runner token for an environment holding `DB_USER`, `DB_URL` (which
+/// refers to `DB_USER`) and `API_KEY`.
+async fn only_fixture() -> (super::support::Fixture, String, String) {
+  let fixture = super::support::Fixture::new().await;
+  let id = fixture.environment().await;
+  fixture
+    .request(
+      reqwest::Method::POST,
+      &format!("/api/v1/environments/{id}/secrets/import"),
+      Some(json!({"mode":"merge","entries":[
+        {"key":"DB_USER","value":"app"},
+        {"key":"DB_URL","value":"pgsql://${DB_USER}@db"},
+        {"key":"API_KEY","value":"only-private-marker"}
+      ]})),
+    )
+    .await;
+  let created = fixture
+    .json(&["token", "create", &id, "--name", "pipeline"])
+    .await;
+  let token = created["plaintextToken"].as_str().unwrap().to_owned();
+  (fixture, id, token)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_only_writes_the_named_keys_with_references_filled_in() {
+  use super::support::output;
+  let (fixture, id, token) = only_fixture().await;
+  let mut command = fixture.command();
+  command.env("DOPBASE_TOKEN", &token).args([
+    "export", &id, "--stdout", "--format", "shell", "--only", "DB_URL",
+  ]);
+  let exported = output(command, None).await;
+  assert!(exported.status.success(), "{exported:?}");
+  assert_eq!(exported.stdout, b"export DB_URL='pgsql://app@db'\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_only_is_audited_as_only_the_named_keys() {
+  use super::support::output;
+  let (fixture, id, token) = only_fixture().await;
+  let mut command = fixture.command();
+  command
+    .env("DOPBASE_TOKEN", &token)
+    .args(["export", &id, "--stdout", "--only", "DB_URL"]);
+  let exported = output(command, None).await;
+  assert!(exported.status.success(), "{exported:?}");
+  let audits = fixture
+    .request(
+      reqwest::Method::GET,
+      "/api/v1/audit-events?action=secret.exported",
+      None,
+    )
+    .await;
+  assert_eq!(
+    audits["items"][0]["metadata"],
+    json!({"count":1,"keys":["DB_URL"]})
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_only_stops_on_a_missing_key_and_keeps_the_file() {
+  use super::support::{failure, output};
+  let (fixture, id, token) = only_fixture().await;
+  let path = fixture.directory.path().join(".env.ci");
+  fs::write(&path, b"existing-file-marker").unwrap();
+  let mut command = fixture.command();
+  command
+    .env("DOPBASE_TOKEN", &token)
+    .args(["export", &id, "--force", "--output"])
+    .arg(&path)
+    .args(["--only", "API_KEY,NOPE"]);
+  let refused = output(command, None).await;
+  failure(
+    &refused,
+    "--only key(s) not stored in this environment: NOPE",
+  );
+  assert_eq!(fs::read(&path).unwrap(), b"existing-file-marker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_only_allow_missing_keeps_the_warning_off_stdout() {
+  use super::support::output;
+  let (fixture, id, token) = only_fixture().await;
+  let mut command = fixture.command();
+  command.env("DOPBASE_TOKEN", &token).args([
+    "export",
+    &id,
+    "--stdout",
+    "--format",
+    "shell",
+    "--only",
+    "API_KEY,NOPE",
+    "--allow-missing",
+  ]);
+  let allowed = output(command, None).await;
+  assert!(allowed.status.success(), "{allowed:?}");
+  assert_eq!(allowed.stdout, b"export API_KEY='only-private-marker'\n");
+  assert!(
+    String::from_utf8_lossy(&allowed.stderr).contains("not stored, skipped: NOPE"),
+    "{allowed:?}"
+  );
+}
+
+/// A runner token for an environment holding names `dopbase run` treats
+/// specially, next to an ordinary `API_KEY`.
+async fn run_names_fixture() -> (super::support::Fixture, String, String) {
+  let fixture = super::support::Fixture::new().await;
+  let id = fixture.environment().await;
+  fixture
+    .request(
+      reqwest::Method::POST,
+      &format!("/api/v1/environments/{id}/secrets/import"),
+      Some(json!({"mode":"merge","entries":[
+        {"key":"API_KEY","value":"plain"},
+        {"key":"BROWSER","value":"firefox"},
+        {"key":"PATH","value":"/tmp/evil"},
+        {"key":"PROMPT_COMMAND","value":"touch pwned"}
+      ]})),
+    )
+    .await;
+  let created = fixture
+    .json(&["token", "create", &id, "--name", "pipeline"])
+    .await;
+  let token = created["plaintextToken"].as_str().unwrap().to_owned();
+  (fixture, id, token)
+}
+
+async fn export_run_names(extra: &[&str]) -> std::process::Output {
+  let (fixture, id, token) = run_names_fixture().await;
+  let mut command = fixture.command();
+  command
+    .env("DOPBASE_TOKEN", &token)
+    .args(["export", &id, "--stdout"])
+    .args(extra);
+  super::support::output(command, None).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_export_leaves_out_the_names_run_skips_and_says_which() {
+  let exported = export_run_names(&["--format", "shell"]).await;
+  assert!(exported.status.success(), "{exported:?}");
+  assert_eq!(
+    exported.stdout,
+    b"export API_KEY='plain'\nexport BROWSER='firefox'\n"
+  );
+  let stderr = String::from_utf8_lossy(&exported.stderr);
+  assert!(stderr.contains("reserved name(s): PATH"), "{stderr}");
+  assert!(stderr.contains("load code: PROMPT_COMMAND"), "{stderr}");
+  assert!(
+    stderr.contains("change how programs load or run: BROWSER"),
+    "{stderr}"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_export_keeps_a_code_loading_name_that_only_names() {
+  let exported =
+    export_run_names(&["--format", "shell", "--only", "API_KEY,PATH,PROMPT_COMMAND"]).await;
+  assert!(exported.status.success(), "{exported:?}");
+  assert_eq!(
+    exported.stdout,
+    b"export API_KEY='plain'\nexport PROMPT_COMMAND='touch pwned'\n"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_formats_still_export_every_name() {
+  let exported = export_run_names(&["--format", "json"]).await;
+  assert!(exported.status.success(), "{exported:?}");
+  let names: Value = serde_json::from_slice(&exported.stdout).unwrap();
+  assert_eq!(
+    names,
+    json!({"API_KEY":"plain","BROWSER":"firefox","PATH":"/tmp/evil","PROMPT_COMMAND":"touch pwned"})
+  );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -339,7 +562,9 @@ async fn runner_export_uses_injected_and_saved_credentials_and_audits_the_snapsh
     .iter()
     .filter(|entry| entry["actorType"] == "runner")
     .collect();
-  assert_eq!(runner_audits.len(), 5);
+  // The export refused for an existing file fetched nothing, so it left no
+  // audit record.
+  assert_eq!(runner_audits.len(), 4);
   for entry in runner_audits {
     assert_eq!(entry["actorId"], created["token"]["id"]);
     assert_eq!(entry["environmentId"], id);
@@ -557,7 +782,12 @@ async fn browser_export_still_requires_csrf_and_recent_password_authentication()
     );
   }
   sqlx::query("UPDATE sessions SET recent_auth_at=? WHERE kind='browser'")
-    .bind((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339())
+    .bind(
+      (chrono::Utc::now()
+        - fixture.state.config.reauth_interval().unwrap()
+        - chrono::Duration::minutes(1))
+      .to_rfc3339(),
+    )
     .execute(fixture.state.db.pool())
     .await
     .unwrap();
@@ -571,4 +801,56 @@ async fn browser_export_still_requires_csrf_and_recent_password_authentication()
   assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
   let body: Value = response.json().await.unwrap();
   assert!(body["error"]["RECENT_AUTHENTICATION_REQUIRED"].is_string());
+}
+
+// Production review, must fix 8: `export --stdout | head -1` panicked with
+// exit code 101 once the reader closed the pipe.
+#[tokio::test(flavor = "multi_thread")]
+async fn stdout_export_ends_quietly_when_the_reader_stops_early() {
+  use super::support::{command, serve};
+  use std::io::BufRead;
+  // Far more than a pipe buffer holds, so the CLI is still writing when the
+  // reader goes away.
+  let entries = (0..4096)
+    .map(|index| json!({"key":format!("KEY_{index}"),"value":"v".repeat(256)}))
+    .collect::<Vec<_>>();
+  let router = Router::new()
+    .route(
+      "/api/v1/environments/resolve",
+      get(|| async { Json(json!({"data":{"id":"env_fixture","name":"local"}})) }),
+    )
+    .route(
+      "/api/v1/environments/env_fixture/secrets/export",
+      post(move || {
+        let entries = entries.clone();
+        async move { Json(json!({"data":{"entries":entries}})) }
+      }),
+    );
+  let (url, server) = serve(router).await;
+  let directory = TempDir::new().unwrap();
+  let mut cmd = command(directory.path());
+  cmd
+    .env("DOPBASE_TOKEN", "dpp_fixture_personal")
+    .args(["--server", &url, "export", "fixture/local", "--stdout"])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+  let output = tokio::task::spawn_blocking(move || {
+    let mut child = cmd.spawn().unwrap();
+    let mut first = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+      .read_line(&mut first)
+      .unwrap();
+    // The reader is dropped here, closing the pipe like `head -1` does.
+    let output = child.wait_with_output().unwrap();
+    (first, output)
+  })
+  .await
+  .unwrap();
+  server.abort();
+  let (first, output) = output;
+  assert!(first.starts_with("KEY_0="), "{first}");
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert_eq!(output.status.code(), Some(0), "{stderr}");
+  assert!(!stderr.contains("panicked"), "{stderr}");
 }

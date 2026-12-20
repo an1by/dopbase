@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { grant, tempDir } from "../harness/helpers.ts";
@@ -10,6 +12,7 @@ import {
   useServer,
   type Environment,
 } from "../harness/index.ts";
+import { binaryPath, cleanEnv } from "../harness/server.ts";
 import { pty } from "../harness/terminal.ts";
 import { injected, signedInEnv, writeTemp } from "./support.ts";
 
@@ -272,7 +275,9 @@ test(
           API_KEY: apiKey,
           DATABASE_URL: dbUrl,
         });
-        expect((await stat(output)).mode & 0o077).toBe(0);
+        // Windows has no mode bits: the file keeps the ACL of its folder.
+        if (process.platform !== "win32")
+          expect((await stat(output)).mode & 0o077).toBe(0);
       },
     );
     const exists = await step(
@@ -327,11 +332,17 @@ test(
       `dopbase export ${env.ref} --stdout with piped input`,
       async () => app.cli(["export", env.ref, "--stdout"]).fails(1),
     );
-    await step("It needs an interactive password confirmation", async () => {
-      expect(piped.stderr).toContain(
-        "interactive password confirmation is required for plaintext secret access",
-      );
-    });
+    await step(
+      "It needs an interactive password confirmation, or a runner or personal token",
+      async () => {
+        expect(piped.stderr).toContain(
+          "interactive password confirmation is required for plaintext secret access",
+        );
+        expect(piped.stderr).toContain(
+          "set DOPBASE_TOKEN to a runner or personal token",
+        );
+      },
+    );
     const typed = await step(
       `dopbase export ${env.ref} --stdout, typing the root password`,
       async () =>
@@ -404,6 +415,79 @@ test(
       for (const [key, value] of Object.entries(values)) {
         expect(await injected(app, target.ref, key)).toBe(value);
       }
+    });
+  },
+);
+
+test(
+  "export --stdout stops quietly when the reader closes the pipe",
+  {
+    tag: "@export",
+    annotation: about(
+      "`dopbase export ENV --stdout | head -1` on an export larger than a pipe buffer prints the first line and exits 0, with no panic, once the reader goes away.",
+    ),
+  },
+  async () => {
+    const env = await app.make.environment();
+    await step("Import 400 secrets, about 200 KB of output", async () => {
+      const entries = Array.from({ length: 400 }, (_, index) => ({
+        key: `KEY_${String(index).padStart(3, "0")}`,
+        value: "v".repeat(512),
+      }));
+      await app.api.must("POST", `/environments/${env.id}/secrets/import`, {
+        mode: "merge",
+        entries,
+      });
+    });
+    const reader = await readerToken(env);
+    const { code, first, stderr } = await step(
+      `dopbase export ${env.ref} --stdout | head -1`,
+      async () => {
+        const child = spawn(binaryPath(), ["export", env.ref, "--stdout"], {
+          env: cleanEnv(reader),
+        });
+        let stderr = "";
+        child.stderr.on("data", (chunk) => (stderr += chunk));
+        let buffered = "";
+        const first = await new Promise<string>((done) => {
+          child.stdout.on("data", (chunk) => {
+            buffered += chunk;
+            const end = buffered.indexOf("\n");
+            if (end >= 0) {
+              // Like `head -1`: take one line, then close the pipe.
+              child.stdout.destroy();
+              done(buffered.slice(0, end));
+            }
+          });
+        });
+        const [code] = (await once(child, "close")) as [number | null];
+        return { code, first, stderr };
+      },
+    );
+    await step("The first line arrives and the CLI exits 0", async () => {
+      expect(first).toBe(`KEY_000=${"v".repeat(512)}`);
+      expect(stderr).not.toContain("panicked");
+      expect(code).toBe(0);
+    });
+  },
+);
+
+test(
+  "without secret references, ${KEY} reaches the app and the export as written",
+  {
+    tag: "@export",
+    annotation: about(
+      "References are off by default: `dopbase run` and `dopbase export` hand over `${DB_USER}` exactly as stored, and --raw makes no difference.",
+    ),
+  },
+  async () => {
+    const env = await app.make.environment();
+    await app.make.secret(env, "DB_USER");
+    await app.make.secret(env, "DB_URL", "pgsql://${DB_USER}@db");
+    await step(`dopbase run ${env.ref} gets DB_URL as written`, async () => {
+      expect(await injected(app, env.ref, "DB_URL")).toBe(
+        "pgsql://${DB_USER}@db",
+      );
     });
   },
 );

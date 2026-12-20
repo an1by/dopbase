@@ -53,9 +53,11 @@ function mapError(cause: unknown): void {
     }
     if (
       cause.hasCode("REQUEST_INVALID") ||
-      cause.hasCode("ENVIRONMENT_NAME_INVALID")
+      cause.hasCode("ENVIRONMENT_NAME_INVALID") ||
+      cause.hasCode("PROJECT_NAME_INVALID")
     ) {
-      error.value = "Use 1–64 characters: letters, numbers, '-', '_'.";
+      error.value =
+        "Use lowercase letters, numbers and single hyphens, starting with a letter. 63 characters at most.";
       return;
     }
   }

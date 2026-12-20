@@ -1,7 +1,8 @@
 // Deletes what test runs leave behind: the e2e report and results, unit test
 // coverage, the Rust coverage build, and e2e and sandbox servers left in the
 // temp folder. Source code is never touched (e2e/coverage/ is the coverage
-// checker, not output), so only the paths listed here go.
+// checker, not output), and neither are the demo videos in .e2e/demo/, so
+// only the paths listed here go.
 //
 //   bun run clean:test [--dry-run]
 //
@@ -14,8 +15,12 @@ import { join, relative, resolve } from "node:path";
 const ROOT = resolve(import.meta.dirname, "..");
 const dryRun = process.argv.includes("--dry-run");
 
+// .e2e/demo/ holds the recorded demo videos. They are kept artifacts, not
+// test output, so .e2e is emptied entry by entry and demo/ is left alone.
+const E2E = ".e2e";
+const KEEP_IN_E2E = new Set(["demo"]);
+
 const TARGETS: [string, string][] = [
-  [".e2e", "e2e report, traces, screenshots and videos"],
   ["ui/coverage", "UI unit test coverage"],
   ["app/target/llvm-cov", "Rust coverage report"],
   ["app/target/llvm-cov-target", "Rust coverage build"],
@@ -40,6 +45,13 @@ function human(bytes: number): string {
 }
 
 const found: { path: string; label: string }[] = [];
+const e2eDir = join(ROOT, E2E);
+if (existsSync(e2eDir)) {
+  for (const entry of readdirSync(e2eDir)) {
+    if (KEEP_IN_E2E.has(entry)) continue;
+    found.push({ path: join(e2eDir, entry), label: "e2e test output" });
+  }
+}
 for (const [path, label] of TARGETS) {
   const full = join(ROOT, path);
   if (existsSync(full)) found.push({ path: full, label });

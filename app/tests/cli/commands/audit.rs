@@ -386,9 +386,18 @@ async fn audit_retention_archives_expired_records_and_verification_continues() {
 fn next_page(stderr: &[u8]) -> Option<Vec<String>> {
   let stderr = String::from_utf8_lossy(stderr);
   let (_, command) = stderr.split_once("Next page: dopbase ")?;
+  // Split it the way the shell the hint is written for would: PowerShell on
+  // Windows, passing it to a native program as it would to dopbase.exe.
+  #[cfg(not(windows))]
   let split = std::process::Command::new("sh")
     .arg("-c")
     .arg(format!("printf '%s\\n' {}", command.trim()))
+    .output()
+    .unwrap();
+  #[cfg(windows)]
+  let split = std::process::Command::new("powershell")
+    .args(["-NoProfile", "-NonInteractive", "-Command"])
+    .arg(format!("& printf '%s\\n' {}", command.trim()))
     .output()
     .unwrap();
   assert!(split.status.success(), "{command}");
@@ -691,4 +700,49 @@ async fn audit_list_shows_people_without_audit_read_only_their_own_actions() {
       .all(|event| event["actorId"] == member["data"]["id"]),
     "{events}"
   );
+}
+
+/// The `Anchor:` line and exit code `audit verify --anchor` prints for
+/// `seq` and `hash`.
+async fn anchor_check(
+  fixture: &Fixture,
+  seq: u64,
+  hash: &str,
+) -> (String, Option<i32>) {
+  let result = fixture
+    .run(&["audit", "verify", "--anchor", &format!("{seq}:{hash}")])
+    .await;
+  let stdout = String::from_utf8(result.stdout).unwrap();
+  (
+    super::support::field(&stdout, "Anchor:"),
+    result.status.code(),
+  )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_verify_says_whether_an_anchor_still_matches_the_log() {
+  let fixture = Fixture::new().await;
+  fixture.environment().await;
+  let report = fixture.json(&["audit", "verify"]).await;
+  let head = report["headSeq"].as_u64().unwrap();
+  let hash = report["headHash"].as_str().unwrap();
+
+  let (anchor, code) = anchor_check(&fixture, head, hash).await;
+  assert_eq!(anchor, format!("sequence {head} matched"));
+  assert_eq!(code, Some(0));
+
+  let (anchor, code) = anchor_check(&fixture, head, &"0".repeat(64)).await;
+  assert!(
+    anchor.starts_with(&format!("sequence {head} MISMATCH")),
+    "{anchor}"
+  );
+  assert_eq!(code, Some(2));
+
+  let (anchor, code) = anchor_check(&fixture, head + 100, hash).await;
+  assert!(
+    anchor.starts_with(&format!("sequence {} MISSING", head + 100)),
+    "{anchor}"
+  );
+  assert_eq!(code, Some(2));
+  fixture.stop().await;
 }

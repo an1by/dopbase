@@ -1,27 +1,37 @@
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-pub(crate) const UP_MIGRATION: &str = "\
-`dopbase server up` has been replaced by `dopbase server start --background`.
-You can also use `dopbase server start -b`.
+/// For `server start --background` and the older `server up`.
+pub(crate) const BACKGROUND_REMOVED: &str = "\
+Dopbase no longer runs the server in the background.
 
-Use `dopbase server start` to run the server in this terminal.
+Run `dopbase server start` in a terminal, or let Docker or systemd keep it running.
 
 No server was started.";
-pub(crate) const DOWN_MIGRATION: &str = "\
-`dopbase server down` has been replaced by `dopbase server stop`.
-Use `dopbase server stop --timeout 30` to allow more time for shutdown.
+/// For `server stop` and the older `server down`.
+pub(crate) const STOP_REMOVED: &str = "\
+`dopbase server stop` was removed with the background server.
+
+Stop the server with Ctrl+C in its terminal, or with `docker stop` or `systemctl stop`.
 
 No server was stopped.";
+pub(crate) const RESTART_REMOVED: &str = "\
+`dopbase server restart` was removed with the background server.
+
+Stop the server, then run `dopbase server start` again. Docker and systemd have their own restart.
+
+No server was restarted.";
+pub(crate) const LOGS_REMOVED: &str = "\
+`dopbase server logs` was removed with the background server.
+
+The server writes its log to the terminal it runs in. Under Docker or systemd, read it with `docker logs` or `journalctl`.";
 
 pub(crate) const HELP: &str = "\
 Examples:
   dopbase server setup
   dopbase server start
-  dopbase server start --background --port 9000
+  dopbase server start --port 9000
   dopbase server status
-  dopbase server logs --watch
-  dopbase server stop
 ";
 
 const START_HELP: &str = "\
@@ -29,31 +39,18 @@ Fresh instances use web setup. Set DOPBASE_ROOT_EMAIL to create root with a gene
 Initialized instances start normally and ignore DOPBASE_ROOT_EMAIL.
 With the web UI disabled, supply a root email or run `dopbase server setup` first.
 Pending factory resets require explicit setup.
+The server runs until you stop it with Ctrl+C. To keep it running, use Docker or systemd.
 
 Examples:
   dopbase server start
   dopbase server start --port 9000
   dopbase server start --no-web-ui
-  dopbase server start --background
-  dopbase server start -b --port 9000
-  dopbase server start --host 0.0.0.0 --public-url https://dopbase.example.com
-";
-const STOP_HELP: &str = "\
-Examples:
-  dopbase server stop
-  dopbase server stop --timeout 30
+  dopbase server start --host 0.0.0.0 --public-url https://example.dopbase.dev
 ";
 const STATUS_HELP: &str = "\
 Examples:
   dopbase server status
   dopbase --data-dir /srv/dopbase server status
-";
-const LOGS_HELP: &str = "\
-Examples:
-  dopbase server logs
-  dopbase server logs --lines 50
-  dopbase server logs --watch
-  dopbase server logs --clean
 ";
 
 #[derive(Subcommand, Debug)]
@@ -61,49 +58,43 @@ pub enum ServerCommand {
   /// Initialize a local instance before starting the server.
   #[command(after_help = SETUP_HELP)]
   Setup(ServerSetupArgs),
-  /// Run the server in the foreground. Press Ctrl+C to stop it.
+  /// Run the server in this terminal. Press Ctrl+C to stop it.
   #[command(after_help = START_HELP)]
   Start(ServerStartArgs),
-  /// Stop the managed background server.
-  #[command(after_help = STOP_HELP)]
-  Stop {
-    /// Seconds to wait for a graceful shutdown before forcing it.
-    #[arg(long, default_value_t = 10)]
-    timeout: u64,
-  },
-  /// Restart the running background server with its saved launch settings.
-  #[command(
-    after_help = "Examples:\n  dopbase server restart\n  dopbase server restart --timeout 30"
-  )]
-  Restart {
-    /// Seconds to allow for graceful shutdown before forcing it.
-    #[arg(long, default_value_t = 10)]
-    timeout: u64,
-  },
-  #[command(hide = true, about = "Replaced by server start --background", after_help = UP_MIGRATION)]
-  Up(ServerLaunchArgs),
-  #[command(hide = true, about = "Replaced by server stop", after_help = DOWN_MIGRATION)]
-  Down {
-    /// Legacy shutdown timeout; this command only prints migration instructions.
-    #[arg(long, default_value_t = 10)]
-    timeout: u64,
-  },
-  /// Show whether the local server is running in the foreground or background.
+  /// Show whether the local server is running.
   #[command(after_help = STATUS_HELP)]
   Status,
-  /// Print logs written by the managed background server.
-  #[command(after_help = LOGS_HELP)]
-  Logs {
-    /// Number of recent lines to print.
-    #[arg(long, default_value_t = 100, value_name = "COUNT")]
-    lines: usize,
-    /// Clear the background server log before reading or watching it.
-    #[arg(long)]
-    clean: bool,
-    /// Continue printing new lines until Ctrl+C.
-    #[arg(short = 'w', long)]
-    watch: bool,
-  },
+  #[command(hide = true, about = "Removed: stop the server with Ctrl+C", after_help = STOP_REMOVED)]
+  Stop(RemovedStopArgs),
+  #[command(hide = true, about = "Removed: stop the server and start it again", after_help = RESTART_REMOVED)]
+  Restart(RemovedStopArgs),
+  #[command(hide = true, about = "Removed: the server logs to its terminal", after_help = LOGS_REMOVED)]
+  Logs(RemovedLogsArgs),
+  #[command(hide = true, about = "Removed: use server start", after_help = BACKGROUND_REMOVED)]
+  Up(ServerLaunchArgs),
+  #[command(hide = true, about = "Removed: stop the server with Ctrl+C", after_help = STOP_REMOVED)]
+  Down(RemovedStopArgs),
+}
+
+/// The flags `server stop`, `restart` and `down` took. They are accepted
+/// and ignored, so an old script gets the notice and not a usage error,
+/// and a global flag after them, such as `--json`, still works.
+#[derive(Args, Debug, Default)]
+pub struct RemovedStopArgs {
+  #[arg(long, hide = true, value_name = "SECONDS")]
+  pub timeout: Option<u64>,
+}
+
+/// The flags `server logs` took, accepted and ignored like
+/// [`RemovedStopArgs`].
+#[derive(Args, Debug, Default)]
+pub struct RemovedLogsArgs {
+  #[arg(long, hide = true, value_name = "COUNT")]
+  pub lines: Option<usize>,
+  #[arg(long, hide = true)]
+  pub clean: bool,
+  #[arg(short = 'w', long, hide = true)]
+  pub watch: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -113,12 +104,9 @@ pub struct ServerStartArgs {
   /// Disable the web UI for this run, overriding server.toml or DOPBASE_WEB_UI.
   #[arg(long)]
   pub no_web_ui: bool,
-  /// Start the server in the background on macOS or Linux.
-  #[arg(short = 'b', long, conflicts_with = "supervised")]
+  /// Removed. Kept so an old command line gets a notice, not a usage error.
+  #[arg(short = 'b', long, hide = true)]
   pub background: bool,
-  /// Internal: set on the detached child process.
-  #[arg(long, hide = true)]
-  pub supervised: bool,
 }
 
 #[derive(Args, Clone, Debug, Default)]

@@ -160,12 +160,9 @@ export function useAgentTokenDialog(
     nameError.value = null;
     expiryError.value = null;
     error.value = null;
+    // Left empty, the server picks a random name.
     const trimmed = name.value.trim();
-    if (!trimmed) {
-      nameError.value = `Name the token, like ${namePlaceholder.value}.`;
-      return false;
-    }
-    if (!isValidSlug(trimmed)) {
+    if (trimmed && !isValidSlug(trimmed)) {
       nameError.value =
         "Use lowercase letters, numbers and single hyphens, starting with a letter.";
       return false;
@@ -189,7 +186,7 @@ export function useAgentTokenDialog(
     try {
       await runWithReauth(async () => {
         created.value = await createAgentToken(agent.value.id, {
-          name: trimmed,
+          ...(trimmed ? { name: trimmed } : {}),
           level: level.value,
           ...(scope && scope.scopeType !== "all"
             ? { scopeType: scope.scopeType, scope: scope.scope }
@@ -203,7 +200,8 @@ export function useAgentTokenDialog(
       if (cause instanceof DOMException && cause.name === "AbortError")
         return false;
       if (cause instanceof ApiError && cause.status === 409)
-        nameError.value = "This agent already has a token with that name.";
+        nameError.value =
+          "A live token of this agent already has this name. Revoke it or pick another name.";
       else error.value = errorMessage(cause, "Could not create the token.");
       return false;
     } finally {

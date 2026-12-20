@@ -109,19 +109,21 @@ const signInClass: Record<SignInMethod, string> = {
           :options="STATUS_FILTERS" />
       </div>
 
+      <!-- A failed refresh keeps the list it had, so the alert sits above it. -->
       <div v-if="loadError" class="flex flex-col items-start gap-3">
         <DbAlert>{{ loadError }}</DbAlert>
         <DbButton size="sm" @click="controller.load">Try again</DbButton>
       </div>
 
-      <div v-else-if="users === null" class="flex flex-col gap-2">
+      <div v-if="users === null" class="flex flex-col gap-2">
         <DbSkeleton
           v-for="line in 5"
           :key="line"
           class="h-12 w-full rounded-control" />
       </div>
 
-      <template v-else>
+      <!-- A first load that failed has no list to show. -->
+      <template v-else-if="users.length > 0 || !loadError">
         <!-- Table on wider screens -->
         <div
           class="hidden overflow-x-auto rounded-card border border-line bg-panel sm:block">

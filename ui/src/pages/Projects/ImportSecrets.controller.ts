@@ -75,11 +75,16 @@ export function useImportSecretsController() {
   const effectGroups = computed(() => {
     const result = dryResult.value;
     if (!result) return [];
+    // A key that holds a file is marked where the import would overwrite
+    // or delete it, since the file can't be seen in a .env file.
+    const files = new Set(result.fileKeys ?? []);
+    const marked = (keys: string[]) =>
+      keys.map((key) => (files.has(key) ? `${key} (file)` : key));
     return [
       { label: "added", keys: result.addedKeys },
-      { label: "updated", keys: result.updatedKeys },
+      { label: "updated", keys: marked(result.updatedKeys) },
       { label: "unchanged", keys: result.unchangedKeys },
-      { label: "deleted", keys: result.deletedKeys },
+      { label: "deleted", keys: marked(result.deletedKeys) },
     ].filter((group) => group.keys.length > 0);
   });
 

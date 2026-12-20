@@ -1,10 +1,10 @@
 use std::{
   collections::{HashMap, VecDeque},
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, MutexGuard, PoisonError},
   time::{Duration, Instant},
 };
 
-const WINDOW: Duration = Duration::from_secs(15 * 60);
+const WINDOW: Duration = Duration::from_secs(5 * 60);
 const MAX_FAILURES: u32 = 5;
 const MAX_ENTRIES: usize = 10_000;
 // Only locked buckets can push the map past MAX_ENTRIES. Past this ceiling
@@ -15,12 +15,22 @@ const REFUSAL_HOURS: usize = 24;
 
 #[derive(Clone)]
 pub struct RateLimiter {
+  // Shared by every request that signs in or checks a code. A std mutex
+  // fits: each critical section is a few map operations and no guard is
+  // held across an await.
   entries: Arc<Mutex<HashMap<String, Entry>>>,
   max_entries: usize,
   hard_max_entries: usize,
   /// Refused checks per UTC hour, oldest first. Kept in memory only: the
   /// Status page shows the last day, and a restart starting from zero is fine.
-  refusals: Arc<std::sync::Mutex<VecDeque<(i64, u64)>>>,
+  refusals: Arc<Mutex<VecDeque<(i64, u64)>>>,
+}
+
+/// Locks one of the limiter's mutexes. A poisoned lock is recovered: the
+/// maps hold only counters, so a half-finished update costs a key one
+/// attempt at most, and refusing every sign-in until a restart is worse.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct Entry {
@@ -79,23 +89,20 @@ impl Reservation {
   /// Counts the attempt as a failure.
   pub fn fail(mut self) {
     self.settled = true;
-    let mut entries = self.limiter.entries.lock().unwrap();
-    if !entries.contains_key(&self.key) {
-      self.limiter.make_room(&mut entries);
-    }
-    let limit = self.limit;
-    let entry = entries
-      .entry(self.key.clone())
-      .or_insert_with(|| Entry::fresh(limit));
-    entry.pending = entry.pending.saturating_sub(1);
-    entry.roll();
-    entry.failures += 1;
+    let mut entries = lock(&self.limiter.entries);
+    self
+      .limiter
+      .with_bucket(&mut entries, &self.key, self.limit, |entry| {
+        entry.pending = entry.pending.saturating_sub(1);
+        entry.roll();
+        entry.failures += 1;
+      });
   }
 
   /// The attempt worked: forget every failure recorded for the key.
   pub fn succeed(mut self) {
     self.settled = true;
-    let mut entries = self.limiter.entries.lock().unwrap();
+    let mut entries = lock(&self.limiter.entries);
     if let Some(entry) = entries.get_mut(&self.key) {
       entry.pending = entry.pending.saturating_sub(1);
       entry.failures = 0;
@@ -148,7 +155,7 @@ impl RateLimiter {
 
   fn record_refusal(&self) {
     let hour = chrono::Utc::now().timestamp().div_euclid(3600);
-    let mut refusals = self.refusals.lock().unwrap();
+    let mut refusals = lock(&self.refusals);
     match refusals.back_mut() {
       Some((last, count)) if *last == hour => *count += 1,
       _ => refusals.push_back((hour, 1)),
@@ -165,7 +172,7 @@ impl RateLimiter {
   /// last entry is the current hour.
   pub fn refusals_by_hour(&self) -> Vec<u64> {
     let hour = chrono::Utc::now().timestamp().div_euclid(3600);
-    let refusals = self.refusals.lock().unwrap();
+    let refusals = lock(&self.refusals);
     (0..REFUSAL_HOURS as i64)
       .rev()
       .map(|ago| {
@@ -214,6 +221,27 @@ impl RateLimiter {
     }
   }
 
+  /// Runs `update` on `key`'s bucket, making one when there is none. The
+  /// owned key is built only for a new bucket, which is also the only time
+  /// the map may need room.
+  fn with_bucket<R>(
+    &self,
+    entries: &mut HashMap<String, Entry>,
+    key: &str,
+    limit: u32,
+    update: impl FnOnce(&mut Entry) -> R,
+  ) -> R {
+    if let Some(entry) = entries.get_mut(key) {
+      return update(entry);
+    }
+    self.make_room(entries);
+    update(
+      entries
+        .entry(key.to_owned())
+        .or_insert_with(|| Entry::fresh(limit)),
+    )
+  }
+
   /// Holds one attempt against `key`'s budget, or `None` when the key is
   /// locked or the limiter is full. Failures plus attempts in flight never
   /// pass the limit, so `n` parallel requests can't each pass a separate
@@ -234,25 +262,21 @@ impl RateLimiter {
     limit: u32,
   ) -> Option<Reservation> {
     let allowed = {
-      let mut entries = self.entries.lock().unwrap();
+      let mut entries = lock(&self.entries);
       if !entries.contains_key(key) && entries.len() >= self.hard_max_entries {
         entries.retain(|_, entry| !entry.expired() || entry.pending > 0);
       }
       if !entries.contains_key(key) && entries.len() >= self.hard_max_entries {
         false
       } else {
-        if !entries.contains_key(key) {
-          self.make_room(&mut entries);
-        }
-        let entry = entries
-          .entry(key.to_owned())
-          .or_insert_with(|| Entry::fresh(limit));
-        entry.roll();
-        let open = entry.failures + entry.pending < entry.limit;
-        if open {
-          entry.pending += 1;
-        }
-        open
+        self.with_bucket(&mut entries, key, limit, |entry| {
+          entry.roll();
+          let open = entry.failures + entry.pending < entry.limit;
+          if open {
+            entry.pending += 1;
+          }
+          open
+        })
       }
     };
     if !allowed {
@@ -271,7 +295,7 @@ impl RateLimiter {
     &self,
     key: &str,
   ) {
-    let mut entries = self.entries.lock().unwrap();
+    let mut entries = lock(&self.entries);
     if let Some(entry) = entries.get_mut(key) {
       entry.pending = entry.pending.saturating_sub(1);
       if entry.pending == 0 && entry.failures == 0 {
@@ -284,7 +308,7 @@ impl RateLimiter {
     &self,
     key: &str,
   ) -> bool {
-    let mut entries = self.entries.lock().unwrap();
+    let mut entries = lock(&self.entries);
     let allowed = if let Some(entry) = entries.get(key) {
       !entry.locked()
     } else {
@@ -303,15 +327,11 @@ impl RateLimiter {
     &self,
     key: &str,
   ) {
-    let mut entries = self.entries.lock().unwrap();
-    if !entries.contains_key(key) {
-      self.make_room(&mut entries);
-    }
-    let entry = entries
-      .entry(key.to_owned())
-      .or_insert_with(|| Entry::fresh(MAX_FAILURES));
-    entry.roll();
-    entry.failures += 1;
+    let mut entries = lock(&self.entries);
+    self.with_bucket(&mut entries, key, MAX_FAILURES, |entry| {
+      entry.roll();
+      entry.failures += 1;
+    });
   }
 
   /// How long a key's failures count, which is also the longest a locked
@@ -325,7 +345,7 @@ impl RateLimiter {
     &self,
     key: &str,
   ) -> u32 {
-    match self.entries.lock().unwrap().get(key) {
+    match lock(&self.entries).get(key) {
       Some(entry) if !entry.expired() => entry.limit.saturating_sub(entry.failures),
       _ => MAX_FAILURES,
     }
@@ -337,7 +357,7 @@ impl RateLimiter {
     &self,
     key: &str,
   ) -> Option<Duration> {
-    let entries = self.entries.lock().unwrap();
+    let entries = lock(&self.entries);
     let entry = entries.get(key).filter(|entry| entry.locked())?;
     Some(WINDOW.saturating_sub(entry.started.elapsed()))
   }
@@ -346,6 +366,6 @@ impl RateLimiter {
     &self,
     key: &str,
   ) {
-    self.entries.lock().unwrap().remove(key);
+    lock(&self.entries).remove(key);
   }
 }

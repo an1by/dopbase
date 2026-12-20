@@ -1,7 +1,7 @@
 import { LEVELS, reaches } from "~/services/access.api";
 import type { Capability, Level } from "~/services/access.api";
 import type { Role, SignIn, TokenScope } from "~/services/roles.api";
-import { formatLevel, formatList } from "~/utils/format";
+import { formatDays, formatLevel, formatList } from "~/utils/format";
 import { ROLE_CAPABILITIES } from "./Roles.controller";
 
 /** What the summary reads from the role editor's form. */
@@ -129,7 +129,7 @@ function tokenSummary(draft: RoleDraft): { value: string; detail: string } {
     !draft.capabilities.includes("tokens.personal")
   )
     return { value: "None", detail: "No personal tokens" };
-  const days = `${draft.tokenMaxTtlDays ?? 365} days`;
+  const days = formatDays(draft.tokenMaxTtlDays ?? 365);
   if (draft.tokenScope === "audit")
     return { value: `Audit log · ${days}`, detail: "No project data" };
   return {

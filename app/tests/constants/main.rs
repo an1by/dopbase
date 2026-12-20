@@ -111,11 +111,29 @@ fn path_builders_match_the_previous_format_output() {
     api::backups::restore("snapshot.dop"),
     "/api/v1/backups/snapshot.dop/restore"
   );
+}
 
+// Production review, must fix 6: a name with `/`, `#` or `?` reached another
+// route, so `project delete 'app#old'` deleted the project `app`.
+#[test]
+fn path_values_are_encoded_as_one_segment() {
   assert_eq!(api::projects::item("a/b"), "/api/v1/projects/a%2Fb");
   assert_eq!(
     api::projects::environments("workspace1/api"),
     "/api/v1/projects/workspace1%2Fapi/environments"
+  );
+  assert_eq!(api::projects::item("app#old"), "/api/v1/projects/app%23old");
+  assert_eq!(
+    api::projects::item("app?x=1"),
+    "/api/v1/projects/app%3Fx%3D1"
+  );
+  assert_eq!(api::projects::item("50%"), "/api/v1/projects/50%25");
+  assert_eq!(api::projects::item("my app"), "/api/v1/projects/my%20app");
+  assert_eq!(api::projects::item("ünï"), "/api/v1/projects/%C3%BCn%C3%AF");
+  // The unreserved characters stay as they are.
+  assert_eq!(
+    api::secrets::item("env_01", "API-KEY.v2~x"),
+    "/api/v1/environments/env_01/secrets/API-KEY.v2~x"
   );
 }
 

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   apiRequest,
@@ -14,6 +14,10 @@ beforeEach(() => {
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
   registerCsrfProvider(() => null);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -60,22 +64,25 @@ describe("apiRequest", () => {
     expect(init.body).toBe(JSON.stringify({ name: "app" }));
   });
 
-  it("injects the CSRF header on mutations when provided", async () => {
+  it("adds the CSRF header to a mutation", async () => {
     registerCsrfProvider(() => "csrf_123");
-    fetchMock.mockResolvedValue(
+    fetchMock.mockResolvedValueOnce(
       jsonResponse({ success: true, message: "OK", data: null }),
     );
     await apiRequest("/x", { method: "POST" });
     expect(fetchMock.mock.calls[0][1].headers["X-Dopbase-CSRF"]).toBe(
       "csrf_123",
     );
+  });
+
+  it("leaves the CSRF header off a GET", async () => {
+    registerCsrfProvider(() => "csrf_123");
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ success: true, message: "OK", data: null }),
+    );
     await apiRequest("/x", { method: "GET" });
     expect(
-      fetchMock.mock.calls[1][1].headers["X-Dopbase-CSRF"],
-    ).toBeUndefined();
-    await apiRequest("/x", { method: "POST", anonymous: true });
-    expect(
-      fetchMock.mock.calls[2][1].headers["X-Dopbase-CSRF"],
+      fetchMock.mock.calls[0][1].headers["X-Dopbase-CSRF"],
     ).toBeUndefined();
   });
 
@@ -94,6 +101,14 @@ describe("apiRequest", () => {
     expect(apiError.message).toBe("Please use proper email");
   });
 
+  it("finds only the codes the server sent, not names from the object prototype", () => {
+    const error = new ApiError(422, {
+      EMAIL_INVALID: "Please use proper email",
+    });
+    expect(error.hasCode("toString")).toBe(false);
+    expect(error.hasCode("constructor")).toBe(false);
+  });
+
   it("notifies unauthorized listeners on 401", async () => {
     const spy = vi.fn();
     const off = onUnauthorized(spy);
@@ -106,11 +121,19 @@ describe("apiRequest", () => {
     await expect(apiRequest("/x")).rejects.toBeInstanceOf(ApiError);
     expect(spy).toHaveBeenCalledTimes(1);
     off();
+  });
+
+  it("stops telling an unauthorized listener once it unsubscribes", async () => {
+    const spy = vi.fn();
+    onUnauthorized(spy)();
     fetchMock.mockResolvedValueOnce(
-      jsonResponse({ success: false, error: {} }, 401),
+      jsonResponse(
+        { success: false, error: { AUTHENTICATION_INVALID: "expired" } },
+        401,
+      ),
     );
     await expect(apiRequest("/x")).rejects.toBeInstanceOf(ApiError);
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it("notifies session-expiry listeners when the CSRF token is rejected", async () => {
@@ -156,35 +179,38 @@ describe("apiRequest", () => {
     off();
   });
 
-  it("can suppress auth notifications for credential checks", async () => {
+  it("keeps a 401 quiet when auth notifications are off", async () => {
     const unauthorized = vi.fn();
-    const reauth = vi.fn();
-    const offUnauthorized = onUnauthorized(unauthorized);
-    const offReauth = onReauthenticationRequired(reauth);
-    fetchMock
-      .mockResolvedValueOnce(
-        jsonResponse(
-          { success: false, error: { AUTHENTICATION_INVALID: "no" } },
-          401,
-        ),
-      )
-      .mockResolvedValueOnce(
-        jsonResponse(
-          { success: false, error: { RECENT_AUTHENTICATION_REQUIRED: "no" } },
-          403,
-        ),
-      );
+    const off = onUnauthorized(unauthorized);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        { success: false, error: { AUTHENTICATION_INVALID: "no" } },
+        401,
+      ),
+    );
 
     await expect(
       apiRequest("/reauth", { notifyAuthEvents: false }),
     ).rejects.toBeInstanceOf(ApiError);
+    expect(unauthorized).not.toHaveBeenCalled();
+    off();
+  });
+
+  it("keeps a reauthentication challenge quiet when auth notifications are off", async () => {
+    const reauth = vi.fn();
+    const off = onReauthenticationRequired(reauth);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        { success: false, error: { RECENT_AUTHENTICATION_REQUIRED: "no" } },
+        403,
+      ),
+    );
+
     await expect(
       apiRequest("/reveal", { notifyAuthEvents: false }),
     ).rejects.toBeInstanceOf(ApiError);
-    expect(unauthorized).not.toHaveBeenCalled();
     expect(reauth).not.toHaveBeenCalled();
-    offUnauthorized();
-    offReauth();
+    off();
   });
 
   it("notifies reauthentication listeners on the 403 challenge", async () => {
@@ -225,5 +251,136 @@ describe("apiRequest", () => {
     const apiError = error as ApiError;
     expect(apiError.status).toBe(0);
     expect(apiError.hasCode("NETWORK_ERROR")).toBe(true);
+  });
+});
+
+describe("apiRequest edge cases", () => {
+  it("sends FormData as is, without a JSON content type", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ success: true, message: "OK", data: null }),
+    );
+    const form = new FormData();
+    await apiRequest("/upload", { method: "POST", body: form });
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.body).toBe(form);
+    expect(init.headers["Content-Type"]).toBeUndefined();
+  });
+
+  it("skips the CSRF header for anonymous mutations", async () => {
+    registerCsrfProvider(() => "csrf_1");
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ success: true, message: "OK", data: null }),
+    );
+    await apiRequest("/login", { method: "POST", anonymous: true });
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.headers["X-Dopbase-CSRF"]).toBeUndefined();
+  });
+
+  it("returns a blob when asked", async () => {
+    const blob = new Blob(["key"]);
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      blob: async () => blob,
+    } as unknown as Response);
+    const result = await apiRequest("/key", { responseType: "blob" });
+    expect(result.data).toBe(blob);
+  });
+
+  it("rejects an unreadable success body", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new SyntaxError("bad json");
+      },
+    } as unknown as Response);
+    await expect(apiRequest("/x")).rejects.toMatchObject({
+      codes: { INVALID_RESPONSE: expect.any(String) },
+    });
+  });
+
+  it("rethrows the abort reason when cancelled before the response", async () => {
+    const scope = new AbortController();
+    scope.abort("stopped");
+    fetchMock.mockRejectedValueOnce(new Error("aborted"));
+    await expect(apiRequest("/x", { signal: scope.signal })).rejects.toBe(
+      "stopped",
+    );
+  });
+
+  it("rethrows the abort reason when cancelled while the body arrives", async () => {
+    const scope = new AbortController();
+    scope.abort("stopped");
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new Error("cut off");
+      },
+    } as unknown as Response);
+    await expect(apiRequest("/x", { signal: scope.signal })).rejects.toBe(
+      "stopped",
+    );
+  });
+
+  it("falls back to a generic code for an empty error body", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: {} }, 500));
+    await expect(apiRequest("/x")).rejects.toMatchObject({
+      status: 500,
+      firstCode: "INTERNAL_ERROR",
+    });
+  });
+
+  it("says the error body was unreadable when it isn't JSON", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 502,
+      json: async () => {
+        throw new SyntaxError("html");
+      },
+    } as unknown as Response);
+    await expect(apiRequest("/x")).rejects.toMatchObject({
+      status: 502,
+      message: "The server returned an unreadable error response.",
+    });
+  });
+
+  it("uses a default message when no code has one", () => {
+    expect(new ApiError(500, {}).message).toBe("The request failed.");
+  });
+
+  it("stops telling a session-expiry listener once it unsubscribes", async () => {
+    const listener = vi.fn();
+    onSessionExpired(listener)();
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          success: false,
+          error: { AUTHORIZATION_DENIED: "A valid CSRF token is required." },
+        },
+        403,
+      ),
+    );
+    await expect(apiRequest("/x", { method: "POST" })).rejects.toBeInstanceOf(
+      ApiError,
+    );
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("stops telling a reauthentication listener once it unsubscribes", async () => {
+    const listener = vi.fn();
+    onReauthenticationRequired(listener)();
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          success: false,
+          error: { RECENT_AUTHENTICATION_REQUIRED: "confirm password" },
+        },
+        403,
+      ),
+    );
+    await expect(apiRequest("/x")).rejects.toBeInstanceOf(ApiError);
+    expect(listener).not.toHaveBeenCalled();
   });
 });

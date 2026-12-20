@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { nextTick, ref } from "vue";
 import {
   describeExpiry,
@@ -7,6 +7,7 @@ import {
 import * as tokensApi from "~/services/tokens.api";
 import { ApiError } from "~/services/http.client";
 import { mountController } from "~/tests/mount-controller";
+import { settle } from "~/tests/people";
 import { cacheContents } from "~/tests/pinia";
 import { useRunDialogController } from "./RunDialog.controller";
 import type { Environment } from "~/services";
@@ -22,6 +23,14 @@ const token = {
   lastUsedAt: null,
   revokedAt: null,
 };
+
+const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+
+afterEach(() => {
+  vi.useRealTimers();
+  if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+  else Reflect.deleteProperty(navigator, "clipboard");
+});
 
 function makeController() {
   return mountController(() => useTokensPanelController(ref("env_1")))
@@ -45,7 +54,7 @@ describe("useTokensPanelController", () => {
     resolveSecond([current]);
     await vi.waitFor(() => expect(c.tokens.value).toEqual([current]));
     resolveFirst([{ ...token, id: "tok_stale" }]);
-    await nextTick();
+    await settle();
     expect(c.tokens.value).toEqual([current]);
     expect(c.loading.value).toBe(false);
   });
@@ -113,12 +122,13 @@ describe("useTokensPanelController", () => {
 
   it("maps name conflicts to a friendly message", async () => {
     vi.mocked(tokensApi.listTokens).mockResolvedValue([]);
-    vi.mocked(tokensApi.createToken).mockRejectedValueOnce(
-      new ApiError(409, { TOKEN_NAME_TAKEN: "taken" }),
-    );
+    const conflict = new ApiError(409, { TOKEN_NAME_TAKEN: "taken" });
+    vi.mocked(tokensApi.createToken).mockRejectedValueOnce(conflict);
     const c = makeController();
-    await expect(c.create("deploy")).rejects.toBeDefined();
-    expect(c.actionError.value).toBe("A token with this name already exists.");
+    await expect(c.create("deploy")).rejects.toBe(conflict);
+    expect(c.actionError.value).toBe(
+      "A live token already has this name. Revoke it or pick another name.",
+    );
   });
 
   it("passes a selected custom expiry to the API", async () => {
@@ -136,16 +146,48 @@ describe("useTokensPanelController", () => {
     });
   });
 
-  it("revokes and reloads", async () => {
+  it("leaves an empty name out so the server picks one", async () => {
     vi.mocked(tokensApi.listTokens).mockResolvedValue([]);
+    vi.mocked(tokensApi.createToken).mockResolvedValueOnce({
+      token,
+      plaintextToken: "dbs_secret",
+    });
+    const c = makeController();
+    await c.create("", "12h");
+    expect(
+      vi.mocked(tokensApi.createToken).mock.calls.at(-1)?.[1].name,
+    ).toBeUndefined();
+  });
+
+  it("revokes and reloads", async () => {
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([token]);
     vi.mocked(tokensApi.revokeToken).mockResolvedValueOnce({
       ...token,
       revokedAt: "2026-08-28T01:00:00Z",
     });
     const c = makeController();
+    await vi.waitFor(() => expect(c.tokens.value).toEqual([token]));
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([]);
+
     await c.revoke(token);
+
     expect(tokensApi.revokeToken).toHaveBeenCalledWith("tok_1");
+    expect(c.tokens.value).toEqual([]);
+  });
+
+  it("reloads the list after a create", async () => {
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([]);
+    vi.mocked(tokensApi.createToken).mockResolvedValueOnce({
+      token,
+      plaintextToken: "dbs_secret",
+    });
+    const c = makeController();
     await vi.waitFor(() => expect(c.tokens.value).toEqual([]));
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([token]);
+
+    await c.create("deploy");
+
+    expect(c.tokens.value).toEqual([token]);
   });
 
   it("still refreshes after a revoke once the Run dialog that shared its list closed", async () => {
@@ -199,25 +241,33 @@ describe("describeExpiry", () => {
 });
 
 describe("useTokensPanelController rows", () => {
-  it("filters by name and says when a token was last used", async () => {
+  it("filters by name, ignoring case", async () => {
     vi.mocked(tokensApi.listTokens).mockResolvedValue([
       { ...token, id: "tok_1", name: "deploy-prod" },
-      {
-        ...token,
-        id: "tok_2",
-        name: "ci-staging",
-        lastUsedAt: new Date().toISOString(),
-      },
+      { ...token, id: "tok_2", name: "CI-staging" },
+    ]);
+    const c = makeController();
+    await vi.waitFor(() => expect(c.rows.value).toHaveLength(2));
+
+    c.filter.value = "ci";
+
+    expect(c.rows.value?.map((row) => row.token.name)).toEqual(["CI-staging"]);
+  });
+
+  it("says when each token was last used", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-28T10:00:00Z"));
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([
+      { ...token, id: "tok_1" },
+      { ...token, id: "tok_2", lastUsedAt: "2026-11-28T07:00:00Z" },
     ]);
     const c = makeController();
     await vi.waitFor(() => expect(c.rows.value).toHaveLength(2));
 
     expect(c.rows.value?.map((row) => row.lastUsed)).toEqual([
       "Never",
-      "just now",
+      "3h ago",
     ]);
-    c.filter.value = "CI";
-    expect(c.rows.value?.map((row) => row.token.name)).toEqual(["ci-staging"]);
   });
 
   it("copies a token's name", async () => {
@@ -233,5 +283,98 @@ describe("useTokensPanelController rows", () => {
 
     expect(writeText).toHaveBeenCalledWith("deploy");
     expect(c.copiedId.value).toBe("tok_1");
+  });
+});
+
+describe("useTokensPanelController failures", () => {
+  it("names a generic create failure", async () => {
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([]);
+    vi.mocked(tokensApi.createToken).mockRejectedValueOnce(new Error("down"));
+    const c = makeController();
+
+    await expect(c.create("deploy")).rejects.toThrow("down");
+
+    expect(c.actionError.value).toBe("Could not create the token.");
+  });
+
+  it("rethrows an aborted sign-in without an error", async () => {
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([]);
+    vi.mocked(tokensApi.createToken).mockRejectedValueOnce(
+      new DOMException("closed", "AbortError"),
+    );
+    const c = makeController();
+
+    await expect(c.create("deploy")).rejects.toThrow("closed");
+
+    expect(c.actionError.value).toBeNull();
+    expect(c.creating.value).toBe(false);
+  });
+
+  it("drops errors from an environment that's no longer shown", async () => {
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([]);
+    let failCreate!: (cause: Error) => void;
+    let failRevoke!: (cause: Error) => void;
+    vi.mocked(tokensApi.createToken).mockReturnValueOnce(
+      new Promise((_, reject) => (failCreate = reject)),
+    );
+    vi.mocked(tokensApi.revokeToken).mockReturnValueOnce(
+      new Promise((_, reject) => (failRevoke = reject)),
+    );
+    const environmentId = ref("env_1");
+    const c = mountController(() =>
+      useTokensPanelController(environmentId),
+    ).controller;
+
+    const creating = c.create("deploy");
+    const revoking = c.revoke(token);
+    environmentId.value = "env_2";
+    await nextTick();
+    failCreate(new Error("late"));
+    failRevoke(new Error("late"));
+
+    await expect(creating).resolves.toBeUndefined();
+    await expect(revoking).resolves.toBeUndefined();
+    expect(c.actionError.value).toBeNull();
+  });
+
+  it("reports a failed revoke", async () => {
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([]);
+    vi.mocked(tokensApi.revokeToken).mockRejectedValueOnce(new Error("no"));
+    const c = makeController();
+
+    await expect(c.revoke(token)).rejects.toThrow("revoke-failed");
+    expect(c.actionError.value).toBe("Could not revoke the token.");
+  });
+
+  function stubClipboard() {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    return writeText;
+  }
+
+  it("forgets the copied name after two seconds", async () => {
+    vi.useFakeTimers();
+    stubClipboard();
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([token]);
+    const c = makeController();
+    await c.copyName(token);
+
+    vi.advanceTimersByTime(1999);
+    expect(c.copiedId.value).toBe("tok_1");
+    vi.advanceTimersByTime(1);
+    expect(c.copiedId.value).toBeNull();
+  });
+
+  it("marks nothing copied when the copy fails", async () => {
+    stubClipboard().mockRejectedValueOnce(new Error("denied"));
+    vi.mocked(tokensApi.listTokens).mockResolvedValue([token]);
+    const c = makeController();
+
+    await c.copyName(token);
+
+    expect(c.copiedId.value).toBeNull();
   });
 });

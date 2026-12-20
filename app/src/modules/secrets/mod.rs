@@ -7,6 +7,7 @@ pub mod controller;
 pub mod doc;
 pub mod error;
 pub mod model;
+pub mod references;
 pub(crate) mod repository;
 pub mod service;
 pub mod store;

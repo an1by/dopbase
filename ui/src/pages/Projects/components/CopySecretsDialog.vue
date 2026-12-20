@@ -6,6 +6,7 @@ import {
   DbAlert,
   DbButton,
   DbCheckbox,
+  DbExpand,
   DbModal,
   DbSegment,
   DbSkeleton,
@@ -137,7 +138,9 @@ async function submit(): Promise<void> {
             : "Each key starts with an empty value. Fill them in on Secrets."
         }}
       </p>
-      <DbAlert v-if="submitError">{{ submitError }}</DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="submitError">{{ submitError }}</DbAlert>
+      </DbExpand>
     </div>
 
     <template #footer>

@@ -46,14 +46,18 @@ impl TokenRow {
   }
 }
 
+/// The account's tokens, newest first, leaving out those revoked or
+/// expired before `cutoff`.
 pub async fn list(
   pool: &SqlitePool,
   user_id: &str,
+  cutoff: &str,
 ) -> Result<Vec<PersonalTokenResponse>, sqlx::Error> {
   let rows: Vec<TokenRow> = sqlx::query_as(&format!(
-    "{SELECT} WHERE t.account_id = $1 ORDER BY t.created_at DESC"
+    "{SELECT} WHERE t.account_id = $1 AND t.expires_at > $2 AND (t.revoked_at IS NULL OR t.revoked_at > $2) ORDER BY t.created_at DESC"
   ))
   .bind(user_id)
+  .bind(cutoff)
   .fetch_all(pool)
   .await?;
   Ok(rows.into_iter().filter_map(TokenRow::response).collect())
@@ -134,16 +138,42 @@ pub async fn revoke(
   )
 }
 
+/// A token on its way out, with what its revoke event is filed under.
+#[derive(sqlx::FromRow)]
+pub struct Revoked {
+  pub id: String,
+  pub name: String,
+  /// `None` for an all-projects or audit token, whose events every audit
+  /// reader sees.
+  pub project_id: Option<String>,
+  pub environment_id: Option<String>,
+}
+
+const REVOKED: &str = "SELECT t.id, t.name, t.project_id, t.environment_id FROM personal_tokens t";
+
+/// The token `id` of the account, for its revoke event.
+pub async fn revoked(
+  conn: &mut SqliteConnection,
+  user_id: &str,
+  id: &str,
+) -> Result<Option<Revoked>, sqlx::Error> {
+  sqlx::query_as(&format!("{REVOKED} WHERE t.account_id = $1 AND t.id = $2"))
+    .bind(user_id)
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
 /// Revokes every token of the account that isn't revoked yet and returns
-/// each one as (id, name).
+/// each one.
 pub async fn revoke_all(
   conn: &mut SqliteConnection,
   user_id: &str,
   now: &str,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-  let tokens: Vec<(String, String)> = sqlx::query_as(
-    "SELECT id, name FROM personal_tokens WHERE account_id = $1 AND revoked_at IS NULL ORDER BY created_at",
-  )
+) -> Result<Vec<Revoked>, sqlx::Error> {
+  let tokens: Vec<Revoked> = sqlx::query_as(&format!(
+    "{REVOKED} WHERE t.account_id = $1 AND t.revoked_at IS NULL ORDER BY t.created_at"
+  ))
   .bind(user_id)
   .fetch_all(&mut *conn)
   .await?;
@@ -158,19 +188,21 @@ pub async fn revoke_all(
 }
 
 /// The account's tokens other than `except` that are neither revoked nor
-/// expired at `now`, as (id, name).
+/// expired at `now`.
 pub async fn live_except(
   conn: &mut SqliteConnection,
   user_id: &str,
   except: &str,
   now: &str,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-  sqlx::query_as("SELECT id, name FROM personal_tokens WHERE account_id = $1 AND id <> $2 AND revoked_at IS NULL AND expires_at > $3 ORDER BY created_at")
-    .bind(user_id)
-    .bind(except)
-    .bind(now)
-    .fetch_all(conn)
-    .await
+) -> Result<Vec<Revoked>, sqlx::Error> {
+  sqlx::query_as(&format!(
+    "{REVOKED} WHERE t.account_id = $1 AND t.id <> $2 AND t.revoked_at IS NULL AND t.expires_at > $3 ORDER BY t.created_at"
+  ))
+  .bind(user_id)
+  .bind(except)
+  .bind(now)
+  .fetch_all(conn)
+  .await
 }
 
 /// The account a token would belong to, and its role's token policy.

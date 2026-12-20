@@ -1,7 +1,7 @@
 {
   "name": "dopbase",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.5",
   "license": "Apache-2.0",
   "type": "module",
   "workspaces": [
@@ -19,6 +19,7 @@
     "build:ui": "bun run --cwd ui build",
     "build:app": "cargo build --manifest-path app/Cargo.toml --release",
     "build:docs": "bun run --cwd docs build",
+    "build:docs:all": "bun run --cwd docs build:all",
     "test": "bun ./scripts/test-all.ts",
     "test:unit": "bun run test:ui && bun run test:app && bun run test:docs",
     "test:ui": "bun run --cwd ui test",
@@ -40,7 +41,7 @@
     "coverage:app": "bun run prepare:app && cargo llvm-cov --manifest-path app/Cargo.toml --locked --all-targets --all-features --summary-only && cargo llvm-cov report --manifest-path app/Cargo.toml --html",
     "coverage:ui:open": "open ui/coverage/index.html",
     "coverage:app:open": "open app/target/llvm-cov/html/index.html",
-    "test:github": "node --test scripts/github-templates.test.mjs scripts/release.test.mjs",
+    "test:github": "bun test --timeout 60000 scripts/github-templates.test.ts scripts/release.test.ts scripts/npm-publish.test.ts",
     "clean:docs": "rm -rf ./docs/.vitepress/dist/",
     "clean:ui": "rm -rf ./ui/dist",
     "clean:app": "cargo clean --manifest-path app/Cargo.toml",
@@ -49,17 +50,24 @@
     "lint": "bun run lint:ui && bun run lint:app",
     "lint:ui": "bun run --cwd ui lint",
     "lint:app": "bun run prepare:app && cargo clippy --manifest-path app/Cargo.toml --locked --all-targets --all-features -- -D warnings",
-    "typecheck": "bun run typecheck:ui && bun run typecheck:app && bun run typecheck:e2e",
+    "typecheck": "bun run typecheck:ui && bun run typecheck:app && bun run typecheck:e2e && bun run typecheck:scripts",
     "typecheck:ui": "bun run --cwd ui typecheck",
     "typecheck:app": "bun run prepare:app && cargo check --manifest-path app/Cargo.toml --locked --all-targets --all-features",
     "typecheck:e2e": "bun run --cwd e2e typecheck",
+    "typecheck:scripts": "tsc6 -p tsconfig.scripts.json",
     "format:check": "bun run format:repo:check && bun run format:app:check",
     "format:repo:check": "prettier --check .",
     "format:app:check": "cargo fmt --manifest-path app/Cargo.toml -- --check",
+    "format:fix": "prettier --write .",
     "preview:ui": "bun run --cwd ui preview",
-    "preview:docs": "bun run --cwd docs preview"
+    "preview:docs": "bun run --cwd docs preview",
+    "publish:docs": "bun run --cwd docs deploy",
+    "publish:docker": "bun ./scripts/docker-publish.ts",
+    "publish:npm": "bun ./scripts/npm-publish.ts"
   },
   "devDependencies": {
-    "prettier": "^3.9.6"
+    "@types/bun": "1.4.3",
+    "prettier": "^3.9.6",
+    "typescript": "npm:@typescript/typescript6@~6.0.2"
   }
 }

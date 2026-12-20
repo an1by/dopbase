@@ -37,9 +37,10 @@ pub enum TokenCommand {
   Create {
     #[arg(value_name = "ENVIRONMENT_REF", help = ENVIRONMENT_ARG_HELP)]
     environment: String,
-    /// Display name for the token.
+    /// Display name for the token. No live token in the environment may
+    /// have it. Leave it out for a random name such as token-7kq2mx.
     #[arg(long)]
-    name: String,
+    name: Option<String>,
     /// Token role.
     #[arg(long, default_value = "runner")]
     role: String,
@@ -84,9 +85,10 @@ pub enum PersonalTokenCommand {
   /// DOPBASE_TOKEN.
   #[command(after_help = PERSONAL_CREATE_HELP)]
   Create {
-    /// Display name for the token, unique among yours.
+    /// Display name for the token. None of your live tokens may have it.
+    /// Leave it out for a random name such as token-7kq2mx.
     #[arg(long)]
-    name: String,
+    name: Option<String>,
     /// metadata (names only), read (values), or write (changes).
     #[arg(long, default_value = "read", value_parser = parse_level)]
     level: String,
@@ -141,6 +143,7 @@ Examples:
 const PERSONAL_CREATE_HELP: &str = "\
 Examples:
   dopbase token personal create --name laptop-agent --level metadata
+  dopbase token personal create --level read
   dopbase token personal create --name ci --level write --project payment-service --expires-in 30d
   dopbase token personal create --name reader --env payment-service/production --expires-in 12h
   dopbase token personal create --name siem --audit --expires-in 90d
@@ -148,6 +151,7 @@ Examples:
 const CREATE_HELP: &str = "\
 Examples:
   dopbase token create payment-service/production --name deploy
+  dopbase token create payment-service/production
   dopbase token create payment-service/production --name deploy --expires-in 45d
   dopbase token create payment-service/production --name deploy --expires-in 365d
 ";

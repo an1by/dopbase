@@ -73,7 +73,7 @@ fn seal_legacy(
     zip.write_all(&std::fs::read(db_path).unwrap()).unwrap();
     zip.finish().unwrap();
   }
-  CryptoService::from_key(key.to_vec())
+  CryptoService::from_key(app::services::crypto::MasterKey::from_slice(key).unwrap())
     .encrypt_backup(&buffer.into_inner())
     .unwrap()
 }
@@ -81,13 +81,22 @@ fn seal_legacy(
 /// A 0.1.x backup with one of everything, made with [`old_key`]. With
 /// `broken`, an account has no role, which the upgrade must refuse.
 async fn legacy_backup(broken: bool) -> Vec<u8> {
+  legacy_backup_with(broken, None).await
+}
+
+/// [`legacy_backup`], with `damage` run on the 0.1.x database last.
+async fn legacy_backup_with(
+  broken: bool,
+  damage: Option<&str>,
+) -> Vec<u8> {
   let directory = TempDir::new().unwrap();
   let path = directory.path().join("dopbase.db");
   let db = DbClient::connect(&format!("sqlite://{}", path.display()))
     .await
     .unwrap();
   LEGACY_MIGRATOR.run(db.pool()).await.unwrap();
-  let old = CryptoService::from_key(old_key());
+  let old =
+    CryptoService::from_key(app::services::crypto::MasterKey::from_slice(&old_key()).unwrap());
   let now = "2026-10-01T09:30:00.123456789+00:00";
   let later = "2999-01-01T00:00:00+00:00";
   let hash = password_hash();
@@ -296,6 +305,9 @@ async fn legacy_backup(broken: bool) -> Vec<u8> {
       .execute(db.pool())
       .await
       .unwrap();
+  }
+  if let Some(damage) = damage {
+    sqlx::query(damage).execute(db.pool()).await.unwrap();
   }
   db.checkpoint().await.unwrap();
   db.close().await;
@@ -520,7 +532,8 @@ async fn assert_upgraded(
     state
       .crypto
       .decrypt_master(&secret, &nonce, &sso_client_secret_aad("sso_old"))
-      .unwrap(),
+      .unwrap()
+      .as_slice(),
     b"sso-client-secret"
   );
   let linked: i64 =
@@ -712,6 +725,29 @@ async fn a_backup_that_cannot_be_upgraded_changes_nothing() {
   state.db.close().await;
 }
 
+// Production review, must fix 5: an old audit row whose column didn't
+// decode panicked the request instead of failing the upgrade.
+#[tokio::test]
+async fn a_damaged_0_1_x_audit_row_fails_the_upgrade_instead_of_the_request() {
+  let (_dir, state, router, token) = admin_setup().await;
+  let backup = legacy_backup_with(
+    false,
+    Some("INSERT INTO audit_events(id,actor_type,action,metadata,created_at) VALUES('aud_damaged',X'00FF','secret.updated','{}','2020-01-02T00:00:00+00:00')"),
+  )
+  .await;
+  let (status, body) = send_multipart(
+    &router,
+    "/api/v1/backups/upload",
+    Some(&token),
+    None,
+    &backup,
+  )
+  .await;
+  assert_eq!(status, 400, "{body}");
+  assert!(body["error"]["BACKUP_UPGRADE_FAILED"].is_string(), "{body}");
+  state.db.close().await;
+}
+
 /// 0.1.9 and earlier recorded four-digit migration versions. The upgrade
 /// rewrites them, runs the later 0.1.x migrations, then the 0.2.0 upgrade.
 #[tokio::test]
@@ -750,7 +786,8 @@ async fn a_backup_from_0_1_9_is_upgraded_too() {
     .run(db.pool())
     .await
     .unwrap();
-  let old = CryptoService::from_key(old_key());
+  let old =
+    CryptoService::from_key(app::services::crypto::MasterKey::from_slice(&old_key()).unwrap());
   let (verification, nonce) = old
     .encrypt_master(b"dopbase-master-key-v1", b"instance-verification")
     .unwrap();
@@ -880,5 +917,85 @@ async fn a_backup_s_audit_archive_entries_cannot_name_other_paths() {
   }
   assert!(!dir.path().join("escape.jsonl").exists());
   assert!(!dir.path().join("audit-archive").exists());
+  state.db.close().await;
+}
+
+/// Uploads a 0.1.x backup damaged by `damage` and returns the message of the
+/// upgrade failure it was refused with. Nothing is stored.
+async fn upgrade_failure(damage: &str) -> String {
+  let (dir, state, router, token) = admin_setup().await;
+  let backup = legacy_backup_with(false, Some(damage)).await;
+  let (status, body) = send_multipart(
+    &router,
+    "/api/v1/backups/upload",
+    Some(&token),
+    None,
+    &backup,
+  )
+  .await;
+  assert_eq!(status, 400, "{body}");
+  assert!(super::backup_files(dir.path()).is_empty());
+  state.db.close().await;
+  body["error"]["BACKUP_UPGRADE_FAILED"]
+    .as_str()
+    .unwrap_or_else(|| panic!("{body}"))
+    .to_owned()
+}
+
+#[tokio::test]
+async fn a_0_1_x_backup_with_rows_pointing_at_missing_rows_fails_the_upgrade() {
+  let message = upgrade_failure(
+    "PRAGMA foreign_keys = OFF; UPDATE sessions SET admin_id = 'usr_gone' WHERE id = 'ses_old'",
+  )
+  .await;
+
+  assert!(
+    message.contains("the foreign key check failed"),
+    "{message}"
+  );
+}
+
+#[tokio::test]
+async fn a_0_1_x_backup_whose_audit_chain_was_edited_fails_the_upgrade() {
+  let message = upgrade_failure(
+    "DROP TRIGGER audit_events_sealed_immutable; UPDATE audit_events SET metadata = '{\"edited\":true}' WHERE id = 'aud_chain_1'",
+  )
+  .await;
+
+  assert!(
+    message.contains("verifying the audit chain failed"),
+    "{message}"
+  );
+}
+
+// An upload upgrades the file as it lands, so only a 0.1.x file copied into
+// the backup folder by hand is upgraded during the restore itself.
+#[tokio::test]
+async fn restoring_a_0_1_x_file_from_the_backup_folder_records_the_upgrade() {
+  let (dir, state, router, token) = admin_setup().await;
+  let backups = dir.path().join("backups");
+  std::fs::create_dir_all(&backups).unwrap();
+  std::fs::write(backups.join("old.dop"), legacy_backup(false).await).unwrap();
+  let key: String = old_key().iter().map(|byte| format!("{byte:02x}")).collect();
+
+  let (status, body, _) = call(
+    &router,
+    "POST",
+    "/api/v1/backups/old.dop/restore",
+    Some(&token),
+    Some(json!({ "master_key": key })),
+  )
+  .await;
+
+  assert_eq!(status, 200, "{body}");
+  let recorded: String = sqlx::query_scalar(
+    "SELECT metadata FROM audit_events WHERE action='backup.restored' ORDER BY seq DESC LIMIT 1",
+  )
+  .fetch_one(state.db.pool())
+  .await
+  .unwrap();
+  let recorded: Value = serde_json::from_str(&recorded).unwrap();
+  assert_eq!(recorded["upgradedFrom"], "0.1.x", "{recorded}");
+  assert_report(&recorded["upgrade"]);
   state.db.close().await;
 }

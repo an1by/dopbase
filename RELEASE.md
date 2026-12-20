@@ -84,7 +84,7 @@ review both the commit list and the complete diff from that tag through the
 current release branch:
 
 ```bash
-previous_version="$(node scripts/github-templates.mjs previous-version --version <version> --commit HEAD)"
+previous_version="$(bun scripts/github-templates.ts previous-version --version <version> --commit HEAD)"
 git log --first-parent --oneline "${previous_version}..HEAD"
 git diff --stat "${previous_version}..HEAD"
 git diff "${previous_version}..HEAD"
@@ -205,19 +205,114 @@ Watch the `Release` GitHub Actions workflow triggered by the tag. It must:
 
 - verify the tag, package versions, and changelog;
 - confirm the tag is a commit on `main`;
-- build macOS and Linux archives for AMD64 and ARM64;
+- build the Admin UI and upload its source maps to Sentry;
+- build macOS and Linux archives for AMD64 and ARM64, and a Windows AMD64 zip,
+  with Dopbase's Sentry projects compiled in;
 - pass the e2e suites on the linux amd64 release binary;
 - generate `checksums.txt`;
-- generate notes from `CHANGELOG.md` and `.github/RELEASE_TEMPLATE.md`; and
-- publish the GitHub release and all five assets.
+- generate notes from `CHANGELOG.md` and `.github/RELEASE_TEMPLATE.md`;
+- publish the GitHub release and all six assets;
+- publish `dopbase@<version>` and the five `@dopbase/<os>-<arch>` packages to
+  npm; and
+- push `dopbase/dopbase:<version>` and `latest` to Docker Hub for
+  linux/amd64 and linux/arm64.
 
-The release is complete only when the workflow succeeds and the GitHub release
-named `Dopbase <version>` is visible with its notes, four tar.gz archives, and
-`checksums.txt`. Report the release URL and workflow result to the owner.
+The release is complete only when the workflow succeeds, the GitHub release
+named `Dopbase <version>` is visible with its notes, four tar.gz archives, the
+Windows zip, and `checksums.txt`, npm shows `<version>` as the latest
+`dopbase`, and Docker Hub lists the new tag. Report the release URL and
+workflow result to the owner.
+
+The source map upload signs in with the `SENTRY_AUTH_TOKEN` repository secret,
+an organization auth token from the `dopbase` Sentry organization. The maps go
+to the `frontend` project and never ship in the archives or the image. Without
+the secret the release still builds, but Sentry shows the UI's stack traces
+minified.
+
+The server and UI DSNs are set in `release.yml` and compiled in only when the
+workflow runs on `dophq/dopbase`. Builds anywhere else, forks included, have no
+Sentry projects and never report.
 
 If the workflow fails, diagnose the failure and prepare a normal reviewed fix.
 Never move, delete, or replace a published tag unless the owner explicitly
 authorizes recovery after reviewing the impact.
+
+## 9. The Docker image
+
+The `Publish Docker image` job in the `Release` workflow runs
+`bun run publish:docker` once the GitHub release is out. It signs in to Docker
+Hub with the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets; the
+token needs Read, Write, Delete access to `dopbase/dopbase`. Read and write is
+enough to push the image, but not to update the description afterwards.
+
+The script builds `docker/Dockerfile`, which installs the GitHub release. It
+stops when the release has no `checksums.txt` yet, when Docker Hub already has
+the tag, or when Docker Hub has a newer version tag, so a release older than
+the newest image fails this job and leaves `latest` alone. It pushes
+`<version>` and `latest` for linux/amd64 and linux/arm64.
+
+If the job fails after the GitHub release is out, run the same script from the
+merged `main` after `docker login`:
+
+```bash
+bun run publish:docker -- --dry-run
+bun run publish:docker
+```
+
+If the release binaries can't be downloaded, `--from-source` compiles the
+checkout instead (the `source` stage of the same Dockerfile). It skips the GitHub
+check and keeps the Docker Hub checks. Use it only with the owner's go-ahead,
+since the image then doesn't match the release archives.
+
+After the push, the job copies `docker/DOCKERHUB.md` to the Docker Hub page.
+That step runs even when the image was already there, so re-running the job
+fixes a page an earlier run couldn't update. After a `publish:docker` run by
+hand, paste `docker/DOCKERHUB.md` on the repository page if it changed.
+
+## 10. The npm packages
+
+The `Publish npm packages` job runs `bun run publish:npm` on the verified
+bundle once the GitHub release is out. It builds one package per archive,
+named in `npm/platforms.json` (`@dopbase/darwin-arm64`, `@dopbase/linux-x64`
+and so on), with the binary in `bin/`. Then it builds `dopbase`, which holds
+the `npm/bin/dopbase.js` launcher and lists every platform package as an
+optional dependency at the same version. npm installs only the one that
+matches the machine.
+
+The script stops when an archive doesn't match `checksums.txt`, or when npm's
+latest `dopbase` is newer than the release, since npm would otherwise make the
+older version `latest`. It skips any package npm already has at this version
+and publishes the platform packages before `dopbase`. If the job fails
+halfway, re-run it.
+
+There is no npm token. Each of the six packages has a trusted publisher on
+npmjs.com that names this repository and `release.yml`, and npm attaches
+provenance to every publish from the workflow.
+
+### First publish
+
+npm can only add a trusted publisher to a package that exists, so the first
+version goes out by hand from an npm account that owns the `@dopbase` scope:
+
+```bash
+gh release download <version> --repo dophq/dopbase --dir /tmp/dopbase-release
+npm login
+bun run publish:npm -- --version <version> --assets /tmp/dopbase-release --dry-run
+bun run publish:npm -- --version <version> --assets /tmp/dopbase-release
+```
+
+Then, for each of the six packages on npmjs.com, open Settings, then Trusted
+publishing, and add a GitHub Actions publisher with organization `dophq`,
+repository `dopbase` and workflow filename `release.yml`. Under allowed
+actions, also allow `npm publish`: new publishers allow only
+`npm stage publish` by default, and the workflow runs `npm publish`. Then, in
+Publishing access, choose "Require two-factor authentication and disallow
+tokens".
+
+A new trusted publisher expires unless the workflow publishes with it within
+two days, so set it up shortly before the next release tag, or delete and
+re-add it if it lapses. Until all six are set up, the `Publish npm packages`
+job fails, though the GitHub release and the Docker image still go out.
 
 ## release instruction
 

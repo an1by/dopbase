@@ -463,3 +463,30 @@ async fn every_write_stops_at_the_environment_limits() {
   assert_eq!(keys(staging).await, 32);
   state.db.close().await;
 }
+
+#[tokio::test]
+async fn a_damaged_stored_size_stops_writes_instead_of_skipping_the_limit() {
+  let (_dir, state, router) = test_app().await;
+  let (root, env) = instance(&state, &router).await;
+  let dev = &env["payments/dev"];
+  put(&router, &root, dev, "DAMAGED", "x").await;
+  // An empty ciphertext is shorter than its tag, so the stored total goes
+  // below zero.
+  sqlx::query(
+    "UPDATE secret_versions SET ciphertext = X'' WHERE environment_id = $1 AND key = 'DAMAGED'",
+  )
+  .bind(dev)
+  .execute(state.db.pool())
+  .await
+  .unwrap();
+  let (status, body) = send(
+    &router,
+    "PUT",
+    &format!("/api/v1/environments/{dev}/secrets/NEXT"),
+    root.cli(),
+    Some(json!({"value":"y"})),
+  )
+  .await;
+  assert_eq!(status, 500, "{body}");
+  state.db.close().await;
+}

@@ -2,9 +2,13 @@ import { computed, ref, watch } from "vue";
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router";
 import { useQuery } from "@pinia/colada";
 import { ApiError } from "~/services/http.client";
+import { isNetworkError } from "~/services/api-errors";
 import type { GroupRef } from "~/services/access.api";
 import { useAuthStore } from "~/stores/auth.store";
-import { useReauthentication } from "~/composable/reauthentication";
+import {
+  requestConfirmation,
+  useReauthentication,
+} from "~/composable/reauthentication";
 import { userAccessQuery } from "~/queries/access";
 import { shownData } from "~/queries/helpers";
 import { formatDateTime, formatRelativeTime, formatRole } from "~/utils/format";
@@ -175,19 +179,51 @@ export function useAccountController() {
     return Object.keys(errors).length === 0;
   }
 
-  function mapApiError(error: unknown): void {
+  /**
+   * The server answers 401 both for a wrong current password and for a
+   * session that ended, so ask it which. A session that ended raises the
+   */
+  async function sessionEnded(): Promise<boolean> {
+    try {
+      await auth.fetchSession();
+      return false;
+    } catch (error) {
+      return error instanceof ApiError && error.status === 401;
+    }
+  }
+
+  async function mapApiError(error: unknown): Promise<void> {
     if (error instanceof ApiError) {
       if (error.status === 401) {
-        fieldErrors.value.currentPassword =
-          "The current password is incorrect.";
-        return;
+        if (await sessionEnded()) return;
+        // The session check also refreshes whether the account has a
+        // password, so the field this names is on screen.
+        if (needsCurrentPassword.value) {
+          fieldErrors.value.currentPassword =
+            "The current password is incorrect.";
+          return;
+        }
       }
-      if (error.hasCode("REQUEST_INVALID")) {
+      if (
+        error.hasCode("REQUEST_INVALID") ||
+        error.hasCode("PASSWORD_TOO_SHORT") ||
+        error.hasCode("PASSWORD_TOO_LONG")
+      ) {
         fieldErrors.value.newPassword = "Use 12–128 characters.";
         return;
       }
+      if (error.hasCode("RATE_LIMITED")) {
+        formError.value = "Too many tries. Wait a few minutes, then try again.";
+        return;
+      }
+      if (isNetworkError(error)) {
+        formError.value = "Cannot reach the Dopbase server. Try again.";
+        return;
+      }
     }
-    formError.value = "The password could not be changed. Try again.";
+    formError.value = needsCurrentPassword.value
+      ? "The password could not be changed. Try again."
+      : "The password could not be set. Try again.";
   }
 
   async function submit(): Promise<void> {
@@ -195,21 +231,28 @@ export function useAccountController() {
     if (!validate() || submitting.value) return;
     submitting.value = true;
     try {
-      // Setting a first password needs a recent sign-in; the shared dialog
-      // asks for one and this runs again.
-      await runWithReauth(() =>
-        auth.changePassword(
-          needsCurrentPassword.value ? currentPassword.value : "",
-          newPassword.value,
-        ),
+      // Setting a first password needs a recent sign-in. The request skips
+      // the global auth events, so this opens the shared dialog itself, and
+      // the action runs again once it is confirmed.
+      await runWithReauth(
+        () =>
+          auth.changePassword(
+            needsCurrentPassword.value ? currentPassword.value : "",
+            newPassword.value,
+          ),
+        undefined,
+        () =>
+          requestConfirmation("Confirm it's you before setting a password."),
       );
-      router.push({
+      // The password is already changed here, so a failed navigation must
+      // not reach the catch below and report the change as failed.
+      void router.push({
         name: "login",
         query: { notice: "password-changed" },
       });
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
-      mapApiError(error);
+      await mapApiError(error);
     } finally {
       submitting.value = false;
     }

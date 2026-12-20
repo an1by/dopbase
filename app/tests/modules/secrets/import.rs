@@ -96,8 +96,10 @@ pub(super) async fn metadata_agent_token(
 }
 
 pub(super) async fn expire_confirmation(state: &app::state::AppState) {
+  let expired =
+    chrono::Utc::now() - state.config.reauth_interval().unwrap() - chrono::Duration::minutes(1);
   sqlx::query("UPDATE sessions SET recent_auth_at=? WHERE kind='browser'")
-    .bind((chrono::Utc::now() - chrono::Duration::minutes(11)).to_rfc3339())
+    .bind(expired.to_rfc3339())
     .execute(state.db.pool())
     .await
     .unwrap();
@@ -406,5 +408,95 @@ async fn import_checks_confirmation_before_validation_and_decryption_for_all_hum
     .0,
     500
   );
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn configured_reauth_interval_minutes_controls_browser_window() {
+  let (_dir, state, router, _token, env_id) = admin_environment().await;
+  let (cookie, csrf) = browser_login(&router).await;
+  let mut config = (*state.config).clone();
+  config.reauth_interval_minutes = 120;
+  let mut custom_state = state.clone();
+  custom_state.config = std::sync::Arc::new(config);
+  let custom_router = server::router(custom_state);
+
+  // 90 minutes old: past the fixture's 10-minute interval, still inside the configured 120-minute window.
+  sqlx::query("UPDATE sessions SET recent_auth_at=? WHERE kind='browser'")
+    .bind((chrono::Utc::now() - chrono::Duration::minutes(90)).to_rfc3339())
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+  let (status, body) = browser_call(
+    &custom_router,
+    &format!("/api/v1/environments/{env_id}/secrets/import"),
+    &cookie,
+    Some(&csrf),
+    json!({"mode":"merge","dryRun":true,"entries":[{"key":"APP_KEY","value":"v"}]}),
+  )
+  .await;
+  assert_eq!(status, 200, "{body}");
+
+  // 121 minutes old: past the configured 120-minute window.
+  sqlx::query("UPDATE sessions SET recent_auth_at=? WHERE kind='browser'")
+    .bind((chrono::Utc::now() - chrono::Duration::minutes(121)).to_rfc3339())
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+  let (status, body) = browser_call(
+    &custom_router,
+    &format!("/api/v1/environments/{env_id}/secrets/import"),
+    &cookie,
+    Some(&csrf),
+    json!({"mode":"merge","dryRun":true,"entries":[{"key":"APP_KEY","value":"v"}]}),
+  )
+  .await;
+  assert_eq!(status, 403, "{body}");
+  assert!(body["error"]["RECENT_AUTHENTICATION_REQUIRED"].is_string());
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn zero_reauth_interval_minutes_disables_browser_reauth() {
+  let (_dir, state, router, _token, env_id) = admin_environment().await;
+  let (cookie, csrf) = browser_login(&router).await;
+  let mut config = (*state.config).clone();
+  config.reauth_interval_minutes = 0;
+  let mut custom_state = state.clone();
+  custom_state.config = std::sync::Arc::new(config);
+  let custom_router = server::router(custom_state);
+
+  sqlx::query("UPDATE sessions SET recent_auth_at=? WHERE kind='browser'")
+    .bind((chrono::Utc::now() - chrono::Duration::hours(48)).to_rfc3339())
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+
+  let response = custom_router
+    .clone()
+    .oneshot(
+      Request::builder()
+        .method("GET")
+        .uri("/api/v1/auth/session")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+  assert_eq!(response.status(), 200);
+  let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+  let session: Value = serde_json::from_slice(&bytes).unwrap();
+  assert_eq!(session["data"]["recentAuthentication"], true);
+
+  let (status, body) = browser_call(
+    &custom_router,
+    &format!("/api/v1/environments/{env_id}/secrets/import"),
+    &cookie,
+    Some(&csrf),
+    json!({"mode":"merge","dryRun":true,"entries":[{"key":"APP_KEY","value":"v"}]}),
+  )
+  .await;
+  assert_eq!(status, 200, "{body}");
   state.db.close().await;
 }

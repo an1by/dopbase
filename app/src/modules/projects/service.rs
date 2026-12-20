@@ -24,7 +24,7 @@ use crate::{
 use chrono::Utc;
 use std::collections::HashSet;
 fn map_unique(error: sqlx::Error) -> HttpError {
-  if error.to_string().contains("UNIQUE") {
+  if crate::services::db::is_unique_violation(&error) {
     HttpError::conflict(
       "PROJECT_ALREADY_EXISTS",
       "A project with this name already exists.",
@@ -78,6 +78,25 @@ pub async fn authorize(
   let mut conn = state.db.pool().acquire().await?;
   let reach = Reach::load_project(&mut conn, identity, &project.id).await?;
   drop(conn);
+  project.level = reach
+    .require_project(&project.id, needed)
+    .map_err(|refusal| refusal.into_http(Resource::Project))?;
+  Ok(project)
+}
+
+/// Like [`authorize`], on the caller's write transaction, so a grant
+/// revoked a moment ago is seen.
+pub(crate) async fn authorize_in(
+  conn: &mut sqlx::SqliteConnection,
+  identity: &AuthIdentity,
+  reference: &str,
+  needed: Level,
+) -> Result<ProjectResponse, HttpError> {
+  require_read_access(identity)?;
+  let mut project = repository::find(&mut *conn, reference)
+    .await?
+    .ok_or_else(not_found)?;
+  let reach = Reach::load_project(conn, identity, &project.id).await?;
   project.level = reach
     .require_project(&project.id, needed)
     .map_err(|refusal| refusal.into_http(Resource::Project))?;
@@ -157,9 +176,10 @@ pub async fn rename(
 ) -> Result<ProjectResponse, HttpError> {
   common::validate_slug(&request.name, "PROJECT_NAME_INVALID", "Project name")?;
   let (admin_id, email) = crate::extractors::require_person(identity)?;
-  let project = authorize(state, identity, reference, Level::ProjectManager).await?;
   let now = Utc::now().stamp();
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // Checked under the write lock, so a grant revoked a moment ago is seen.
+  let project = authorize_in(&mut tx, identity, reference, Level::ProjectManager).await?;
   let updated = sqlx::query("UPDATE projects SET name=$1,updated_at=$2 WHERE id=$3")
     .bind(&request.name)
     .bind(&now)
@@ -192,8 +212,9 @@ pub async fn delete(
   reference: &str,
 ) -> Result<DeleteProjectResponse, HttpError> {
   let (admin_id, email) = crate::extractors::require_person(identity)?;
-  let project = authorize(state, identity, reference, Level::ProjectManager).await?;
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  // Checked under the write lock, so a grant revoked a moment ago is seen.
+  let project = authorize_in(&mut tx, identity, reference, Level::ProjectManager).await?;
   let environments: i64 =
     sqlx::query_scalar("SELECT COUNT(*) FROM environments WHERE project_id=$1")
       .bind(&project.id)
@@ -300,6 +321,8 @@ pub async fn init(
       &environment_id,
       &entry.key,
       &entry.value,
+      // A project starts from `.env` text, which holds no files.
+      None,
       None,
       None,
     )

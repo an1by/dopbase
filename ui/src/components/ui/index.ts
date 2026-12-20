@@ -7,6 +7,7 @@ export { default as DbCodeInput } from "./DbCodeInput.vue";
 export { default as DbConfirmDialog } from "./DbConfirmDialog.vue";
 export { default as DbCopyButton } from "./DbCopyButton.vue";
 export { default as DbEmptyState } from "./DbEmptyState.vue";
+export { default as DbExpand } from "./DbExpand.vue";
 export { default as DbInput } from "./DbInput.vue";
 export { default as DbKbd } from "./DbKbd.vue";
 export { default as DbLevelBadge } from "./DbLevelBadge.vue";

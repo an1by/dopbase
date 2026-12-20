@@ -15,6 +15,8 @@ const PROBE_VERSION: i64 = 20_261_024_091_600;
 const BEFORE_ROLES: i64 = 20_261_024_132_208;
 /// The last version before service accounts became AI agent accounts.
 const BEFORE_PERSONAL_TOKENS: i64 = 20_261_026_065_132;
+/// The last version before token names only had to differ among live tokens.
+const BEFORE_LIVE_TOKEN_NAMES: i64 = 20_261_121_002_653;
 /// Highest version recorded before migrations were renamed.
 const LEGACY_HEAD: i64 = 18;
 
@@ -455,5 +457,60 @@ async fn service_accounts_become_ai_agent_accounts_whose_tokens_keep_working() {
   .await
   .unwrap();
   assert_eq!(restored, 1);
+  db.close().await;
+}
+
+#[tokio::test]
+async fn token_names_repeat_across_dead_tokens_and_part_again_on_undo() {
+  let db = DbClient::connect("sqlite::memory:").await.unwrap();
+  MIGRATOR.run(db.pool()).await.unwrap();
+  for statement in [
+    "INSERT INTO accounts (id, kind, is_root, created_at, updated_at) VALUES ('usr_root', 'user', 1, 't', 't')",
+    "INSERT INTO users (id, email, password_hash) VALUES ('usr_root', 'root@dopbase.com', 'h')",
+    "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('prj_api', 'api', 't', 't')",
+    "INSERT INTO environments (id, project_id, name, protected, created_at, updated_at) VALUES ('env_dev', 'prj_api', 'dev', 0, 't', 't')",
+    // One live and two revoked tokens per table, all named deploy.
+    "INSERT INTO runner_tokens (id, environment_id, name, token_hash, created_by, created_at, revoked_at) VALUES \
+       ('tok_01OLDAAA', 'env_dev', 'deploy', x'01', 'usr_root', '2026-01-01', '2026-02-01'), \
+       ('tok_01OLDBBB', 'env_dev', 'deploy', x'02', 'usr_root', '2026-03-01', '2026-04-01'), \
+       ('tok_01LIVECC', 'env_dev', 'deploy', x'03', 'usr_root', '2026-02-15', NULL)",
+    "INSERT INTO personal_tokens (id, account_id, name, token_hash, scope, level, created_at, expires_at, revoked_at) VALUES \
+       ('ptk_01OLDAAA', 'usr_root', 'deploy', x'11', 'all', 'read', '2026-01-01', '2027-01-01', '2026-02-01'), \
+       ('ptk_01OLDBBB', 'usr_root', 'deploy', x'12', 'all', 'read', '2026-03-01', '2027-01-01', '2026-04-01'), \
+       ('ptk_01LIVECC', 'usr_root', 'deploy', x'13', 'all', 'read', '2026-02-15', '2027-01-01', NULL)",
+  ] {
+    sqlx::query(statement)
+      .execute(db.pool())
+      .await
+      .unwrap_or_else(|error| panic!("{statement}: {error}"));
+  }
+
+  // The live token keeps its name; each older one gets the end of its id.
+  MIGRATOR
+    .undo(db.pool(), BEFORE_LIVE_TOKEN_NAMES)
+    .await
+    .unwrap();
+  for table in ["runner_tokens", "personal_tokens"] {
+    let names: Vec<(String, String)> =
+      sqlx::query_as(&format!("SELECT id, name FROM {table} ORDER BY id"))
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    let prefix = if table == "runner_tokens" {
+      "tok"
+    } else {
+      "ptk"
+    };
+    assert_eq!(
+      names,
+      [
+        (format!("{prefix}_01LIVECC"), "deploy".into()),
+        (format!("{prefix}_01OLDAAA"), "deploy-oldaaa".into()),
+        (format!("{prefix}_01OLDBBB"), "deploy-oldbbb".into()),
+      ],
+      "{table}"
+    );
+  }
+  MIGRATOR.run(db.pool()).await.unwrap();
   db.close().await;
 }

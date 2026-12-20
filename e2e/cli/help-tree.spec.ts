@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { about, expect, step, test, useServer } from "../harness/index.ts";
 import { runCli } from "../harness/server.ts";
 import { Instance } from "./support.ts";
@@ -74,7 +74,7 @@ test(
         expect(visited.length).toBeGreaterThan(50);
         expect(visited).toContain("secret rollback");
         expect(visited).toContain("token personal revoke");
-        expect(visited).toContain("server logs");
+        expect(visited).toContain("server status");
       },
     );
   },
@@ -99,38 +99,117 @@ test(
 );
 
 test(
-  "removed server commands fail and point to their replacements",
+  "the removed background server commands exit 1 with a notice",
   {
     tag: "@smoke",
     annotation: about(
-      "`dopbase server down` and `server up` were replaced; both exit 1, name the new command and touch no server.",
+      "`server start --background`, `server stop`, `server restart` and `server logs` went away with the background server. Each still takes its old flags, exits 1 with a notice (`Info:` on stderr, or JSON on stdout with `--json`) and creates no data dir, and the help no longer lists them.",
     ),
   },
   async () => {
     const instance = await Instance.create(app, "removed");
-    const down = await step("dopbase server down", async () =>
-      instance.cli(["server", "down"]).fails(1),
+    const background = await step(
+      "dopbase server start --background",
+      async () =>
+        instance
+          .cli(["server", "start", "--background", ...instance.listen])
+          .fails(1),
     );
-    await step("It names dopbase server stop", async () => {
-      expect(down.stderr).toContain("dopbase server stop");
-      expect(down.stderr).toContain("No server was stopped.");
-    });
-    const json = await step("dopbase --json server down", async () =>
-      instance.cli(["--json", "server", "down"]).fails(1),
+    await step(
+      "The notice on stderr says no server was started, and stdout is empty",
+      async () => {
+        expect(background.stderr).toMatch(
+          /^Info: Dopbase no longer runs the server in the background\./,
+        );
+        expect(background.stderr.trimEnd()).toMatch(/No server was started\.$/);
+        expect(background.stdout).toBe("");
+      },
     );
-    await step("The JSON says COMMAND_REPLACED", async () => {
-      const body = JSON.parse(json.stdout);
-      expect(body.success).toBe(false);
-      expect(body.info.code).toBe("COMMAND_REPLACED");
-      expect(body.info.replacement).toBe("dopbase server stop");
-    });
-    const up = await step("dopbase server up", async () =>
-      instance.cli(["server", "up"]).fails(1),
+    const stop = await step("dopbase server stop --timeout 30", async () =>
+      instance.cli(["server", "stop", "--timeout", "30"]).fails(1),
     );
-    await step("It names dopbase server start --background", async () => {
-      expect(up.stderr).toContain("dopbase server start --background");
-      expect(up.stderr).toContain("No server was started.");
+    await step("The notice says no server was stopped", async () => {
+      expect(stop.stderr).toMatch(
+        /^Info: `dopbase server stop` was removed with the background server\./,
+      );
+      expect(stop.stderr.trimEnd()).toMatch(/No server was stopped\.$/);
+      expect(stop.stdout).toBe("");
     });
+
+    const restart = await step("dopbase --json server restart", async () =>
+      instance.cli(["--json", "server", "restart"]).fails(1),
+    );
+    await step(
+      "The JSON on stdout says COMMAND_REPLACED by dopbase server start",
+      async () => {
+        const body = JSON.parse(restart.stdout);
+        expect(body.success).toBe(false);
+        expect(body.info.code).toBe("COMMAND_REPLACED");
+        expect(body.info.replacement).toBe("dopbase server start");
+        expect(body.info.message).toMatch(
+          /^`dopbase server restart` was removed with the background server\./,
+        );
+        expect(body.info.message).toMatch(/No server was restarted\.$/);
+        expect(restart.stderr).toBe("");
+      },
+    );
+    const logs = await step(
+      "dopbase --json server logs --lines 50 --watch --clean",
+      async () =>
+        instance
+          .cli([
+            "--json",
+            "server",
+            "logs",
+            "--lines",
+            "50",
+            "--watch",
+            "--clean",
+          ])
+          .fails(1),
+    );
+    await step(
+      "The JSON says COMMAND_REMOVED and names no replacement",
+      async () => {
+        const body = JSON.parse(logs.stdout);
+        expect(body.success).toBe(false);
+        expect(body.info.code).toBe("COMMAND_REMOVED");
+        expect(body.info).not.toHaveProperty("replacement");
+        expect(body.info.message).toMatch(
+          /^`dopbase server logs` was removed with the background server\./,
+        );
+        expect(logs.stderr).toBe("");
+      },
+    );
+    await step("None of them created the data dir", async () => {
+      expect(existsSync(instance.dataDir)).toBe(false);
+    });
+
+    // runCli, like the walk above: reading help is not a test of the command.
+    await step(
+      "dopbase server --help lists only setup, start and status",
+      async () => {
+        const help = await runCli(["server", "--help"]);
+        expect(subcommands(help.stdout)).toEqual([
+          "setup",
+          "start",
+          "status",
+          "help",
+        ]);
+      },
+    );
+    await step(
+      "dopbase server start --help has no --background, and dopbase --help no server stop or restart",
+      async () => {
+        const start = await runCli(["server", "start", "--help"]);
+        expect(start.code).toBe(0);
+        expect(start.stdout).not.toContain("--background");
+        const top = await runCli(["--help"]);
+        expect(top.code).toBe(0);
+        expect(top.stdout).toContain("Ctrl+C stops it");
+        expect(top.stdout).not.toMatch(/server (stop|restart)/);
+      },
+    );
   },
 );
 

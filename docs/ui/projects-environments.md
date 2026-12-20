@@ -41,9 +41,9 @@ environment by name; a match inside a project opens it.
   environment. Deletion cannot be undone.
 
 A project with no environments has only the **Access** and **Settings** tabs.
-Project managers get a setup list where the secrets would be, with
-development, staging and production ticked and production protected. Untick
-any of them, flip **Protected**, or type another name under **Add another**.
+Project managers get a setup list where the secrets would be, with local,
+stag and prod ticked and prod protected. Untick any of them, flip
+**Protected**, or type another name under **Add another**.
 **Create** makes the ticked ones in order and opens the first one's secrets.
 A protected one is created already protected, so project grants never reach
 it, even for a moment. If one fails, the others stay and its row says why, so
@@ -96,7 +96,9 @@ A link to a tab you can't use opens Secrets instead.
 
 Runner token names follow the same rule as environment names: lowercase
 letters, numbers and single hyphens, starting with a letter, such as
-`deploy-prod`. The dialog that shows a new token gives the
+`deploy-prod`. Leave the name empty and Dopbase picks one, such as
+`token-7kq2mx`. Two live tokens in an environment can't share a name, but a
+revoked or expired token's name is free to use again. The dialog that shows a new token gives the
 `export DOPBASE_TOKEN` line with the whole token, ready to paste. It's the
 only time the token is shown.
 
@@ -137,8 +139,9 @@ where revealing asks for your password and is recorded in the audit log.
 Click a **Not set** cell to fill it, where you can write. **Match prod** (or
 whichever environment has the key) copies that value on the server, so nobody
 sees it, and the audit log records it as `secret.copied`. **Use its own
-value** lets you type one instead. Either way it lands as a new version that
-History can roll back.
+value** lets you type one instead, and **Upload a file** stores a file such as
+a key or a keystore. Each of them lands as a new version that History can roll
+back.
 
 ### Activity
 
@@ -187,14 +190,16 @@ a deployed app read this environment's values and nothing else. For your own
 scripts or an AI agent, use a personal token from your account menu instead.
 
 - **Create** one with **New runner token**. Name it after the app or
-  pipeline that uses it, such as `deploy-prod`, and pick when it expires:
+  pipeline that uses it, such as `deploy-prod`, or leave the name empty for a
+  random one. Then pick when it expires:
   7 days, 30 days, 90 days, a year, or a custom number of hours or days up to
   three years. The dialog says what the token can read and until when.
 - **Copy it** from the next dialog. Dopbase shows the plaintext once, with
   the `export DOPBASE_TOKEN=...` and `dopbase run` lines to use it. Choose
   **I've stored it** only after saving it somewhere safe.
 - **Watch expiry** in the table. Tokens that expire within a week show it in
-  amber; expired and revoked tokens are greyed out.
+  amber; expired and revoked tokens are greyed out. After 30 days they leave
+  the table, and the audit log keeps their history.
 - Each row's **⋯** menu copies the name, opens Activity, or revokes the
   token. Revocation is immediate.
 

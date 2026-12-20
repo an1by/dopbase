@@ -4,11 +4,15 @@
   "type": "module",
   "scripts": {
     "dev": "vitepress dev",
-    "build": "rm -rf ./.vitepress/dist/ && vitepress build && bun ./scripts/postbuild.mjs",
+    "dev:v0.1": "vitepress dev versions/v0.1",
+    "build": "rm -rf ./.vitepress/dist/ && vitepress build && bun ./scripts/postbuild.ts",
+    "build:all": "bun ./scripts/build-versions.ts",
+    "deploy": "bun ./scripts/publish.ts",
     "preview": "vitepress preview",
-    "test": "bun ./scripts/tests.mjs"
+    "test": "bun ./scripts/tests.ts"
   },
   "devDependencies": {
+    "@dopbase/sdk": "^0.1.1",
     "@fontsource-variable/fira-code": "^5.3.0",
     "fastdom": "^1.0.12",
     "happy-dom": "^20.11.10",

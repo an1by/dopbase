@@ -82,6 +82,14 @@ fn explicit_format_overrides_the_extension() {
 }
 
 #[test]
+fn a_sh_filename_still_exports_dotenv() {
+  assert_eq!(
+    ExportFormat::for_output(Some(Path::new("secrets.sh")), None),
+    ExportFormat::Dotenv
+  );
+}
+
+#[test]
 fn parses_all_supported_formats() {
   for (text, format) in [
     ("A=one\nB=\"two three\"\n", SecretFormat::Dotenv),
@@ -141,6 +149,7 @@ fn rejects_empty_keys_and_non_string_values_without_exposing_values() {
     ("=marker\n", SecretFormat::Dotenv, "", "empty"),
     (r#"{"":"marker"}"#, SecretFormat::Json, "", "empty"),
     (r#"{"PORT":8840}"#, SecretFormat::Json, "PORT", "number"),
+    (r#"{"RATIO":1.5}"#, SecretFormat::Json, "RATIO", "number"),
     ("PORT: 8840\n", SecretFormat::Yaml, "PORT", "number"),
     ("ENABLED: true\n", SecretFormat::Yaml, "ENABLED", "boolean"),
     (
@@ -307,4 +316,82 @@ fn rejects_values_docker_cannot_represent_without_exposing_them() {
   .to_string();
   assert!(message.contains("SECRET_KEY"), "{message}");
   assert!(!message.contains("private"), "{message}");
+}
+
+#[test]
+fn renders_shell_values_that_source_back_exactly_as_stored() {
+  let values = [
+    ("DOLLAR", "p@ss$word"),
+    ("BACKTICK", "ran `echo INJECTED >&2`"),
+    ("QUOTE", "it's"),
+    ("BACKSLASH", r"C:\workspace"),
+    ("MULTILINE", "line one\nline two"),
+    ("EMPTY", ""),
+  ];
+  let rendered = render(&entries(&values), ExportFormat::Shell).unwrap();
+  assert_eq!(
+    rendered,
+    concat!(
+      "export BACKSLASH='C:\\workspace'\n",
+      "export BACKTICK='ran `echo INJECTED >&2`'\n",
+      "export DOLLAR='p@ss$word'\n",
+      "export EMPTY=''\n",
+      "export MULTILINE='line one\nline two'\n",
+      "export QUOTE='it'\\''s'\n",
+    )
+  );
+
+  #[cfg(unix)]
+  {
+    let script = format!(
+      "{rendered}for key in {}; do eval \"printf '%s\\\\0' \\\"\\${{$key}}\\\"\"; done",
+      values.map(|(key, _)| key).join(" ")
+    );
+    let output = std::process::Command::new("sh")
+      .args(["-c", &script])
+      .output()
+      .unwrap();
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let sourced: Vec<&str> = std::str::from_utf8(&output.stdout)
+      .unwrap()
+      .split_terminator('\0')
+      .collect();
+    assert_eq!(sourced, values.map(|(_, value)| value));
+  }
+}
+
+#[test]
+fn rejects_values_the_shell_format_cannot_hold_without_exposing_them() {
+  let message = render(
+    &entries(&[("SECRET_KEY", "private\0marker")]),
+    ExportFormat::Shell,
+  )
+  .unwrap_err()
+  .to_string();
+  assert!(message.contains("SECRET_KEY"), "{message}");
+  assert!(!message.contains("private"), "{message}");
+
+  let message = render(
+    &entries(&[("BAD-NAME", "private-marker")]),
+    ExportFormat::Shell,
+  )
+  .unwrap_err()
+  .to_string();
+  assert!(message.contains("BAD-NAME"), "{message}");
+  assert!(!message.contains("private"), "{message}");
+}
+
+#[test]
+fn rejects_a_json_document_that_is_not_a_mapping() {
+  let message = format!(
+    "{:#}",
+    parse(r#"["A=marker"]"#, SecretFormat::Json).unwrap_err()
+  );
+  assert!(message.contains("flat mapping"), "{message}");
+  assert!(!message.contains("marker"), "{message}");
+}
+
+#[test]
+fn toml_output_without_secrets_still_ends_with_a_line_break() {
+  assert_eq!(render(&[], ExportFormat::Toml).unwrap(), "\n");
 }

@@ -26,7 +26,20 @@ beforeEach(() => {
 });
 
 describe("useLaunchController", () => {
-  it("signs in with the fragment and wipes it from the address bar", async () => {
+  it("wipes the fragment from the address bar", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/launch#identity=root%40dopbase.com&passcode=GJZG-FLMT",
+    );
+    vi.mocked(authApi.launch).mockResolvedValueOnce(browserSession());
+    vi.mocked(authApi.fetchSession).mockResolvedValue(browserSessionInfo());
+    mountController(useLaunchController);
+    await settle();
+    expect(window.location.hash).toBe("");
+  });
+
+  it("signs in with the fragment and opens projects", async () => {
     window.history.replaceState(
       null,
       "",
@@ -38,7 +51,6 @@ describe("useLaunchController", () => {
     vi.mocked(authApi.fetchSession).mockResolvedValue(browserSessionInfo());
     const { controller } = mountController(useLaunchController);
     await settle();
-    expect(window.location.hash).toBe("");
     expect(authApi.launch).toHaveBeenCalledWith(
       "root@dopbase.com",
       "GJZG-FLMT",
@@ -145,21 +157,32 @@ describe("useLaunchController", () => {
       const { controller } = mountController(useLaunchController);
       await settle();
       expect(controller.error.value).toContain("wasn't checked");
-      expect(controller.error.value).not.toContain("expired or was");
       expect(controller.canRetry.value).toBe(true);
-      expect(window.location.hash).toBe("");
-
-      vi.mocked(authApi.launch).mockResolvedValueOnce(browserSession());
-      vi.mocked(authApi.fetchSession).mockResolvedValue(browserSessionInfo());
-      await controller.retry();
-      expect(authApi.launch).toHaveBeenLastCalledWith(
-        "root@dopbase.com",
-        "GJZG-FLMT",
-      );
-      expect(controller.error.value).toBeNull();
-      expect(routerReplace).toHaveBeenCalledWith({ name: "projects" });
     },
   );
+
+  it("sends the same passcode again on retry, after the address bar was wiped", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/launch#identity=root%40dopbase.com&passcode=GJZG-FLMT",
+    );
+    vi.mocked(authApi.launch).mockRejectedValueOnce(
+      new ApiError(0, { NETWORK_ERROR: "down" }),
+    );
+    const { controller } = mountController(useLaunchController);
+    await settle();
+
+    vi.mocked(authApi.launch).mockResolvedValueOnce(browserSession());
+    vi.mocked(authApi.fetchSession).mockResolvedValue(browserSessionInfo());
+    await controller.retry();
+    expect(authApi.launch).toHaveBeenLastCalledWith(
+      "root@dopbase.com",
+      "GJZG-FLMT",
+    );
+    expect(controller.error.value).toBeNull();
+    expect(routerReplace).toHaveBeenCalledWith({ name: "projects" });
+  });
 
   it("tries again when a new link is pasted into the same tab", async () => {
     window.history.replaceState(
@@ -204,5 +227,35 @@ describe("useLaunchController", () => {
     await settle();
     expect(controller.error.value).toContain("Wait a few minutes");
     expect(controller.canRetry.value).toBe(false);
+  });
+
+  it("drops the passcode once a retry finds the link used", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/launch#identity=root%40dopbase.com&passcode=GJZG-FLMT",
+    );
+    vi.mocked(authApi.launch).mockRejectedValueOnce(new TypeError("offline"));
+    const { controller } = mountController(useLaunchController);
+    await settle();
+
+    vi.mocked(authApi.launch).mockRejectedValueOnce(
+      new ApiError(401, { AUTHENTICATION_REQUIRED: "used" }),
+    );
+    await controller.retry();
+    expect(controller.canRetry.value).toBe(false);
+    // Nothing left to try with.
+    await controller.retry();
+    expect(authApi.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it("goes to projects without asking again when already signed in", async () => {
+    vi.mocked(authApi.login).mockResolvedValueOnce(browserSession());
+    await useAuthStore().login("a@b.c", "pw");
+    vi.mocked(authApi.fetchSession).mockClear();
+    mountController(useLaunchController);
+    await settle();
+    expect(authApi.fetchSession).not.toHaveBeenCalled();
+    expect(routerReplace).toHaveBeenCalledWith({ name: "projects" });
   });
 });

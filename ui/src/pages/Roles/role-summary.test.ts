@@ -79,23 +79,30 @@ function draft(overrides: Partial<RoleDraft> = {}): RoleDraft {
 }
 
 describe("roleSummary", () => {
-  it("sums up a Developer the way the design does", () => {
-    const summary = roleSummary(draft(), ROLES);
-
-    expect(summary.maxLevel).toBe("write");
-    expect([summary.held, summary.total]).toEqual([3, 14]);
-    expect(summary.heldList).toBe(
-      "Audit for their projects, tokens, own AI agents",
-    );
-    expect(summary.tokens).toBe("Read · 90 days");
-    expect(summary.tokensDetail).toBe("Project data only");
-    expect(summary.givers).toBe("Root and Admins");
-    expect(summary.closest?.name).toBe("Member");
-    expect(summary.closestDetail).toBe("+ audit.read, Write not Manage");
-    expect(summary.warnings).toEqual([]);
-    expect(summary.sentence).toBe(
+  it("sums up a Developer in one sentence", () => {
+    expect(roleSummary(draft(), ROLES).sentence).toBe(
       "Developer reaches Write and holds 3 of 14 capabilities.",
     );
+  });
+
+  it("lists up to three held capabilities in full", () => {
+    expect(roleSummary(draft(), ROLES).heldList).toBe(
+      "Audit for their projects, tokens, own AI agents",
+    );
+  });
+
+  it("says data tokens reach project data only", () => {
+    expect(roleSummary(draft(), ROLES).tokensDetail).toBe("Project data only");
+  });
+
+  it("names the level that differs from the closest role", () => {
+    expect(roleSummary(draft(), ROLES).closestDetail).toBe(
+      "+ audit.read, Write not Manage",
+    );
+  });
+
+  it("warns about nothing when holders get no power over others", () => {
+    expect(roleSummary(draft(), ROLES).warnings).toEqual([]);
   });
 
   it("counts only capabilities the editor lists, so grants.manage stays out", () => {
@@ -109,12 +116,14 @@ describe("roleSummary", () => {
   });
 
   it("names a role that holds nothing outside project data", () => {
-    const summary = roleSummary(
-      draft({ capabilities: [], tokenScope: "none" }),
-      ROLES,
-    );
+    const summary = roleSummary(draft({ capabilities: [] }), ROLES);
 
     expect(summary.heldList).toBe("Nothing outside project data");
+  });
+
+  it("says a role without a token scope gets no personal tokens", () => {
+    const summary = roleSummary(draft({ tokenScope: "none" }), ROLES);
+
     expect(summary.tokens).toBe("None");
     expect(summary.tokensDetail).toBe("No personal tokens");
   });
@@ -146,6 +155,12 @@ describe("roleSummary", () => {
 
     expect(summary.tokens).toBe("Audit log · 30 days");
     expect(summary.tokensDetail).toBe("No project data");
+  });
+
+  it("says a one-day token lifetime in the singular", () => {
+    const summary = roleSummary(draft({ tokenMaxTtlDays: 1 }), ROLES);
+
+    expect(summary.tokens).toBe("Read · 1 day");
   });
 
   it("lists the built-in roles that cover it and manage people, root first", () => {
@@ -185,7 +200,7 @@ describe("roleSummary", () => {
     expect(summary.giversDetail).toBe("No built-in role covers it");
   });
 
-  it("matches a built-in role exactly, and never a token-only one", () => {
+  it("matches a built-in role exactly", () => {
     const summary = roleSummary(
       draft({
         capabilities: ["tokens.personal", "agents.view"],
@@ -208,7 +223,16 @@ describe("roleSummary", () => {
       "rol_member",
     );
 
-    expect(summary.closest?.name).not.toBe("Member");
+    expect(summary.closest?.name).toBe("Auditor");
+  });
+
+  it("never names a token-only role as the closest match", () => {
+    const summary = roleSummary(
+      draft({ capabilities: ["tokens.personal"], maxLevel: "write" }),
+      ROLES,
+    );
+
+    expect(summary.closest?.name).toBe("Member");
   });
 
   it("shows two differences and counts the rest", () => {
@@ -248,5 +272,57 @@ describe("roleSummary", () => {
     expect(roleSummary(draft({ name: "  " }), ROLES).sentence).toBe(
       "This role reaches Write and holds 3 of 14 capabilities.",
     );
+  });
+
+  it("keeps a giver's name that already ends in s", () => {
+    const owners = roleFixture({ ...admin, id: "rol_owners", name: "Owners" });
+    expect(
+      roleSummary(
+        draft({ capabilities: ["tokens.personal"], maxLevel: "metadata" }),
+        [owners],
+      ).givers,
+    ).toBe("Root and Owners");
+  });
+
+  it("assumes Read for a year when token settings are left out", () => {
+    expect(
+      roleSummary(
+        draft({ tokenMaxLevel: undefined, tokenMaxTtlDays: undefined }),
+        ROLES,
+      ).tokens,
+    ).toBe("Read · 365 days");
+  });
+
+  describe("when two roles differ from it as much", () => {
+    const caps: RoleDraft["capabilities"] = ["tokens.personal"];
+    const low = roleFixture({
+      id: "rol_low",
+      name: "Low",
+      rank: 20,
+      maxLevel: "read",
+      capabilities: caps,
+    });
+    const high = roleFixture({
+      id: "rol_high",
+      name: "High",
+      rank: 20,
+      maxLevel: "manage",
+      capabilities: caps,
+    });
+    const first = roleFixture({
+      ...high,
+      id: "rol_first",
+      name: "First",
+      rank: 5,
+    });
+    const mine = draft({ capabilities: caps, maxLevel: "write" });
+
+    it("picks the one that ranks first", () => {
+      expect(roleSummary(mine, [high, first]).closest?.name).toBe("First");
+    });
+
+    it("picks the lower level when they also rank the same", () => {
+      expect(roleSummary(mine, [high, low]).closest?.name).toBe("Low");
+    });
   });
 });

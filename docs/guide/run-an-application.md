@@ -24,13 +24,71 @@ The environment may be an immutable `env_...` ID or a readable
 `project/environment` reference. An environment already belongs to one project,
 so no active project selection is needed.
 
+## Run a shell command
+
+After `--`, your command goes to the program as typed. Your own shell reads
+the line first, so `$API_TOKEN` in an argument is replaced before Dopbase has
+loaded anything, usually with nothing. `&&` and `|` are also handled by your
+shell, not by the command.
+
+Pass the whole command as one string with `--command`, or `-c`, instead.
+Dopbase loads the secrets and then runs the string in a shell that has them:
+
+```bash
+dopbase run payment-service/development --command 'curl -H "Authorization: Bearer $API_TOKEN" https://api.internal/health'
+dopbase run payment-service/production -c 'npm run migrate && npm start'
+```
+
+Use single quotes. In double quotes your shell expands `$API_TOKEN` before
+Dopbase starts, and the command gets an empty value.
+
+The string runs in the shell that `SHELL` names when that is bash, dash, zsh,
+fish, ksh, csh or tcsh. Otherwise it runs in `sh`, which is also what happens
+in most CI jobs and containers, where `SHELL` isn't set. The run banner names
+the shell, as in `shell=zsh`. A stored secret called `SHELL` reaches the
+command like any other secret but never picks the shell. Dopbase never prints
+the string, because it can hold a token you typed in.
+
+On Windows the string always runs with `cmd /C`, so a variable is written
+`%API_TOKEN%` instead of `$API_TOKEN`.
+
+The shell isn't interactive, so it skips `.zshrc` and `.bashrc`, and aliases or
+functions defined there don't exist in the string. zsh still reads `~/.zshenv`.
+Programs on your `PATH` work, including interactive ones such as `ssh` or
+`claude`: they get your terminal, its size and what you type.
+
+`--command` can't be combined with a command after `--`. `dopbase run` exits
+with the shell's exit code, which is the exit code of the last command it ran.
+
+A stop has to reach every step of a string such as
+`npm run migrate && npm start`, and not only the shell that runs them. In your
+terminal, Ctrl-C already does that. With no terminal, as in CI, systemd,
+Kubernetes or `docker` without `-t`, Dopbase stays running as the parent,
+gives the command a process group of its own, and sends every stop, hang-up,
+interrupt or quit it receives to that whole group. A `kill <pid>` from another
+terminal tab, or on a run started with `&`, still reaches only the shell. Stop
+such a job with `kill %1` from the shell that started it, which signals the
+whole job.
+
+With `--mount`, read the file's path from the variable, as `"$SSH_PRIVATE"` or
+`"${SSH_PRIVATE}"`. `{KEY}` is only replaced in arguments after `--`, so a bare
+`{SSH_PRIVATE}` in a `--command` string stops the run before anything starts:
+
+```bash
+dopbase run ops/production --mount SSH_PRIVATE -c 'ssh -i "$SSH_PRIVATE" root@203.0.113.10 uptime && echo done'
+```
+
+`{KEY}` in an argument is a file path on your machine. `${KEY}` inside a
+secret's value is something else: a
+[secret reference](/guide/secret-references), filled in on the server.
+
 ## Deployment configuration
 
 Application servers should use a runner token. A runner token belongs to one
 environment, so `dopbase run` uses that environment and needs no reference:
 
 ```bash
-export DOPBASE_URL=https://dopbase.example.com
+export DOPBASE_SERVER=https://example.dopbase.dev
 printf '%s' "$RUNNER_TOKEN" | dopbase login --token
 dopbase run -- ./payment-service
 ```
@@ -213,6 +271,80 @@ To check which keys arrived without printing their values, list names only:
 dopbase run payment-service/development --only API_KEY -- sh -c 'env | cut -d= -f1'
 ```
 
+### Give a command a file
+
+Some tools only take a path: `ssh -i`, a Java keystore, a Google service
+account file. `--mount` writes a secret to a file for as long as the command
+runs:
+
+```bash
+dopbase run ops/production --mount SSH_PRIVATE -- ssh -i {SSH_PRIVATE} root@203.0.113.10
+```
+
+For each mounted secret, Dopbase:
+
+1. writes the secret to a temporary file only you can read;
+2. replaces `{SSH_PRIVATE}` in the arguments after `--` with the file's path;
+3. sets the `SSH_PRIVATE` variable to the same path, where it would
+   otherwise hold the content;
+4. deletes the file when the command ends, fails, or is stopped.
+
+Because the variable holds the path, a tool that reads a path from a variable
+needs no placeholder:
+
+```bash
+dopbase run payment-service/production --mount GOOGLE_APPLICATION_CREDENTIALS -- node server.js
+```
+
+Mount several secrets by repeating the flag or separating keys with commas.
+Secrets you do not mount are still passed as variables:
+
+```bash
+dopbase run payment-service/production --mount TLS_CERT,TLS_KEY -- \
+  curl --cert {TLS_CERT} --key {TLS_KEY} https://api.internal
+```
+
+What ends up in the file depends on how the secret was stored:
+
+| Secret                                                        | File contents                                                    |
+| ------------------------------------------------------------- | ---------------------------------------------------------------- |
+| A binary [file secret](./projects-environments-secrets#files) | The original bytes, decoded, under the name it was uploaded with |
+| A text file secret                                            | The text exactly as uploaded, under its uploaded name            |
+| A plain value                                                 | The value as stored, in a file named after the key               |
+
+A pasted private key often loses its final line break, and `ssh` refuses a key
+file without one. When a plain value starts with `-----BEGIN` and has no final
+line break, the mounted file gets one. The stored secret is not changed.
+Base64 that was pasted by hand is not decoded, because Dopbase cannot tell it
+from any other text. Upload the file instead.
+
+`--mount` stops before the command starts when a key is not stored, is left
+out by `--only`, or is also named in `--preserve-env`. A [name that loads
+code](#names-that-load-code) must be named in `--only` as well.
+
+The files live in a folder only you can open. On Linux that is under
+`$XDG_RUNTIME_DIR` when it is set, which is memory only. Otherwise, and on
+macOS, it is your temporary directory, so the file is on disk while the
+command runs. On Windows it is the temporary folder in your user profile, and
+only you, SYSTEM and Administrators can open it. Dopbase refuses a folder there
+that someone else made.
+
+A plain `dopbase run` replaces itself with your command. A mounted run can't,
+because something has to delete the files afterwards, so Dopbase stays running
+as the parent, passes the terminal through, forwards a stop signal to the
+command, and exits with the command's exit code. With no terminal, the signal
+goes to the command's whole process group, as for `--command`. On Windows,
+Ctrl+C and Ctrl+Break reach the command straight from the console, and Dopbase
+waits for it to exit before deleting the files. When the console window closes,
+Dopbase ends the command first so it can still delete them. Signing out or
+shutting down may not leave Dopbase that chance. If it can't clean up, or is
+killed first, the next `dopbase run` removes what was left. On Windows the command and everything it started end
+with Dopbase, so they can't keep reading the secrets after that.
+
+On Windows a key named after a device, such as `CON`, `NUL`, `AUX` or `COM1`,
+can't be mounted, because Windows would open the device instead of a file.
+Store that secret under another name.
+
 ### How `--only` and `--preserve-env` differ
 
 `--only` decides which stored secrets enter the application. `--preserve-env`
@@ -248,8 +380,9 @@ those two keys and keeps the shell's `PORT` if it has one.
 Some stored names are never injected, even when `--only` asks for them. Dopbase
 skips them and prints the skipped names, never their values, to standard error.
 
-- Dopbase control variables: `DOPBASE_TOKEN`, `DOPBASE_URL`, `DOPBASE_ENV`,
-  `DOPBASE_DATA_DIR`, and `DOPBASE_SECRETS_PATH`. A stored secret cannot hand
+- Dopbase control variables: `DOPBASE_TOKEN`, `DOPBASE_SERVER` and its old
+  name `DOPBASE_URL`, `DOPBASE_ENV`, `DOPBASE_DATA_DIR`, and
+  `DOPBASE_SECRETS_PATH`. A stored secret cannot hand
   the child a different credential or server.
 - Shell variables: `PATH`, `HOME`, `PS1`, `PS2`, and any name that starts with
   `XDG_` or `LC_`. Replacing them could make the child run a different program
@@ -270,7 +403,7 @@ name them in `--only`:
 - Runtimes: `NODE_OPTIONS`, `NODE_PATH`, `PERL5OPT`, `PERL5LIB`,
   `PYTHONWARNINGS`, `PYTHONPATH`, `RUBYOPT`, `RUBYLIB`, `JAVA_TOOL_OPTIONS`,
   `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`, `PHPRC`.
-- Shells: `BASH_ENV`, `PROMPT_COMMAND`.
+- Shells: `BASH_ENV`, `PROMPT_COMMAND`, `ZDOTDIR`.
 - Git, SSH and the programs they open: every name starting with
   `GIT_CONFIG_`, plus `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`,
   `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PAGER`,

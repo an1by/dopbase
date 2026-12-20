@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { computed, toRef } from "vue";
 import { useChangeAccessDialog } from "./ChangeAccessDialog.controller";
-import { DbAlert, DbButton, DbModal, DbRadioCard } from "~/components/ui";
+import {
+  DbAlert,
+  DbButton,
+  DbExpand,
+  DbModal,
+  DbRadioCard,
+} from "~/components/ui";
 import type { Grant } from "~/services/access.api";
 import { formatLevel } from "~/utils/format";
 import type { GrantPrincipal } from "~/utils/level";
@@ -76,7 +82,9 @@ async function save(): Promise<void> {
       <DbAlert tone="info" data-testid="change-access-summary">
         {{ summary }}
       </DbAlert>
-      <DbAlert v-if="error">{{ error }}</DbAlert>
+      <DbExpand gap="1rem">
+        <DbAlert v-if="error">{{ error }}</DbAlert>
+      </DbExpand>
     </form>
     <template #footer>
       <DbButton variant="ghost" :disabled="saving" @click="emit('close')">

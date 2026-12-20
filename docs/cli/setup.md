@@ -34,11 +34,11 @@ does not sign you in. Existing instances ignore this input, including invalid
 values. Missing or blank values select web setup on fresh storage; invalid
 nonblank values fail before creating files.
 
-Foreground and background startup use the same rules. Automatic setup respects
-`--no-web-ui`, `DOPBASE_WEB_UI=false`, and `web_ui = false`. With the UI disabled,
-supply `DOPBASE_ROOT_EMAIL` or complete explicit CLI setup first. A pending
-factory reset still requires explicit setup; automatic startup does not finish
-an interrupted reset. Storage and master-key errors never fall back to setup.
+Automatic setup respects `--no-web-ui`, `DOPBASE_WEB_UI=false`, and
+`web_ui = false`. With the UI disabled, supply `DOPBASE_ROOT_EMAIL` or complete
+explicit CLI setup first. A pending factory reset still requires explicit
+setup; automatic startup does not finish an interrupted reset. Storage and
+master-key errors never fall back to setup.
 
 Explicit setup remains available when you want terminal prompts, standalone
 provisioning, or the web flow with an email prefilled.
@@ -80,7 +80,7 @@ prompts. A valid explicit `--email` overrides an invalid environment value.
 For Docker and cloud deployments, use the same persistent data location on every
 start. `DOPBASE_ROOT_EMAIL` also initializes fresh storage during `server start`.
 It is a bootstrap input, not a password-reset setting, and is not saved in
-`server.toml` or background restart metadata. To restore a backup on fresh
+`server.toml`. To restore a backup on fresh
 storage, omit this variable during automatic startup or explicitly use
 `server setup --web`, where the email only prefills the form.
 
@@ -112,7 +112,8 @@ prompts in CLI mode and supports `--json`. Guided setup and `--web`
 reject `--json`; guided setup also requires a terminal.
 
 If setup commits but cannot deliver its output, it exits with an error and
-reports that the instance is initialized. JSON errors include `"initialized": true`. Recover the password with `dopbase admin reset-password EMAIL` using the
+reports that the instance is initialized. JSON errors include `"initialized": true`. Recover the password with `dopbase admin reset-password EMAIL`, or
+`dopbase --json admin reset-password EMAIL` for a generated one, using the
 same instance options. Running setup again never replaces an existing account.
 
 ## Web setup
@@ -121,7 +122,7 @@ same instance options. Running setup again never replaces an existing account.
 dopbase server setup --web
 ```
 
-This starts the existing foreground server and prints its setup token and link.
+This starts the server in the terminal and prints its setup token and link.
 Open the link to create root or restore a backup. Creating root starts a browser
 session and opens Projects. Restoring a backup opens Sign in.
 
@@ -143,14 +144,12 @@ or `DOPBASE_WEB_UI=false`. The UI remains available after setup until you stop
 this process. The override is not saved.
 
 The server continues running after setup. Press Ctrl+C to stop it; later, use
-`dopbase server start` or `dopbase server start --background`. Normal startup
-follows the configured web UI setting. `--no-web-ui` applies only to
-`server start`.
+`dopbase server start`. Normal startup follows the configured web UI setting.
+`--no-web-ui` applies only to `server start`.
 
-Web setup accepts the same listener options as foreground startup, including
+Web setup accepts the same listener options as `server start`, including
 `--host`, `--port`, `--public-url`, `--shutdown-grace-seconds`, `--docs`, and
-`--no-docs`. It does not support background setup. Listener options require
-`--web`.
+`--no-docs`. Listener options require `--web`.
 
 First-run CLI restore still works against this listener. In another terminal:
 
@@ -158,8 +157,8 @@ First-run CLI restore still works against this listener. In another terminal:
 dopbase restore ./backup.dop --key /path/to/source/master.key --setup-token '<SETUP_TOKEN>' --yes
 ```
 
-Use the endpoint printed by web setup. If it differs from the client default,
-pass `--server URL` to the restore command. See [backup and restore](/guide/backups-and-restore).
+Use the address printed by web setup. If it differs from the client default,
+pass `--server <SERVER>` to the restore command. See [backup and restore](/guide/backups-and-restore).
 
 ## Select the local instance
 
@@ -174,7 +173,7 @@ dopbase --data-dir /srv/dopbase server start --config /etc/dopbase/server.toml
 
 Setup rejects `--server` because it operates on local storage. It preserves
 existing configuration and master keys and does not change the saved client
-endpoint or default environment. Only one setup or server process may use an
+server or default environment. Only one setup or server process may use an
 instance at a time.
 
 ## Existing and reset instances

@@ -1,6 +1,6 @@
 import { grant } from "../harness/helpers.ts";
 import { about, expect, step, test, useServer } from "../harness/index.ts";
-import { expectError, expectOk } from "./support.ts";
+import { QUIET, expectError, expectOk } from "./support.ts";
 
 // History keeps 3 versions here, so the retention test can push past it.
 // Members (for the 403 cases) need RBAC.
@@ -608,6 +608,47 @@ test(
 );
 
 test(
+  "PUT with generate stores a random value it never sends back",
+  {
+    tag: "@secrets",
+    annotation: about(
+      "PUT with generate stores a value of the asked format and size, the response holds only metadata, and a request with both value and generate is 422 SECRET_GENERATE_INVALID.",
+    ),
+  },
+  async () => {
+    const env = await app.make.environment();
+    const path = secretPath(env.id, "SESSION_SECRET");
+    let saved: unknown;
+    await step("PUT SESSION_SECRET with generate hex:32", async () => {
+      saved = expectOk(
+        await app.api.put(path, { generate: { format: "hex", bytes: 32 } }),
+      );
+      expect(saved).toMatchObject({ key: "SESSION_SECRET", version: 1 });
+    });
+    await step(
+      "Reveal gives 64 hex characters the PUT never returned",
+      async () => {
+        const { value } = expectOk<{ value: string }>(
+          await app.api.post(`${path}/reveal`),
+        );
+        expect(value).toMatch(/^[0-9a-f]{64}$/);
+        expect(JSON.stringify(saved)).not.toContain(value);
+      },
+    );
+    await step("PUT with both value and generate is 422", async () => {
+      expectError(
+        await app.api.put(secretPath(env.id, "BOTH"), {
+          value: app.value(),
+          generate: { format: "hex" },
+        }),
+        422,
+        "SECRET_GENERATE_INVALID",
+      );
+    });
+  },
+);
+
+test(
   "history keeps DOPBASE_SECRET_HISTORY_VERSIONS versions",
   {
     tag: "@secrets",
@@ -658,6 +699,311 @@ test(
         await app.api.post(`${path}/rollback`, { version: 2 }),
         410,
         "SECRET_VERSION_EXPIRED",
+      );
+    });
+  },
+);
+
+test(
+  "a file secret keeps its name, encoding and size",
+  {
+    tag: "@secrets",
+    annotation: about(
+      "A value stored with a file tag comes back with the file's name, encoding and size from every read. A text file is kept byte for byte and a binary file as base64. A typed value drops the tag, a rollback and a copy bring it along, and a bad tag is 422.",
+    ),
+  },
+  async () => {
+    const project = await app.make.project();
+    const env = await app.make.environment({ project });
+    const pem = `-----BEGIN CERTIFICATE-----\r\n${app.value()}\r\n-----END CERTIFICATE-----\n`;
+    const keystore = Buffer.from([0xfe, 0xed, 0xfe, 0xed, 0x00, 0x02]);
+    const tag = { name: "release.jks", encoding: "base64", size: 6 };
+
+    await step("PUT TLS_CERT with a text file tag", async () => {
+      const saved = expectOk(
+        await app.api.put(secretPath(env.id, "TLS_CERT"), {
+          value: pem,
+          // Only the file's own name is kept.
+          file: { name: "certs/server.pem", encoding: "text" },
+        }),
+      );
+      expect(saved.file).toEqual({
+        name: "server.pem",
+        encoding: "text",
+        size: Buffer.byteLength(pem),
+      });
+    });
+    await step("PUT KEYSTORE with a base64 file tag", async () => {
+      const saved = expectOk(
+        await app.api.put(secretPath(env.id, "KEYSTORE"), {
+          value: keystore.toString("base64"),
+          file: { name: "release.jks", encoding: "base64" },
+        }),
+      );
+      // The size is the file's, not the base64 text's.
+      expect(saved.file).toEqual(tag);
+    });
+    await step("PUT with base64 that doesn't decode is 422", async () => {
+      expectError(
+        await app.api.put(secretPath(env.id, "BROKEN"), {
+          value: "not base64!",
+          file: { name: "release.jks", encoding: "base64" },
+        }),
+        422,
+        "SECRET_FILE_INVALID",
+      );
+    });
+    await step("PUT an empty file is 422", async () => {
+      expectError(
+        await app.api.put(secretPath(env.id, "EMPTY"), {
+          value: "",
+          file: { name: "empty.pem", encoding: "text" },
+        }),
+        422,
+        "SECRET_FILE_INVALID",
+      );
+    });
+    await step("GET the list shows the file on both, no values", async () => {
+      const list = expectOk<any[]>(
+        await app.api.get(`/environments/${env.id}/secrets`),
+      );
+      expect(list.map((s) => s.key)).toEqual(["KEYSTORE", "TLS_CERT"]);
+      expect(list[0].file).toEqual(tag);
+      expect(list[1].file.name).toBe("server.pem");
+      expect(JSON.stringify(list)).not.toContain("BEGIN CERTIFICATE");
+    });
+    await step("GET one secret shows its file", async () => {
+      expect(
+        expectOk(await app.api.get(secretPath(env.id, "KEYSTORE"))).file,
+      ).toEqual(tag);
+    });
+    await step("POST reveal returns the value and the file", async () => {
+      const text = expectOk(
+        await app.api.post(`${secretPath(env.id, "TLS_CERT")}/reveal`),
+      );
+      expect(text.value).toBe(pem);
+      expect(text.file.encoding).toBe("text");
+      const binary = expectOk(
+        await app.api.post(`${secretPath(env.id, "KEYSTORE")}/reveal`),
+      );
+      expect(binary.file).toEqual(tag);
+      expect(Buffer.from(binary.value, "base64").toString("hex")).toBe(
+        keystore.toString("hex"),
+      );
+    });
+    await step(
+      "GET the runtime route says which entries are files",
+      async () => {
+        const runtime = expectOk(
+          await app.api.get(`/environments/${env.id}/secrets/runtime`),
+        );
+        expect(runtime.files.KEYSTORE).toEqual(tag);
+        expect(runtime.files.TLS_CERT.name).toBe("server.pem");
+      },
+    );
+
+    await step("PUT KEYSTORE with a typed value drops the tag", async () => {
+      const saved = expectOk(
+        await app.api.put(secretPath(env.id, "KEYSTORE"), {
+          value: app.value(),
+        }),
+      );
+      expect(saved.version).toBe(2);
+      expect(saved).not.toHaveProperty("file");
+    });
+    await step("GET versions shows v1 as the file", async () => {
+      const page = expectOk(
+        await app.api.get(`${secretPath(env.id, "KEYSTORE")}/versions`),
+      );
+      expect(page.items[0]).not.toHaveProperty("file");
+      expect(page.items[1].file).toEqual(tag);
+    });
+    await step("POST the version reveal returns v1's file", async () => {
+      const old = expectOk(
+        await app.api.post(
+          `${secretPath(env.id, "KEYSTORE")}/versions/1/reveal`,
+        ),
+      );
+      expect(old.file).toEqual(tag);
+      expect(Buffer.from(old.value, "base64").toString("hex")).toBe(
+        keystore.toString("hex"),
+      );
+    });
+    await step("POST rollback to v1 brings the file back", async () => {
+      expectOk(
+        await app.api.post(`${secretPath(env.id, "KEYSTORE")}/rollback`, {
+          version: 1,
+        }),
+      );
+      const now = expectOk(await app.api.get(secretPath(env.id, "KEYSTORE")));
+      expect(now.version).toBe(3);
+      expect(now.file).toEqual(tag);
+    });
+
+    const other = await app.make.environment({ project, name: "staging" });
+    await step(
+      "POST copy carries the file to another environment",
+      async () => {
+        const copied = expectOk(
+          await app.api.post(`${secretPath(other.id, "KEYSTORE")}/copy`, {
+            from: env.id,
+          }),
+        );
+        expect(copied.file).toEqual(tag);
+      },
+    );
+    await step("POST copy-secrets with values carries it too", async () => {
+      expectOk(
+        await app.api.post(`/environments/${other.id}/copy-secrets`, {
+          from: env.id,
+          keys: ["TLS_CERT"],
+          values: true,
+        }),
+      );
+      const list = expectOk<any[]>(
+        await app.api.get(`/environments/${other.id}/secrets`),
+      );
+      expect(list.find((s) => s.key === "TLS_CERT").file.name).toBe(
+        "server.pem",
+      );
+    });
+  },
+);
+
+test(
+  "export and import treat file secrets the way the .env editors need",
+  {
+    tag: "@secrets",
+    annotation: about(
+      "An export says which entries are files, and ?files=exclude leaves them out. An import with keepFiles keeps the files a replace would delete and refuses an entry that names one. A plain replace still deletes them and lists them in fileKeys. An import can carry file tags.",
+    ),
+  },
+  async () => {
+    const project = await app.make.project();
+    const env = await app.make.environment({ project });
+    const plain = await app.make.secret(env, "API_KEY");
+    const pem = `-----BEGIN CERTIFICATE-----\n${app.value()}\n`;
+    await app.api.must(
+      "PUT",
+      secretPath(env.id, "TLS_CERT"),
+      { value: pem, file: { name: "server.pem", encoding: "text" } },
+      QUIET,
+    );
+    const base = `/environments/${env.id}/secrets`;
+
+    await step(
+      "POST export lists both and says TLS_CERT is a file",
+      async () => {
+        const full = expectOk(await app.api.post(`${base}/export`));
+        expect(full.entries.map((e: any) => e.key)).toEqual([
+          "API_KEY",
+          "TLS_CERT",
+        ]);
+        expect(full.files).toEqual({
+          TLS_CERT: {
+            name: "server.pem",
+            encoding: "text",
+            size: Buffer.byteLength(pem),
+          },
+        });
+      },
+    );
+    await step("POST export?files=exclude leaves the file out", async () => {
+      const text = expectOk(await app.api.post(`${base}/export?files=exclude`));
+      expect(text.entries).toEqual([{ key: "API_KEY", value: plain }]);
+      expect(text.files).toEqual({});
+    });
+
+    const edited = [{ key: "API_KEY", value: app.value() }];
+    const preview = await step(
+      "POST import replace with keepFiles, as a dry run",
+      async () =>
+        expectOk(
+          await app.api.post(`${base}/import`, {
+            mode: "replace",
+            dryRun: true,
+            keepFiles: true,
+            entries: edited,
+          }),
+        ),
+    );
+    await step("The file is not up for deletion", async () => {
+      expect(preview.deletedKeys).toEqual([]);
+      expect(preview.updatedKeys).toEqual(["API_KEY"]);
+      expect(preview.fileKeys).toEqual([]);
+    });
+    await step("Applying it keeps TLS_CERT at version 1", async () => {
+      expectOk(
+        await app.api.post(`${base}/import`, {
+          mode: "replace",
+          keepFiles: true,
+          entries: edited,
+          expectedRevision: preview.revision,
+        }),
+      );
+      const file = expectOk(await app.api.get(secretPath(env.id, "TLS_CERT")));
+      expect(file.version).toBe(1);
+      expect(file.file.name).toBe("server.pem");
+    });
+    await step("An entry that names the hidden file is 422", async () => {
+      expectError(
+        await app.api.post(`${base}/import`, {
+          mode: "replace",
+          dryRun: true,
+          keepFiles: true,
+          entries: [{ key: "TLS_CERT", value: app.value() }],
+        }),
+        422,
+        "SECRET_IS_FILE",
+      );
+    });
+    await step(
+      "A plain replace would delete the file and says so in fileKeys",
+      async () => {
+        const plainPreview = expectOk(
+          await app.api.post(`${base}/import`, {
+            mode: "replace",
+            dryRun: true,
+            entries: edited,
+          }),
+        );
+        expect(plainPreview.deletedKeys).toEqual(["TLS_CERT"]);
+        expect(plainPreview.fileKeys).toEqual(["TLS_CERT"]);
+      },
+    );
+
+    const target = await app.make.environment({ project, name: "staging" });
+    const keystore = Buffer.from([1, 0, 255, 254]).toString("base64");
+    await step("POST import with a files map stores the tags", async () => {
+      expectOk(
+        await app.api.post(`/environments/${target.id}/secrets/import`, {
+          mode: "merge",
+          entries: [
+            { key: "KEYSTORE", value: keystore },
+            { key: "PLAIN", value: app.value() },
+          ],
+          files: { KEYSTORE: { name: "release.jks", encoding: "base64" } },
+        }),
+      );
+      const list = expectOk<any[]>(
+        await app.api.get(`/environments/${target.id}/secrets`),
+      );
+      expect(list.find((s) => s.key === "KEYSTORE").file).toEqual({
+        name: "release.jks",
+        encoding: "base64",
+        size: 4,
+      });
+      expect(list.find((s) => s.key === "PLAIN")).not.toHaveProperty("file");
+    });
+    await step("A tag for a key that isn't in the import is 422", async () => {
+      expectError(
+        await app.api.post(`/environments/${target.id}/secrets/import`, {
+          mode: "merge",
+          entries: [{ key: "PLAIN", value: app.value() }],
+          files: { MISSING: { name: "a.pem", encoding: "text" } },
+        }),
+        422,
+        "SECRET_FILE_INVALID",
       );
     });
   },

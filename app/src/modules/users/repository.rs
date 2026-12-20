@@ -210,13 +210,13 @@ pub async fn disabled_by(
 
 /// The owner of `id` when it is an AI agent; `None` for a person or a
 /// missing account. Every agent has an owner.
-pub async fn agent(
-  pool: &SqlitePool,
+pub async fn agent<'e>(
+  executor: impl sqlx::SqliteExecutor<'e>,
   id: &str,
 ) -> Result<Option<String>, sqlx::Error> {
   sqlx::query_scalar("SELECT owner_id FROM agents WHERE id = $1")
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
 }
 
@@ -391,13 +391,13 @@ pub async fn delete(
 }
 
 /// How many AI agents this person owns.
-pub async fn owned_count(
-  pool: &SqlitePool,
+pub async fn owned_count<'e>(
+  executor: impl sqlx::SqliteExecutor<'e>,
   id: &str,
 ) -> Result<i64, sqlx::Error> {
   sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE owner_id=$1")
     .bind(id)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
 }
 

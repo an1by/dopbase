@@ -31,6 +31,21 @@ pub fn http() -> reqwest::Client {
 pub const EMAIL: &str = "admin@dopbase.com";
 pub const PASSWORD: &str = "fixture-password-123";
 
+/// Where the login for `url` is saved in the data directory `data`.
+pub fn login_file(
+  data: &Path,
+  url: &str,
+) -> PathBuf {
+  let server = ResolvedServer {
+    url: url.into(),
+    source: ServerSource::Argument,
+    config_path: data.join("dopbase.toml"),
+    config: ClientConfig::default(),
+    project_file: None,
+  };
+  session::path(&server, session::Slot::Login).unwrap()
+}
+
 pub fn command(data: &Path) -> Command {
   let mut command = Command::new(env!("CARGO_BIN_EXE_dopbase"));
   for name in app::constants::config::executable_environment_names() {
@@ -85,6 +100,41 @@ pub fn failure(
     "missing error {expected}: {}",
     String::from_utf8_lossy(&output.stderr)
   );
+}
+
+/// The cells of the table row in `stdout` that has a cell equal to `key`.
+/// The CLI pads columns with at least three spaces, and no cell holds
+/// three in a row.
+pub fn row(
+  stdout: &[u8],
+  key: &str,
+) -> Vec<String> {
+  let text = String::from_utf8_lossy(stdout);
+  text
+    .lines()
+    .map(|line| {
+      line
+        .split("   ")
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    })
+    .find(|cells| cells.iter().any(|cell| cell == key))
+    .unwrap_or_else(|| panic!("no row with {key}: {text}"))
+}
+
+/// The value printed after `label` in `Label:  value` field output.
+pub fn field(
+  stdout: impl AsRef<[u8]>,
+  label: &str,
+) -> String {
+  let text = String::from_utf8_lossy(stdout.as_ref());
+  text
+    .lines()
+    .find_map(|line| line.trim_start().strip_prefix(label))
+    .map(|value| value.trim().to_owned())
+    .unwrap_or_else(|| panic!("no field {label}: {text}"))
 }
 
 pub struct Fixture {
@@ -149,6 +199,8 @@ impl Fixture {
         path: data_dir.join("master.key"),
       },
       features: app::services::features::Features::all(),
+      // Re-authentication is off by default; these tests check the prompt.
+      reauth_interval_minutes: 10,
       ..ServerConfig::default()
     };
     configure(&mut config);
@@ -169,14 +221,47 @@ impl Fixture {
     ResolvedServer {
       url: self.url.clone(),
       source: ServerSource::Argument,
-      config_path: self.client_dir.join("config.toml"),
+      config_path: self.client_dir.join("dopbase.toml"),
       config: ClientConfig::default(),
+      project_file: None,
     }
+  }
+
+  /// A checkout in the fixture's folder whose `dopbase.json` holds
+  /// `settings`, with symlinks resolved the way the CLI reports it.
+  pub fn checkout(
+    &self,
+    settings: Value,
+  ) -> PathBuf {
+    let repo = self.directory.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("dopbase.json"), settings.to_string()).unwrap();
+    app::cli::project_config::canonical(&repo)
+  }
+
+  /// A command run in `folder` without `--server`, so a project file there
+  /// picks the server.
+  pub fn command_in(
+    &self,
+    folder: &Path,
+  ) -> Command {
+    let mut cmd = command(&self.client_dir);
+    cmd.current_dir(folder);
+    cmd
+  }
+
+  /// Where the fixture's login is saved.
+  pub fn login_file(&self) -> PathBuf {
+    login_file(&self.client_dir, &self.url)
   }
 
   pub fn command(&self) -> Command {
     let mut cmd = command(&self.client_dir);
-    cmd.arg("--server").arg(&self.url);
+    // `init` links the folder it runs in, so it must not be the checkout.
+    cmd
+      .current_dir(self.directory.path())
+      .arg("--server")
+      .arg(&self.url);
     cmd
   }
 
@@ -415,6 +500,11 @@ pub mod terminal {
         }
         self.transcript.push_str(&chunk);
       }
+    }
+
+    /// The pid of the process running in the terminal.
+    pub fn id(&self) -> u32 {
+      self.child.id()
     }
 
     pub fn reply(

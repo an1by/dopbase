@@ -8,6 +8,7 @@ import {
   DbButton,
   DbConfirmDialog,
   DbCopyButton,
+  DbExpand,
   DbLevelBadge,
   DbMenu,
   DbMenuItem,
@@ -67,8 +68,12 @@ const {
       </DbButton>
     </div>
 
-    <DbAlert v-if="error">{{ error }}</DbAlert>
-    <DbAlert v-if="notice" tone="success">{{ notice }}</DbAlert>
+    <DbExpand gap="1rem">
+      <DbAlert v-if="error">{{ error }}</DbAlert>
+    </DbExpand>
+    <DbExpand gap="1rem">
+      <DbAlert v-if="notice" tone="success">{{ notice }}</DbAlert>
+    </DbExpand>
 
     <div
       v-if="rows.length === 0"

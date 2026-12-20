@@ -2,11 +2,13 @@
 import { ref } from "vue";
 import { PlusIcon, UploadIcon } from "~/assets/icons";
 import { DbButton } from "~/components/ui";
+import { useAuthStore } from "~/stores/auth.store";
 
 /**
  * EnvDropZone — every way to put secrets into an empty environment by
- * hand: drop or choose a .env file, paste one, or add a secret. Renders
- * props and reports what was picked.
+ * hand: drop or choose a .env file, paste one, or add a secret. Reports
+ * what was picked. Paste .env opens the Editor view, so it shows only while
+ * the server has the editor on.
  */
 defineProps<{
   /** While a dropped file is being read. */
@@ -22,6 +24,7 @@ const emit = defineEmits<{
   "add-one": [];
 }>();
 
+const auth = useAuthStore();
 const dragging = ref(false);
 
 function onDrop(event: DragEvent): void {
@@ -37,6 +40,7 @@ function onDrop(event: DragEvent): void {
     :class="
       dragging ? 'border-accent/60 bg-accent-soft' : 'border-line bg-panel'
     "
+    :data-dragging="dragging || undefined"
     data-testid="env-drop-zone"
     @dragover.prevent="dragging = true"
     @dragleave.prevent="dragging = false"
@@ -55,7 +59,10 @@ function onDrop(event: DragEvent): void {
         @click="emit('choose-file')">
         Choose a file
       </DbButton>
-      <DbButton :disabled="importing" @click="emit('paste-env')">
+      <DbButton
+        v-if="auth.secretEditor"
+        :disabled="importing"
+        @click="emit('paste-env')">
         Paste .env
       </DbButton>
       <DbButton :disabled="importing" @click="emit('add-one')">

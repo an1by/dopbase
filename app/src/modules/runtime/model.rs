@@ -1,4 +1,6 @@
-use crate::models::SecretInput;
+use std::collections::BTreeMap;
+
+use crate::{models::SecretInput, modules::secrets::model::SecretFile};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -23,4 +25,6 @@ pub struct RuntimeSnapshot {
   /// with the `ETag`, not this.
   pub revision: String,
   pub entries: Vec<SecretInput>,
+  /// Which entries are files, by key.
+  pub files: BTreeMap<String, SecretFile>,
 }

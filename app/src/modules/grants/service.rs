@@ -211,7 +211,7 @@ pub async fn set(
   request: SetGrantRequest,
 ) -> Result<GrantResponse, HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   let (actor_id, actor_email) = require_browser(identity)?;
   validate_level(request.scope_type, request.level)?;
   let agent = principal_agent(state, request.principal_type, &request.principal_id).await?;
@@ -284,7 +284,7 @@ pub async fn delete(
   id: &str,
 ) -> Result<(), HttpError> {
   require_mutation(identity, headers)?;
-  require_recent_browser_auth(identity)?;
+  require_recent_browser_auth(state, identity)?;
   let (actor_id, actor_email) = require_browser(identity)?;
   let mut conn = state.db.pool().acquire().await?;
   let grant = repository::find(&mut conn, id)
@@ -440,8 +440,10 @@ pub async fn user_access(
     .fetch_one(&mut *conn)
     .await?;
   }
-  let mut grants = repository::for_user(state.db.pool(), id).await?;
-  let owner_email = match users::repository::agent(state.db.pool(), id).await? {
+  // On the connection already held: with the pool busy, asking it for a
+  // second one would wait out its timeout while holding this one.
+  let mut grants = repository::for_user(&mut *conn, id).await?;
+  let owner_email = match users::repository::agent(&mut *conn, id).await? {
     Some(owner_id) => {
       cap_by_owner(&mut conn, &state.config.features, &owner_id, &mut grants).await?
     }

@@ -14,7 +14,8 @@ use axum::{
 ///
 /// Verify the email and password and start a session. Browser sessions
 /// also receive an HTTP-only session cookie and a CSRF token. CLI sessions
-/// receive a bearer token. Failed attempts are rate limited per email.
+/// receive a bearer token. Failed attempts are rate limited per email and
+/// client address, with a higher ceiling per email across all addresses.
 #[utoipa::path(
   post,
   path = crate::constants::api::auth::LOGIN,
@@ -24,7 +25,7 @@ use axum::{
     (status = 200, description = "Session started", body = inline(HttpResponseFormat<LoginResponse>)),
     (status = 401, description = "The email or password is wrong. Unknown emails get the same reply. With 1 to 3 tries left, the message says how many remain before a pause", body = crate::http::ErrorBody),
     (status = 422, description = "Login input is invalid", body = crate::http::ErrorBody),
-    (status = 429, description = "Too many tries. The message says how many minutes to wait", body = crate::http::ErrorBody),
+    (status = 429, description = "Too many tries from this address for the email, or for the email from all addresses. The message says how many minutes to wait and `Retry-After` gives the seconds", body = crate::http::ErrorBody),
   ),
 )]
 pub async fn login(
@@ -169,7 +170,7 @@ pub async fn reauthenticate(
   axum::Json(request): axum::Json<ReauthenticateRequest>,
 ) -> Result<HttpResponse<serde_json::Value>, AuthError> {
   require_mutation(&identity, &headers)?;
-  service::reauthenticate(&state, &identity, &request.password).await?;
+  service::reauthenticate(&state, &identity, request.password).await?;
   Ok(HttpResponse::done("REAUTHENTICATION_SUCCEEDED"))
 }
 

@@ -1,6 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { defineConfig, type HeadConfig } from "vitepress";
+import { defineConfig, type HeadConfig, type PageData } from "vitepress";
 import { withMermaid } from "vitepress-mermaid-viewer";
 import { assetFileNames } from "../../config/asset-file-names.ts";
 import {
@@ -8,8 +8,10 @@ import {
   documentationVersionLabel,
   documentationVersionPlugin,
 } from "./version.ts";
+import { documentationSiteUrl, documentationVersionLinks } from "./versions.ts";
 
-const siteUrl = "https://docs.dopbase.com";
+const siteUrl = documentationSiteUrl;
+const minorVersion = documentationVersion.split(".").slice(0, 2).join(".");
 const siteName = "Dopbase";
 const projectUrl = "https://github.com/dopbase/dopbase";
 const siteDescription =
@@ -115,6 +117,78 @@ function buildJsonLd(pageData: {
   });
 }
 
+// The head tags of one page. transformHead calls this, and the docs tests
+// call it directly with only the page fields it reads.
+export function pageHead(
+  pageData: Pick<
+    PageData,
+    "relativePath" | "title" | "frontmatter" | "lastUpdated" | "isNotFound"
+  >,
+  fullTitle: string,
+): HeadConfig[] {
+  if (pageData.isNotFound || pageData.relativePath === "404.md") {
+    return [["meta", { name: "robots", content: "noindex" }]];
+  }
+
+  const cleanPath = pageData.relativePath
+    .replace(/(^|\/)index\.md$/, "$1")
+    .replace(/\.md$/, "");
+  const url = `${siteUrl}/${cleanPath}`;
+  const title = pageData.title || siteName;
+  const description =
+    (pageData.frontmatter?.description as string | undefined) ??
+    siteDescription;
+  const isHome = pageData.relativePath === "index.md";
+  const dateModified = pageData.lastUpdated
+    ? new Date(pageData.lastUpdated).toISOString()
+    : undefined;
+
+  const head: HeadConfig[] = [
+    ["link", { rel: "canonical", href: url }],
+    ["meta", { property: "og:title", content: fullTitle }],
+    ["meta", { property: "og:description", content: description }],
+    ["meta", { property: "og:url", content: url }],
+    [
+      "meta",
+      {
+        property: "og:type",
+        content: isHome ? "website" : "article",
+      },
+    ],
+    ["meta", { property: "og:site_name", content: siteName }],
+    ["meta", { property: "og:image", content: ogImage }],
+    ["meta", { property: "og:image:type", content: "image/jpeg" }],
+    ["meta", { property: "og:image:width", content: "1200" }],
+    ["meta", { property: "og:image:height", content: "630" }],
+    ["meta", { property: "og:image:alt", content: ogImageAlt }],
+    ["meta", { property: "og:locale", content: "en_US" }],
+    ["meta", { name: "twitter:card", content: "summary_large_image" }],
+    ["meta", { name: "twitter:title", content: fullTitle }],
+    ["meta", { name: "twitter:description", content: description }],
+    ["meta", { name: "twitter:image", content: ogImage }],
+    ["meta", { name: "twitter:image:alt", content: ogImageAlt }],
+    [
+      "script",
+      { type: "application/ld+json" },
+      buildJsonLd({
+        relativePath: pageData.relativePath,
+        cleanPath,
+        title,
+        description,
+        url,
+        dateModified,
+      }),
+    ],
+  ];
+  if (!isHome && dateModified) {
+    head.push([
+      "meta",
+      { property: "article:modified_time", content: dateModified },
+    ]);
+  }
+  return head;
+}
+
 const config = defineConfig({
   title: "Dopbase",
   titleTemplate: ":title · Dopbase",
@@ -122,6 +196,8 @@ const config = defineConfig({
   lang: "en-US",
   cleanUrls: true,
   lastUpdated: true,
+  // Older versions are separate builds with their own config.
+  srcExclude: ["versions/**"],
   sitemap: { hostname: siteUrl },
   mermaid: {
     startOnLoad: false,
@@ -135,69 +211,7 @@ const config = defineConfig({
       `User-agent: *\nAllow: /\n\nSitemap: ${siteUrl}/sitemap.xml\n`,
     );
   },
-  transformHead({ pageData, title: fullTitle }) {
-    if (pageData.isNotFound || pageData.relativePath === "404.md") {
-      return [["meta", { name: "robots", content: "noindex" }]];
-    }
-
-    const cleanPath = pageData.relativePath
-      .replace(/(^|\/)index\.md$/, "$1")
-      .replace(/\.md$/, "");
-    const url = `${siteUrl}/${cleanPath}`;
-    const title = pageData.title || siteName;
-    const description =
-      (pageData.frontmatter?.description as string | undefined) ??
-      siteDescription;
-    const isHome = pageData.relativePath === "index.md";
-    const dateModified = pageData.lastUpdated
-      ? new Date(pageData.lastUpdated).toISOString()
-      : undefined;
-
-    const head: HeadConfig[] = [
-      ["link", { rel: "canonical", href: url }],
-      ["meta", { property: "og:title", content: fullTitle }],
-      ["meta", { property: "og:description", content: description }],
-      ["meta", { property: "og:url", content: url }],
-      [
-        "meta",
-        {
-          property: "og:type",
-          content: isHome ? "website" : "article",
-        },
-      ],
-      ["meta", { property: "og:site_name", content: siteName }],
-      ["meta", { property: "og:image", content: ogImage }],
-      ["meta", { property: "og:image:type", content: "image/jpeg" }],
-      ["meta", { property: "og:image:width", content: "1200" }],
-      ["meta", { property: "og:image:height", content: "630" }],
-      ["meta", { property: "og:image:alt", content: ogImageAlt }],
-      ["meta", { property: "og:locale", content: "en_US" }],
-      ["meta", { name: "twitter:card", content: "summary_large_image" }],
-      ["meta", { name: "twitter:title", content: fullTitle }],
-      ["meta", { name: "twitter:description", content: description }],
-      ["meta", { name: "twitter:image", content: ogImage }],
-      ["meta", { name: "twitter:image:alt", content: ogImageAlt }],
-      [
-        "script",
-        { type: "application/ld+json" },
-        buildJsonLd({
-          relativePath: pageData.relativePath,
-          cleanPath,
-          title,
-          description,
-          url,
-          dateModified,
-        }),
-      ],
-    ];
-    if (!isHome && dateModified) {
-      head.push([
-        "meta",
-        { property: "article:modified_time", content: dateModified },
-      ]);
-    }
-    return head;
-  },
+  transformHead: ({ pageData, title }) => pageHead(pageData, title),
   head: [
     [
       "link",
@@ -275,6 +289,7 @@ const config = defineConfig({
       {
         text: documentationVersionLabel,
         items: [
+          ...documentationVersionLinks(`v${minorVersion} (latest)`),
           { text: "Roadmap", link: "/about/roadmap" },
           { text: "Releases", link: `${projectUrl}/releases` },
         ],
@@ -308,6 +323,10 @@ const config = defineConfig({
           items: [
             { text: "Import a .env file", link: "/guide/import-env" },
             { text: "Run an application", link: "/guide/run-an-application" },
+            {
+              text: "Secret references",
+              link: "/guide/secret-references",
+            },
             { text: "AI agent access", link: "/guide/ai-agent-access" },
             { text: "Single sign-on", link: "/guide/single-sign-on" },
             { text: "Sign in with Google", link: "/guide/sso-google" },
@@ -342,7 +361,7 @@ const config = defineConfig({
           items: [
             { text: "Server setup", link: "/cli/setup" },
             { text: "Server lifecycle", link: "/cli/serve" },
-            { text: "Client connect", link: "/cli/client-connect" },
+            { text: "Connect", link: "/cli/connect" },
           ],
         },
       ],

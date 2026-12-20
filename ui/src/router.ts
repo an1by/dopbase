@@ -1,5 +1,7 @@
 import { createRouter, createWebHistory } from "vue-router";
 import { installRouterGuards } from "./router.guards";
+import { installNavigationProgress } from "./navigation/progress";
+import { installPrefetch } from "./navigation/prefetch";
 import {
   redirectLegacyEnvironment,
   redirectLegacyProject,
@@ -304,4 +306,8 @@ export const router = createRouter({
   ],
 });
 
+// Progress goes before the guards so the bar also covers their first
+// "who is signed in" request on a cold start.
+installNavigationProgress(router);
 installRouterGuards(router);
+installPrefetch(router);

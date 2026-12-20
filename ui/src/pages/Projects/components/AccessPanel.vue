@@ -8,6 +8,7 @@ import {
   DbButton,
   DbConfirmDialog,
   DbEmptyState,
+  DbExpand,
   DbLevelBadge,
   DbMenu,
   DbMenuItem,
@@ -76,7 +77,9 @@ async function confirmRemove(): Promise<void> {
     </div>
 
     <DbAlert v-if="loadError">{{ loadError }}</DbAlert>
-    <DbAlert v-if="actionError">{{ actionError }}</DbAlert>
+    <DbExpand gap="1rem">
+      <DbAlert v-if="actionError">{{ actionError }}</DbAlert>
+    </DbExpand>
 
     <div
       v-if="loading && !access"

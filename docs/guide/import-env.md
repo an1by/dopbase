@@ -57,7 +57,8 @@ dopbase import payment-service/staging .env.staging --dry-run
 Use `--replace` only when the environment should exactly match the file.
 Dopbase shows which keys would be deleted and requires confirmation or `--yes`.
 
-Dotenv input accepts blank lines, comments, quoted values, and empty values. It
+Dotenv input accepts blank lines, comments, quoted values, and empty values. A
+quoted value can run over several lines. It
 does not expand variables or execute substitutions. JSON, YAML, and TOML must
 contain one flat object whose keys and values are strings. Nested objects or
 tables, arrays, numbers, booleans, dates, null values, duplicate keys, and
@@ -90,9 +91,34 @@ dopbase export payment-service/staging --stdout --format yaml
 ```
 
 File output uses the filename rules above. Stdout defaults to dotenv. Pass
-`--format` to choose another format. Docker format is available only for export
-and must be selected explicitly. All export formats sort keys so repeated
-exports have stable output.
+`--format` to choose another format. Docker and shell formats are available
+only for export and must be selected explicitly. All export formats sort keys so
+repeated exports have stable output.
+
+Add `--only` to export just the keys you name, repeated or separated by commas.
+A named key that isn't stored stops the export before anything is written;
+`--allow-missing` warns and exports the rest:
+
+```bash
+dopbase export payment-service/staging --output .env.ci --only API_KEY,DATABASE_URL
+```
+
+To load secrets into the current shell, use shell format. It writes
+`export KEY='value'` lines in single quotes, so `$` and backticks in a value
+stay as they are:
+
+```bash
+secrets=$(dopbase export payment-service/staging --stdout --format shell) &&
+  eval "$secrets"
+```
+
+Capturing the output first stops a script when the export fails. Like
+`dopbase run`, shell format leaves out names such as `PATH` and
+`PROMPT_COMMAND`.
+See [import and export](/cli/commands#import-and-export).
+
+Don't `source` a dotenv export: a shell expands `$` and runs backticks inside
+its double quotes.
 
 Use Docker format to inject secrets into an existing container:
 
@@ -108,8 +134,9 @@ dopbase export payment-service/staging --stdout --format docker |
 
 Docker reads raw `KEY=value` lines. Spaces and extra `=` characters stay in the
 value, and quotes stay literal, so Docker export does not add quotes. It rejects
-line breaks and NUL bytes. Use a mounted secret file for multiline certificates
-or private keys.
+line breaks and NUL bytes. For a multiline certificate or private key, use
+[`dopbase run --mount`](./run-an-application#give-a-command-a-file), which
+hands the command a file.
 
 The example omits `-i` because Docker uses stdin for `--env-file`. A process
 that also needs stdin should use a temporary private env file and remove it
@@ -117,11 +144,21 @@ afterward.
 
 Export refuses to overwrite an existing file without `--force` and uses
 restrictive permissions where supported. Export reveals plaintext values, so
-it is permission-controlled and audited. Every CLI export requires an
-interactive password confirmation. There is no non-interactive bypass.
+it is permission-controlled and audited. With a saved login, every CLI export
+asks you to confirm your password in a terminal, and no flag skips that. A
+runner token exports its own environment without a prompt, and so does a
+[personal token](/reference/identity#personal-tokens) with read on the
+environment.
 
 Prefer [`dopbase run`](./run-an-application) when an application only needs
 secrets in its process environment.
+
+An import sets plain values. A [file secret](./projects-environments-secrets#files)
+whose key is imported with a different value becomes a plain secret, and the
+same value leaves it alone. `--replace` deletes a file secret the file does
+not mention, the same as any other key: the warning lists it as
+`KEY (file)` before you confirm. An export writes a file secret as its stored
+text, which is base64 for a binary file, and does not include the filename.
 
 The Admin UI supports dotenv files. It parses the file locally, shows a key
 review and a dry-run summary before applying, and downloads dotenv exports.

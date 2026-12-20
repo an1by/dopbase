@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 import DbModal from "./DbModal.vue";
 import DbButton from "./DbButton.vue";
 import DbInput from "./DbInput.vue";
+import DbExpand from "./DbExpand.vue";
 
 /**
  * DbConfirmDialog — confirmation dialog for ordinary and destructive
@@ -81,9 +82,11 @@ const confirmPrompt = computed(() =>
         :placeholder="confirmWord"
         mono />
 
-      <p v-if="error" class="text-xs text-crit">
-        {{ error }}
-      </p>
+      <DbExpand gap="0.75rem">
+        <p v-if="error" class="text-xs text-crit">
+          {{ error }}
+        </p>
+      </DbExpand>
     </div>
 
     <template #footer>

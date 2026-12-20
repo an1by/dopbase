@@ -88,6 +88,60 @@ fn run_preserves_child_token_flags_after_the_separator() {
 }
 
 #[test]
+fn run_takes_a_shell_string_with_c_or_command() {
+  for flag in ["-c", "--command"] {
+    let cli = Cli::try_parse_from([
+      "dopbase",
+      "run",
+      "env_482731",
+      flag,
+      "npm run migrate && npm start",
+    ])
+    .unwrap();
+    let Command::Run(RunArgs {
+      environment,
+      shell_command,
+      command,
+      ..
+    }) = cli.command
+    else {
+      panic!("expected run command");
+    };
+    assert_eq!(environment.as_deref(), Some("env_482731"));
+    assert_eq!(
+      shell_command.as_deref(),
+      Some("npm run migrate && npm start")
+    );
+    assert!(command.is_empty());
+  }
+  // Both forms still parse: `run` refuses them before signing in, with a
+  // message that names both.
+  let cli = Cli::try_parse_from(["dopbase", "run", "-c", "true", "--", "true"]).unwrap();
+  let Command::Run(RunArgs {
+    shell_command,
+    command,
+    ..
+  }) = cli.command
+  else {
+    panic!("expected run command");
+  };
+  assert_eq!(shell_command.as_deref(), Some("true"));
+  assert_eq!(command, ["true"]);
+  // `-c` after `--` belongs to the child.
+  let cli = Cli::try_parse_from(["dopbase", "run", "--", "sh", "-c", "exit 7"]).unwrap();
+  let Command::Run(RunArgs {
+    shell_command,
+    command,
+    ..
+  }) = cli.command
+  else {
+    panic!("expected run command");
+  };
+  assert_eq!(shell_command, None);
+  assert_eq!(command, ["sh", "-c", "exit 7"]);
+}
+
+#[test]
 fn run_selection_flags_repeat_and_split_on_commas() {
   let cli = Cli::try_parse_from([
     "dopbase",
@@ -141,6 +195,45 @@ fn run_selection_flags_reject_empty_or_invalid_keys() {
 }
 
 #[test]
+fn export_only_repeats_and_splits_on_commas() {
+  let cli = Cli::try_parse_from([
+    "dopbase",
+    "export",
+    "env_482731",
+    "--stdout",
+    "--only",
+    "API_KEY,DATABASE_URL",
+    "--only",
+    "OPTIONAL_KEY",
+    "--allow-missing",
+  ])
+  .unwrap();
+  let Command::Export(ExportArgs {
+    only,
+    allow_missing,
+    ..
+  }) = cli.command
+  else {
+    panic!("expected export command");
+  };
+  assert_eq!(only, ["API_KEY", "DATABASE_URL", "OPTIONAL_KEY"]);
+  assert!(allow_missing);
+}
+
+#[test]
+fn export_only_rejects_invalid_keys_and_a_lone_allow_missing() {
+  for arguments in [
+    &["--only", "1KEY"][..],
+    &["--only", "API_KEY,,DATABASE_URL"],
+    &["--allow-missing"],
+  ] {
+    let mut argv = vec!["dopbase", "export", "env_482731", "--stdout"];
+    argv.extend_from_slice(arguments);
+    assert!(Cli::try_parse_from(&argv).is_err(), "{arguments:?}");
+  }
+}
+
+#[test]
 fn login_does_not_accept_the_short_token_flag() {
   assert!(Cli::try_parse_from(["dopbase", "login", "-t"]).is_err());
 }
@@ -167,28 +260,33 @@ fn global_output_flag_works_before_or_after_the_command() {
   assert!(after.json);
 }
 
+// The commands that managed the background server still parse, with
+// whatever followed them, so an old script reaches the notice.
 #[test]
-fn server_logs_clean_flag_parses() {
-  let cli = Cli::try_parse_from(["dopbase", "server", "logs", "--clean"]).unwrap();
-  let Command::Server {
-    command: ServerCommand::Logs {
-      lines,
-      clean,
-      watch,
-    },
-  } = cli.command
-  else {
-    panic!("expected server logs");
-  };
-  assert_eq!(lines, 100);
-  assert!(clean);
-  assert!(!watch);
-}
-
-#[test]
-fn server_logs_rejects_follow_flags() {
-  assert!(Cli::try_parse_from(["dopbase", "server", "logs", "--follow"]).is_err());
-  assert!(Cli::try_parse_from(["dopbase", "server", "logs", "-f"]).is_err());
+fn removed_server_commands_still_parse_with_their_old_flags() {
+  for arguments in [
+    vec!["dopbase", "server", "logs", "--clean", "--watch"],
+    vec!["dopbase", "server", "logs", "--lines", "50"],
+    vec!["dopbase", "server", "stop", "--timeout", "30"],
+    vec!["dopbase", "server", "restart", "--timeout", "30"],
+    vec!["dopbase", "server", "up", "--port", "9000", "--docs"],
+    vec!["dopbase", "server", "down", "--timeout", "30"],
+  ] {
+    let cli = Cli::try_parse_from(arguments.clone()).unwrap();
+    assert!(
+      matches!(
+        cli.command,
+        Command::Server {
+          command: ServerCommand::Logs(_)
+            | ServerCommand::Stop(_)
+            | ServerCommand::Restart(_)
+            | ServerCommand::Up(_)
+            | ServerCommand::Down(_)
+        }
+      ),
+      "{arguments:?}"
+    );
+  }
 }
 
 #[test]
@@ -222,8 +320,9 @@ fn docs_flags_last_flag_wins() {
     command: ServerCommand::Start(args),
   } = cli.command
   else {
-    panic!("expected background server start");
+    panic!("expected server start");
   };
+  // `-b` is accepted so the handler can say it was removed.
   assert!(args.background);
   assert_eq!(args.launch.docs(), Some(true));
   let cli = Cli::try_parse_from(["dopbase", "server", "start"]).unwrap();
@@ -258,7 +357,7 @@ fn removed_server_forms_are_rejected() {
     vec!["dopbase", "serve"],
     vec!["dopbase", "stop"],
     vec!["dopbase", "server", "run"],
-    vec!["dopbase", "server", "start", "--background", "--supervised"],
+    vec!["dopbase", "server", "start", "--supervised"],
     vec![
       "dopbase",
       "server",
@@ -439,6 +538,23 @@ fn secret_commands_parse_format_options() {
     })
   ));
 
+  let shell_export = Cli::try_parse_from([
+    "dopbase",
+    "export",
+    "storefront/development",
+    "--stdout",
+    "--format",
+    "shell",
+  ])
+  .unwrap();
+  assert!(matches!(
+    shell_export.command,
+    Command::Export(ExportArgs {
+      format: Some(ExportFormat::Shell),
+      ..
+    })
+  ));
+
   for command in ["init", "import"] {
     let mut args = vec!["dopbase", command, "storefront/development"];
     if command == "init" {
@@ -592,8 +708,7 @@ fn every_visible_argument_has_a_description() {
 fn missing_subcommands_show_contextual_help() {
   let cases: &[(&[&str], &str)] = &[
     (&["dopbase"], "Quickstart:"),
-    (&["dopbase", "server"], "dopbase server logs --watch"),
-    (&["dopbase", "client"], "dopbase client connect local"),
+    (&["dopbase", "server"], "dopbase server start --port 9000"),
     (
       &["dopbase", "project"],
       "dopbase project create payment-service",
@@ -811,8 +926,8 @@ fn secret_history_and_rollback_parse_versions_and_limits() {
     panic!("expected secret history");
   };
   assert_eq!(
-    (environment.as_str(), key.as_str()),
-    ("app/prod", "API_KEY")
+    (environment.as_deref(), key.as_str()),
+    (Some("app/prod"), "API_KEY")
   );
   assert_eq!(limit, 50);
   assert!(before.is_none());
@@ -831,23 +946,26 @@ fn secret_history_and_rollback_parse_versions_and_limits() {
 
   let cli = Cli::try_parse_from(["dopbase", "secret", "rollback", "app/prod", "API_KEY"]).unwrap();
   let Command::Secret {
-    command: SecretCommand::Rollback { version, yes, .. },
+    command: SecretCommand::Rollback { target, yes },
   } = cli.command
   else {
     panic!("expected secret rollback");
   };
-  assert_eq!((version, yes), (None, false));
+  assert_eq!(
+    (target.environment.as_deref(), target.version, yes),
+    (Some("app/prod"), None, false)
+  );
   let cli = Cli::try_parse_from([
     "dopbase", "secret", "rollback", "app/prod", "API_KEY", "3", "--yes",
   ])
   .unwrap();
   let Command::Secret {
-    command: SecretCommand::Rollback { version, yes, .. },
+    command: SecretCommand::Rollback { target, yes },
   } = cli.command
   else {
     panic!("expected secret rollback");
   };
-  assert_eq!((version, yes), (Some(3), true));
+  assert_eq!((target.version, yes), (Some(3), true));
 
   let cli = Cli::try_parse_from([
     "dopbase",
@@ -955,27 +1073,11 @@ fn audit_export_parses_its_filters_and_output() {
 fn incomplete_secret_commands_show_examples_and_environment_help() {
   let cases: &[(&[&str], &[&str])] = &[
     (
-      &["dopbase", "secret", "list"],
-      &[
-        "Usage: dopbase secret list",
-        "payment-service/production",
-        "env_482731",
-        "dopbase env list",
-      ],
-    ),
-    (
       &["dopbase", "secret", "set"],
       &[
         "Usage: dopbase secret set",
         "dopbase secret set payment-service/production API_KEY",
         "uses a masked prompt and displays * for each character",
-      ],
-    ),
-    (
-      &["dopbase", "secret", "set", "payment-service/production"],
-      &[
-        "Usage: dopbase secret set",
-        "dopbase secret set payment-service/production API_KEY",
       ],
     ),
     (
@@ -1051,31 +1153,35 @@ fn resource_parameters_use_consistent_value_names() {
       &["dopbase", "env", "default", "--help"],
       "[ENVIRONMENT_REF]",
     ),
-    (&["dopbase", "env", "show", "--help"], "<ENVIRONMENT_REF>"),
+    (&["dopbase", "env", "show", "--help"], "[ENVIRONMENT_REF]"),
     (
       &["dopbase", "env", "rename", "--help"],
       "<ENVIRONMENT_REF> <NEW_ENVIRONMENT_NAME>",
     ),
     (&["dopbase", "env", "delete", "--help"], "<ENVIRONMENT_REF>"),
-    (&["dopbase", "env", "edit", "--help"], "<ENVIRONMENT_REF>"),
+    (&["dopbase", "env", "edit", "--help"], "[ENVIRONMENT_REF]"),
     (
       &["dopbase", "secret", "list", "--help"],
-      "<ENVIRONMENT_REF>",
+      "[ENVIRONMENT_REF]",
     ),
     (
       &["dopbase", "secret", "set", "--help"],
-      "<ENVIRONMENT_REF> <KEY>",
+      "[ENVIRONMENT_REF] <KEY>",
     ),
     (
       &["dopbase", "secret", "get", "--help"],
-      "<ENVIRONMENT_REF> <KEY>",
+      "[ENVIRONMENT_REF] <KEY>",
     ),
     (
       &["dopbase", "secret", "delete", "--help"],
-      "<ENVIRONMENT_REF> <KEY>",
+      "[ENVIRONMENT_REF] <KEY>",
     ),
-    (&["dopbase", "import", "--help"], "<ENVIRONMENT_REF> <PATH>"),
-    (&["dopbase", "export", "--help"], "<ENVIRONMENT_REF>"),
+    (
+      &["dopbase", "secret", "rollback", "--help"],
+      "[ENVIRONMENT_REF] <KEY> [VERSION]",
+    ),
+    (&["dopbase", "import", "--help"], "[ENVIRONMENT_REF] <PATH>"),
+    (&["dopbase", "export", "--help"], "[ENVIRONMENT_REF]"),
     (
       &["dopbase", "token", "create", "--help"],
       "<ENVIRONMENT_REF>",
@@ -1091,17 +1197,32 @@ fn resource_parameters_use_consistent_value_names() {
 }
 
 #[test]
+fn connect_takes_its_server_without_setting_the_global_one() {
+  let cli = Cli::try_parse_from(["dopbase", "connect", "https://example.dopbase.dev"]).unwrap();
+  assert_eq!(cli.server, None);
+  assert!(
+    matches!(
+      &cli.command,
+      Command::Connect { target, yes: false } if target == "https://example.dopbase.dev"
+    ),
+    "{:?}",
+    cli.command
+  );
+}
+
+#[test]
 fn other_incomplete_commands_show_full_help() {
   let cases: &[&[&str]] = &[
-    &["dopbase", "client", "connect"],
+    &["dopbase", "connect"],
     &["dopbase", "project", "rename", "payment-service"],
-    &["dopbase", "env", "show"],
     &["dopbase", "env", "clone", "payment-service/local"],
     &["dopbase", "import"],
     &["dopbase", "export", "payment-service/production"],
-    &["dopbase", "token", "create", "payment-service/production"],
+    // The name is optional, so only the environment is missing here.
+    &["dopbase", "token", "create"],
     &["dopbase", "run"],
     &["dopbase", "run", "--"],
+    &["dopbase", "run", "env_482731"],
     &["dopbase", "admin", "reset-password"],
     &["dopbase", "admin", "passcode"],
     &["dopbase", "restore"],
@@ -1172,15 +1293,15 @@ fn non_missing_argument_errors_are_preserved() {
 #[test]
 fn binary_prints_contextual_help_and_keeps_the_usage_error_exit_code() {
   let output = ProcessCommand::new(env!("CARGO_BIN_EXE_dopbase"))
-    .args(["secret", "list"])
+    .args(["secret", "get"])
     .output()
     .unwrap();
 
   assert_eq!(output.status.code(), Some(2));
   let help = String::from_utf8(output.stdout).unwrap();
-  assert!(help.contains("Usage: dopbase secret list"), "{help}");
+  assert!(help.contains("Usage: dopbase secret get"), "{help}");
   assert!(
-    help.contains("dopbase secret list payment-service/production"),
+    help.contains("dopbase secret get payment-service/production API_KEY"),
     "{help}"
   );
   assert!(output.stderr.is_empty());
@@ -1216,17 +1337,8 @@ fn parses_each_public_command_and_detects_missing_cases() {
   let cases: &[&[&str]] = &[
     &["dopbase", "server", "setup"],
     &["dopbase", "server", "start"],
-    &["dopbase", "server", "stop"],
-    &["dopbase", "server", "restart"],
     &["dopbase", "server", "status"],
-    &["dopbase", "server", "logs"],
-    &[
-      "dopbase",
-      "client",
-      "connect",
-      "https://dopbase.example.com",
-    ],
-    &["dopbase", "client", "status"],
+    &["dopbase", "connect", "https://example.dopbase.dev"],
     &["dopbase", "login"],
     &["dopbase", "logout"],
     &["dopbase", "status"],
@@ -1364,11 +1476,7 @@ fn parses_each_public_command_and_detects_missing_cases() {
 
 #[test]
 fn no_web_ui_is_a_start_only_flag() {
-  for (extra, expected) in [
-    (vec![], false),
-    (vec!["--no-web-ui"], true),
-    (vec!["--background", "--no-web-ui"], true),
-  ] {
+  for (extra, expected) in [(vec![], false), (vec!["--no-web-ui"], true)] {
     let mut arguments = vec!["dopbase", "server", "start"];
     arguments.extend(extra);
     let cli = Cli::try_parse_from(arguments).unwrap();
@@ -1380,11 +1488,210 @@ fn no_web_ui_is_a_start_only_flag() {
     };
     assert_eq!(args.no_web_ui, expected);
   }
-  for command in ["setup", "restart", "stop", "status", "logs"] {
+  for command in ["setup", "status"] {
     assert!(Cli::try_parse_from(["dopbase", "server", command, "--no-web-ui"]).is_err());
   }
   assert!(Cli::try_parse_from(["dopbase", "server", "setup", "--web", "--no-web-ui"]).is_err());
   let help = contextual_help(&["dopbase", "server", "start", "--help"]);
   assert!(help.contains("--no-web-ui"));
   assert!(help.contains("DOPBASE_WEB_UI"));
+}
+
+#[test]
+fn file_flags_parse_and_refuse_combinations_that_make_no_sense() {
+  let cli = Cli::try_parse_from([
+    "dopbase",
+    "secret",
+    "set",
+    "storefront/production",
+    "TLS_CERT",
+    "--file",
+    "./server.pem",
+  ])
+  .unwrap();
+  let Command::Secret {
+    command: SecretCommand::Set { file, stdin, .. },
+  } = cli.command
+  else {
+    panic!("expected secret set");
+  };
+  assert_eq!(file.as_deref(), Some(std::path::Path::new("./server.pem")));
+  assert!(!stdin);
+
+  let cli = Cli::try_parse_from([
+    "dopbase",
+    "secret",
+    "get",
+    "storefront/production",
+    "TLS_CERT",
+    "--reveal",
+    "--output",
+    "./server.pem",
+    "--force",
+    "--version",
+    "3",
+  ])
+  .unwrap();
+  let Command::Secret {
+    command:
+      SecretCommand::Get {
+        output,
+        force,
+        reveal,
+        version,
+        ..
+      },
+  } = cli.command
+  else {
+    panic!("expected secret get");
+  };
+  assert_eq!(
+    output.as_deref(),
+    Some(std::path::Path::new("./server.pem"))
+  );
+  assert!(force && reveal);
+  assert_eq!(version, Some(3));
+
+  for arguments in [
+    // A value comes from one place.
+    vec!["secret", "set", "a/b", "KEY", "--file", "f", "--stdin"],
+    vec!["secret", "set", "a/b", "KEY", "--generate", "--stdin"],
+    vec![
+      "secret",
+      "set",
+      "a/b",
+      "KEY",
+      "--generate=hex",
+      "--file",
+      "f",
+    ],
+    // Writing a file means revealing the value.
+    vec!["secret", "get", "a/b", "KEY", "--output", "f"],
+    // --force only means something with a file to overwrite.
+    vec!["secret", "get", "a/b", "KEY", "--reveal", "--force"],
+  ] {
+    let error = Cli::try_parse_from(std::iter::once("dopbase").chain(arguments.iter().copied()))
+      .err()
+      .unwrap_or_else(|| panic!("{arguments:?} should be refused"));
+    assert!(
+      matches!(
+        error.kind(),
+        ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+      ),
+      "{arguments:?}: {error}"
+    );
+  }
+
+  // --mount takes a list or repeats, like --only.
+  for arguments in [
+    vec!["run", "a/b", "--mount", "TLS_CERT,TLS_KEY", "--", "true"],
+    vec![
+      "run", "a/b", "--mount", "TLS_CERT", "--mount", "TLS_KEY", "--", "true",
+    ],
+  ] {
+    let cli =
+      Cli::try_parse_from(std::iter::once("dopbase").chain(arguments.iter().copied())).unwrap();
+    let Command::Run(RunArgs { mount, .. }) = cli.command else {
+      panic!("expected run");
+    };
+    assert_eq!(mount, ["TLS_CERT", "TLS_KEY"]);
+  }
+  assert!(Cli::try_parse_from(["dopbase", "run", "a/b", "--mount", "1BAD", "--", "true"]).is_err());
+}
+
+#[test]
+fn rollback_reads_two_values_by_whether_the_second_is_a_version() {
+  let target = |arguments: &[&str]| {
+    let mut all = vec!["dopbase", "secret", "rollback"];
+    all.extend_from_slice(arguments);
+    match Cli::try_parse_from(all).unwrap().command {
+      Command::Secret {
+        command: SecretCommand::Rollback { target, .. },
+      } => (target.environment, target.key, target.version),
+      _ => panic!("expected secret rollback"),
+    }
+  };
+  assert_eq!(target(&["API_KEY"]), (None, "API_KEY".into(), None));
+  assert_eq!(target(&["API_KEY", "3"]), (None, "API_KEY".into(), Some(3)));
+  assert_eq!(
+    target(&["app/prod", "API_KEY"]),
+    (Some("app/prod".into()), "API_KEY".into(), None)
+  );
+  assert_eq!(
+    target(&["app/prod", "API_KEY", "3"]),
+    (Some("app/prod".into()), "API_KEY".into(), Some(3))
+  );
+}
+
+#[test]
+fn secret_set_generate_reads_a_format_and_an_optional_size() {
+  use app::{modules::secrets::model::GenerateSpec, utils::generator::GenerateFormat};
+  let parsed = |extra: &[&str]| -> GenerateSpec {
+    let mut argv = vec!["dopbase", "secret", "set", "a/b", "KEY"];
+    argv.extend_from_slice(extra);
+    let Command::Secret {
+      command: SecretCommand::Set {
+        generate: Some(spec),
+        ..
+      },
+    } = Cli::try_parse_from(argv).unwrap().command
+    else {
+      panic!("expected secret set with --generate");
+    };
+    spec
+  };
+  let spec = parsed(&["--generate"]);
+  assert_eq!((spec.format, spec.bytes), (GenerateFormat::Base62, 32));
+  let spec = parsed(&["--generate=hex"]);
+  assert_eq!((spec.format, spec.bytes), (GenerateFormat::Hex, 32));
+  let spec = parsed(&["--generate=base64:16"]);
+  assert_eq!((spec.format, spec.bytes), (GenerateFormat::Base64, 16));
+  let spec = parsed(&["--generate=BASE64URL:1024"]);
+  assert_eq!((spec.format, spec.bytes), (GenerateFormat::Base64url, 1024));
+}
+
+#[test]
+fn secret_set_generate_refuses_unknown_formats_and_sizes() {
+  for (value, reason) in [
+    ("base32", "is not a format"),
+    ("hex:15", "from 16 to 1024"),
+    ("hex:1025", "from 16 to 1024"),
+    ("hex:abc", "is not a number of bytes"),
+    ("hex:", "is not a number of bytes"),
+  ] {
+    let error = Cli::try_parse_from([
+      "dopbase",
+      "secret",
+      "set",
+      "a/b",
+      "KEY",
+      &format!("--generate={value}"),
+    ])
+    .err()
+    .unwrap_or_else(|| panic!("{value} should be refused"));
+    assert_eq!(error.kind(), ErrorKind::ValueValidation, "{value}: {error}");
+    assert!(error.to_string().contains(reason), "{value}: {error}");
+  }
+}
+
+#[test]
+fn secret_set_generate_before_the_environment_leaves_it_alone() {
+  use app::utils::generator::GenerateFormat;
+  let Command::Secret {
+    command:
+      SecretCommand::Set {
+        environment,
+        key,
+        generate: Some(spec),
+        ..
+      },
+  } = Cli::try_parse_from(["dopbase", "secret", "set", "--generate", "a/b", "KEY"])
+    .unwrap()
+    .command
+  else {
+    panic!("expected secret set with --generate");
+  };
+  assert_eq!(environment.as_deref(), Some("a/b"));
+  assert_eq!(key, "KEY");
+  assert_eq!((spec.format, spec.bytes), (GenerateFormat::Base62, 32));
 }

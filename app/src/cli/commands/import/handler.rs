@@ -8,6 +8,18 @@ use reqwest::Method;
 use secret_format::SecretFormat;
 use serde_json::{Value, json};
 
+/// The keys an import answer lists under `field`.
+fn keys<'a>(
+  data: &'a Value,
+  field: &str,
+) -> Vec<&'a str> {
+  data
+    .get(field)
+    .and_then(Value::as_array)
+    .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+    .unwrap_or_default()
+}
+
 pub(crate) async fn execute(
   server: &local_config::ResolvedServer,
   args: ImportArgs,
@@ -22,6 +34,7 @@ pub(crate) async fn execute(
     yes,
   } = args;
   let format = SecretFormat::for_input(&path, format)?;
+  let environment = server.environment(environment)?.reference;
   let api = client::human_client(server).await?;
   let env = environment::resolve_environment(&api, &environment).await?;
   let id = environment::env_id(&env)?;
@@ -41,17 +54,20 @@ pub(crate) async fn execute(
       .get("revision")
       .and_then(Value::as_str)
       .map(str::to_owned);
-    let deleted = preview
-      .get("deletedKeys")
-      .and_then(Value::as_array)
-      .cloned()
-      .unwrap_or_default();
+    let deleted = keys(&preview, "deletedKeys");
     if !deleted.is_empty() {
+      // A file secret is marked, so losing a keystore doesn't hide in a list
+      // of names.
+      let files = keys(&preview, "fileKeys");
       output::print_warning(&format!(
         "Replace will delete: {}",
         deleted
           .iter()
-          .filter_map(Value::as_str)
+          .map(|key| if files.contains(key) {
+            format!("{key} (file)")
+          } else {
+            (*key).to_owned()
+          })
           .collect::<Vec<_>>()
           .join(", ")
       ));
@@ -87,6 +103,18 @@ pub(crate) async fn execute(
       ("Unchanged:", count("unchangedKeys")),
       ("Deleted:", count("deletedKeys")),
     ]);
+    let files = keys(&data, "fileKeys");
+    if !files.is_empty() {
+      output::print_warning(&format!(
+        "{} file secret(s): {}. An updated one is a plain value now.",
+        if dry_run {
+          "This import would change or delete"
+        } else {
+          "This import changed or deleted"
+        },
+        files.join(", ")
+      ));
+    }
   }
   Ok(0)
 }

@@ -13,7 +13,8 @@ use axum::{
 /// List runner tokens
 ///
 /// Return the runner tokens of the environment, including revocation
-/// state. Plaintext tokens are never included.
+/// state. Tokens revoked or expired more than 30 days ago are left out.
+/// Plaintext tokens are never included.
 #[utoipa::path(
   get,
   path = crate::constants::api::tokens::COLLECTION,

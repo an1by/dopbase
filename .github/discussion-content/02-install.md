@@ -102,7 +102,7 @@ In a second terminal, give the client its own data directory. Clear process over
 ```bash
 unset DOPBASE_URL DOPBASE_TOKEN DOPBASE_ENV
 export DOPBASE_DATA_DIR="$HOME/.dopbase-discussion-client"
-dopbase client connect http://localhost:18840
+dopbase connect http://localhost:18840
 ```
 
 The `unset` and `export` commands print nothing on success. Type `y` at the confirmation. Captured output, with repeated terminal redraws removed:
@@ -125,12 +125,12 @@ Default environment cleared:  no
 Run `dopbase login` to authenticate with the new server.
 ```
 
-HTTP is used for this loopback-only demo. Use HTTPS for a remote deployment. The configured endpoint changes only after validation and confirmation.
+HTTP is used for this loopback-only demo. Use HTTPS for a remote deployment. The configured endpoint changes only after validation and confirmation. Releases after 0.2.1 leave out the `Background server stopped` line.
 
 Inspect the connection before signing in:
 
 ```bash
-dopbase client status
+dopbase status
 ```
 
 ```text
@@ -166,7 +166,7 @@ Logged in to http://localhost:18840.
 Use the email and password you created, then check the result:
 
 ```bash
-dopbase client status
+dopbase status
 ```
 
 ```text

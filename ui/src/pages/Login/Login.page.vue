@@ -3,7 +3,13 @@ import { computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { useLoginController } from "./Login.controller";
 import { AuthLayout } from "~/layouts";
-import { DbAlert, DbButton, DbInput, DbSkeleton } from "~/components/ui";
+import {
+  DbAlert,
+  DbButton,
+  DbExpand,
+  DbInput,
+  DbSkeleton,
+} from "~/components/ui";
 import { ShieldIcon } from "~/assets/icons";
 
 const {
@@ -20,7 +26,6 @@ const {
   ssoError,
   loadMethods,
   host,
-  hosting,
   version,
   capsLock,
   trackCapsLock,
@@ -49,7 +54,7 @@ const ssoOnly = computed(
 </script>
 
 <template>
-  <AuthLayout>
+  <AuthLayout :version="version">
     <h1 class="text-[28px] font-semibold leading-tight text-ink-strong">
       Sign in
     </h1>
@@ -60,11 +65,21 @@ const ssoOnly = computed(
     <DbAlert v-if="notice" tone="info" class="mt-6">{{ notice }}</DbAlert>
     <DbAlert v-if="ssoError" class="mt-6">{{ ssoError }}</DbAlert>
 
-    <!-- Wait for the sign-in options so a hidden form never flashes. -->
-    <DbSkeleton
+    <!-- Wait for the sign-in options so a hidden form never flashes. The
+         placeholder has the password form's shape, so the page doesn't
+         jump when the form arrives. -->
+    <div
       v-if="!methodsLoaded"
-      class="mt-8 h-11 rounded-control"
-      data-testid="login-loading" />
+      class="mt-8 flex flex-col gap-3"
+      aria-hidden="true"
+      data-testid="login-loading">
+      <DbSkeleton class="h-[68px] rounded-control" />
+      <DbSkeleton class="h-[68px] rounded-control" />
+      <div class="flex h-[21px] items-center justify-end">
+        <DbSkeleton class="h-3 w-28" />
+      </div>
+      <DbSkeleton class="h-10 rounded-control" />
+    </div>
 
     <!-- Passwords are turned off: the provider is the way in. -->
     <div
@@ -136,12 +151,14 @@ const ssoOnly = computed(
             @keydown="trackCapsLock"
             @keyup="trackCapsLock"
             @focusout="capsLock = false" />
-          <p
-            v-if="capsLock"
-            class="text-[13px] text-warn"
-            data-testid="caps-lock">
-            Caps Lock is on
-          </p>
+          <DbExpand gap="0.25rem">
+            <p
+              v-if="capsLock"
+              class="text-[13px] text-warn"
+              data-testid="caps-lock">
+              Caps Lock is on
+            </p>
+          </DbExpand>
         </div>
 
         <div class="flex justify-end">
@@ -172,7 +189,6 @@ const ssoOnly = computed(
         class="underline underline-offset-4 hover:text-ink">
         Trouble signing in?
       </RouterLink>
-      <span v-if="version">{{ hosting }}, Dopbase {{ version }}</span>
     </template>
   </AuthLayout>
 </template>

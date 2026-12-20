@@ -23,26 +23,49 @@ describe("useSingleKeyShortcut", () => {
     expect(handler).toHaveBeenCalledTimes(2);
   });
 
-  it("ignores modifiers, other keys and typing in a field", () => {
+  function onPage(tag: string, attributes: Record<string, string> = {}) {
+    const element = document.createElement(tag);
+    for (const [name, value] of Object.entries(attributes)) {
+      element.setAttribute(name, value);
+    }
+    document.body.append(element);
+    return element;
+  }
+
+  it.each([
+    ["Cmd is held", () => press("e", { metaKey: true })],
+    ["Ctrl is held", () => press("e", { ctrlKey: true })],
+    ["Alt is held", () => press("e", { altKey: true })],
+    ["the key repeats", () => press("e", { repeat: true })],
+    ["another key is pressed", () => press("r")],
+    ["typing in a field", () => press("e", {}, onPage("input"))],
+    [
+      "typing in an editable area",
+      () => press("e", {}, onPage("div", { contenteditable: "true" })),
+    ],
+    [
+      "the page already handled the key",
+      () => {
+        const target = onPage("div");
+        target.addEventListener("keydown", (event) => event.preventDefault());
+        press("e", { cancelable: true }, target);
+      },
+    ],
+  ])("ignores the key when %s", (_, act) => {
     const handler = vi.fn();
     mountController(() => useSingleKeyShortcut("e", handler));
-    const input = document.createElement("input");
-    document.body.append(input);
 
-    press("e", { metaKey: true });
-    press("e", { ctrlKey: true });
-    press("r");
-    press("e", {}, input);
+    act();
 
     expect(handler).not.toHaveBeenCalled();
   });
 
-  it("pauses while a dialog or menu is open", () => {
+  it.each(["dialog", "menu"])("pauses while a %s is open", (role) => {
     const handler = vi.fn();
     mountController(() => useSingleKeyShortcut("e", handler));
-    const dialog = document.createElement("div");
-    dialog.setAttribute("role", "dialog");
-    document.body.append(dialog);
+    const overlay = document.createElement("div");
+    overlay.setAttribute("role", role);
+    document.body.append(overlay);
 
     press("e");
 

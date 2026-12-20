@@ -43,7 +43,7 @@ const CREATE_COMMAND = "dopbase project create payments";
 
 <template>
   <DashboardLayout>
-    <div class="page-width py-6 lg:py-7">
+    <div class="page-width py-6 lg:py-8">
       <header class="mb-5 flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 class="text-lg font-semibold text-ink-strong">Projects</h1>
@@ -111,7 +111,7 @@ const CREATE_COMMAND = "dopbase project create payments";
           "
           :description="
             canCreateProjects
-              ? 'Add a project, then its environments (dev, staging, prod) and secrets. You can import an existing .env file.'
+              ? 'Add a project, then its environments (local, stag, prod) and secrets. You can import an existing .env file.'
               : 'Ask a project manager to give you access to a project.'
           ">
           <template #icon>

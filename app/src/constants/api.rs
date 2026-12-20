@@ -15,8 +15,26 @@ fn render(
   parameters
     .iter()
     .fold(template.to_owned(), |path, (name, value)| {
-      path.replace(&format!("{{{name}}}"), value)
+      path.replace(&format!("{{{name}}}"), &segment(value))
     })
+}
+
+/// `value` as one path segment. Every byte outside the unreserved set
+/// (letters, digits, `-`, `.`, `_`, `~`) becomes `%XX`, so a `/`, `#` or `?`
+/// in a name can't change which route a request reaches.
+fn segment(value: &str) -> String {
+  const HEX: &[u8; 16] = b"0123456789ABCDEF";
+  let mut encoded = String::with_capacity(value.len());
+  for byte in value.bytes() {
+    if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+      encoded.push(char::from(byte));
+    } else {
+      encoded.push('%');
+      encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+      encoded.push(char::from(HEX[usize::from(byte & 0x0F)]));
+    }
+  }
+  encoded
 }
 
 fn with_query(
@@ -196,12 +214,27 @@ pub mod secrets {
     super::render(IMPORT, &[("environment_id", environment_id)])
   }
 
-  pub fn layout(environment_id: &str) -> String {
-    super::render(LAYOUT, &[("environment_id", environment_id)])
-  }
-
   pub fn export(environment_id: &str) -> String {
     super::render(EXPORT, &[("environment_id", environment_id)])
+  }
+
+  /// The export without file secrets, for editing the rest as `.env` text.
+  pub fn export_without_files(environment_id: &str) -> String {
+    super::with_query(&export(environment_id), "files", "exclude")
+  }
+
+  /// The export the `export` command asks for: `${KEY}` references filled
+  /// in, as an app gets them, unless `raw`, and only `keys` unless empty.
+  pub fn export_for(
+    environment_id: &str,
+    raw: bool,
+    keys: &[String],
+  ) -> String {
+    let references = if raw { "" } else { "resolve" };
+    super::with_params(
+      &export(environment_id),
+      &[("references", references), ("keys", &keys.join(","))],
+    )
   }
 
   pub fn runtime(environment_id: &str) -> String {
@@ -334,7 +367,8 @@ pub mod sso {
   pub const HANDOFF_PAGE: &str = "/login/sso";
   pub const SETTINGS_PAGE: &str = "/sso";
   pub const ACCOUNT_PAGE: &str = "/account";
-  /// Popup page that closes itself after a reauthentication.
+  /// Where the confirmation tab lands after a reauthentication. It tells
+  /// the original tab over a BroadcastChannel and closes itself if it can.
   pub const CONFIRMED_PAGE: &str = "/sso/confirmed";
 }
 
@@ -348,18 +382,6 @@ pub mod users {
   pub const ACCESS: &str = api_path!("/users/{id}/access");
   pub const TOKENS: &str = api_path!("/users/{id}/tokens");
   pub const TOKEN_REVOKE: &str = api_path!("/users/{id}/tokens/{token_id}/revoke");
-
-  pub fn item(id: &str) -> String {
-    super::render(ITEM, &[("id", id)])
-  }
-
-  pub fn disable(id: &str) -> String {
-    super::render(DISABLE, &[("id", id)])
-  }
-
-  pub fn enable(id: &str) -> String {
-    super::render(ENABLE, &[("id", id)])
-  }
 
   pub fn access(id: &str) -> String {
     super::render(ACCESS, &[("id", id)])
@@ -386,31 +408,8 @@ pub mod agents {
   pub const TOKENS: &str = api_path!("/agents/{id}/tokens");
   pub const TOKEN_REVOKE: &str = api_path!("/agents/{id}/tokens/{token_id}/revoke");
 
-  pub fn item(id: &str) -> String {
-    super::render(ITEM, &[("id", id)])
-  }
-
-  pub fn disable(id: &str) -> String {
-    super::render(DISABLE, &[("id", id)])
-  }
-
-  pub fn enable(id: &str) -> String {
-    super::render(ENABLE, &[("id", id)])
-  }
-
   pub fn access(id: &str) -> String {
     super::render(ACCESS, &[("id", id)])
-  }
-
-  pub fn tokens(id: &str) -> String {
-    super::render(TOKENS, &[("id", id)])
-  }
-
-  pub fn token_revoke(
-    id: &str,
-    token_id: &str,
-  ) -> String {
-    super::render(TOKEN_REVOKE, &[("id", id), ("token_id", token_id)])
   }
 }
 
