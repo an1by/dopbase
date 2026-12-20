@@ -64,6 +64,8 @@ RUN apt-get update \
 COPY --from=builder /workspace/dopbase /usr/local/bin/dopbase
 RUN chmod 755 /usr/local/bin/dopbase
 
+ENV DOPBASE_SECRET_EDITOR=true
+
 WORKDIR /data
 
 ENTRYPOINT ["/usr/local/bin/dopbase"]

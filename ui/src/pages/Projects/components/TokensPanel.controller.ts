@@ -25,7 +25,7 @@ export interface TokenRow {
 
 /** How a token's expiry reads in the table. */
 export function describeExpiry(
-  token: RunnerToken,
+  token: Pick<RunnerToken, "revokedAt" | "expiresAt">,
   now: number,
 ): Pick<TokenRow, "expires" | "expiresTone" | "active"> {
   if (token.revokedAt)
