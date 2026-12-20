@@ -42,6 +42,12 @@ pub(super) async fn upgrade_workspaces(
   if table_exists(&mut *tx, "workspaces").await? {
     let rows = count(&mut *tx, "SELECT COUNT(*) FROM old.workspaces").await?;
     if rows > 0 {
+      // Remove any migration-seeded default workspace so the backup's own
+      // workspaces (including custom default metadata) insert cleanly.
+      sqlx::query("DELETE FROM workspaces")
+        .execute(&mut **tx)
+        .await
+        .context("clearing seeded workspaces")?;
       sqlx::query(&format!(
         "INSERT INTO workspaces (id, name, root_path, created_at, updated_at) \
          SELECT id, name, root_path, {}, {} FROM old.workspaces",

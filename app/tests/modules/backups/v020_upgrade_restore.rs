@@ -999,3 +999,129 @@ async fn restoring_a_0_1_x_file_from_the_backup_folder_records_the_upgrade() {
   assert_report(&recorded["upgrade"]);
   state.db.close().await;
 }
+
+#[tokio::test]
+async fn restores_a_0_1_10_fork_backup_with_workspaces_and_duplicate_project_names() {
+  let directory = TempDir::new().unwrap();
+  let path = directory.path().join("dopbase.db");
+  let db = DbClient::connect(&format!("sqlite://{}", path.display()))
+    .await
+    .unwrap();
+  LEGACY_MIGRATOR.run(db.pool()).await.unwrap();
+  let old =
+    CryptoService::from_key(app::services::crypto::MasterKey::from_slice(&old_key()).unwrap());
+  let now = "2026-10-01T09:30:00.123456789+00:00";
+  let hash = password_hash();
+  let (verification, verification_nonce) = old
+    .encrypt_master(b"dopbase-master-key-v1", b"instance-verification")
+    .unwrap();
+  sqlx::query("INSERT INTO instance_metadata(id,verification_ciphertext,verification_nonce,created_at) VALUES(1,?,?,?)")
+    .bind(verification)
+    .bind(verification_nonce)
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+  sqlx::query("INSERT INTO admins(id,email,password_hash,role,created_at,updated_at,is_root,role_id,status) VALUES('usr_old_root','root@dopbase.com',?,'root',?,?,1,NULL,'active')")
+    .bind(&hash)
+    .bind(now)
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+  // Simulate fork 0.1.10 workspace migrations (tables + _sqlx_migrations rows).
+  for sql in [
+    "CREATE TABLE workspaces (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL UNIQUE, root_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    "CREATE TABLE project_locations (project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE CASCADE, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT, relative_path TEXT NOT NULL, UNIQUE(workspace_id, relative_path))",
+    "CREATE TABLE workspace_tokens (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, name TEXT NOT NULL, token_hash BLOB NOT NULL UNIQUE, created_at TEXT NOT NULL, expires_at TEXT, last_used_at TEXT, revoked_at TEXT, UNIQUE(workspace_id, name))",
+    "PRAGMA foreign_keys = OFF; CREATE TABLE projects__npw (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); DROP TABLE projects; ALTER TABLE projects__npw RENAME TO projects; PRAGMA foreign_keys = ON;",
+    "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261024132209, 'workspaces', 1, x'01', 1)",
+    "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261024132210, 'default_workspace', 1, x'02', 1)",
+    "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261024132211, 'project_names_per_workspace', 1, x'03', 1)",
+    "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (20261024132212, 'workspace_tokens', 1, x'04', 1)",
+    "INSERT INTO workspaces (id, name, root_path, created_at, updated_at) VALUES ('wsp_default', 'default', '/custom-default', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
+    "INSERT INTO workspaces (id, name, root_path, created_at, updated_at) VALUES ('wsp_blipsu', 'blipsu', '/srv/blipsu', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
+    "INSERT INTO workspaces (id, name, root_path, created_at, updated_at) VALUES ('wsp_piarum', 'piarum', '/srv/piarum', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
+    "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('prj_ba', 'admin', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
+    "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('prj_pa', 'admin', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
+    "INSERT INTO project_locations (project_id, workspace_id, relative_path) VALUES ('prj_ba', 'wsp_blipsu', 'admin')",
+    "INSERT INTO project_locations (project_id, workspace_id, relative_path) VALUES ('prj_pa', 'wsp_piarum', 'admin')",
+    "INSERT INTO environments (id, project_id, name, created_at, updated_at, protected) VALUES ('env_ba', 'prj_ba', 'production', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z', 0)",
+    "INSERT INTO environments (id, project_id, name, created_at, updated_at, protected) VALUES ('env_pa', 'prj_pa', 'production', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z', 0)",
+  ] {
+    sqlx::query(sql).execute(db.pool()).await.unwrap();
+  }
+  sqlx::query("INSERT INTO workspace_tokens (id, workspace_id, name, token_hash, created_at) VALUES ('wtk_1', 'wsp_blipsu', 'ci', ?, ?)")
+    .bind(app::services::token::hash("dbw_fork_token"))
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+  for (env_id, val) in [("env_ba", "val-blipsu"), ("env_pa", "val-piarum")] {
+    let enc = old.encrypt(val.as_bytes(), env_id, "WHO", 1).unwrap();
+    sqlx::query("INSERT INTO secrets(environment_id,key,version,ciphertext,value_nonce,wrapped_key,key_nonce,created_at,updated_at) VALUES(?,'WHO',1,?,?,?,?,?,?)")
+      .bind(env_id)
+      .bind(&enc.ciphertext)
+      .bind(&enc.value_nonce)
+      .bind(&enc.wrapped_key)
+      .bind(&enc.key_nonce)
+      .bind(now)
+      .bind(now)
+      .execute(db.pool())
+      .await
+      .unwrap();
+    sqlx::query("INSERT INTO secret_versions(environment_id,key,version,ciphertext,value_nonce,wrapped_key,key_nonce,change_type,actor_type,created_at) VALUES(?,'WHO',1,?,?,?,?,'created','admin',?)")
+      .bind(env_id)
+      .bind(&enc.ciphertext)
+      .bind(&enc.value_nonce)
+      .bind(&enc.wrapped_key)
+      .bind(&enc.key_nonce)
+      .bind(now)
+      .execute(db.pool())
+      .await
+      .unwrap();
+  }
+  db.checkpoint().await.unwrap();
+  db.close().await;
+  let backup = seal_legacy(&path, &old_key());
+
+  let (dir, state, router, token) = admin_setup().await;
+  let backups = dir.path().join("backups");
+  std::fs::create_dir_all(&backups).unwrap();
+  std::fs::write(backups.join("fork.dop"), backup).unwrap();
+  let key: String = old_key().iter().map(|byte| format!("{byte:02x}")).collect();
+
+  let (status, body, _) = call(
+    &router,
+    "POST",
+    "/api/v1/backups/fork.dop/restore",
+    Some(&token),
+    Some(json!({ "master_key": key })),
+  )
+  .await;
+  assert_eq!(status, 200, "{body}");
+
+  let workspaces: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspaces")
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+  assert_eq!(workspaces, 3);
+  let custom_root: String =
+    sqlx::query_scalar("SELECT root_path FROM workspaces WHERE id = 'wsp_default'")
+      .fetch_one(state.db.pool())
+      .await
+      .unwrap();
+  assert_eq!(custom_root, "/custom-default");
+  let locations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_locations")
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+  assert_eq!(locations, 2);
+  let wtokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspace_tokens")
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+  assert_eq!(wtokens, 1);
+  state.db.close().await;
+}

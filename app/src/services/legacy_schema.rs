@@ -13,8 +13,33 @@ const LEGACY_MIGRATION_HEAD: i64 = 18;
 
 /// Brings a 0.1.x database to the last 0.1.x schema.
 pub async fn migrate_legacy(pool: &SqlitePool) -> Result<()> {
+  strip_fork_workspace_migrations(pool).await?;
   adopt_legacy_versions(pool).await?;
   LEGACY_MIGRATOR.run(pool).await?;
+  Ok(())
+}
+
+/// Remove fork-only workspace migration records from a temporary copy of a
+/// 0.1.x backup before running upstream's `LEGACY_MIGRATOR`. The workspace
+/// tables themselves stay intact and are carried across by `workspace_upgrade`.
+async fn strip_fork_workspace_migrations(pool: &SqlitePool) -> Result<()> {
+  let has_migrations: bool = sqlx::query_scalar(
+    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+  )
+  .fetch_one(pool)
+  .await?;
+  if !has_migrations {
+    return Ok(());
+  }
+  sqlx::query(
+    "DELETE FROM _sqlx_migrations
+     WHERE version IN (20261024132209, 20261024132210, 20261024132211, 20261024132212)
+        OR (version BETWEEN 14 AND 17 AND description IN (
+          'workspaces', 'default_workspace', 'project_names_per_workspace', 'workspace_tokens'
+        ))",
+  )
+  .execute(pool)
+  .await?;
   Ok(())
 }
 
