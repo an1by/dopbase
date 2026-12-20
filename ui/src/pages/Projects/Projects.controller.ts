@@ -66,9 +66,18 @@ export function useProjectsController() {
   const projectData = shownData<Project[]>(projectList);
   const environmentData = shownData<Environment[]>(environmentList);
   /** Null until both lists have loaded, so the tree never shows half. */
-  const projects = computed(() =>
-    projectData.value && environmentData.value ? projectData.value : null,
-  );
+  const projects = computed(() => {
+    if (!projectData.value || !environmentData.value) return null;
+    return [...projectData.value].sort((a, b) => {
+      const wsA = a.workspaceName ?? "";
+      const wsB = b.workspaceName ?? "";
+      return (
+        wsA.localeCompare(wsB) ||
+        a.name.localeCompare(b.name) ||
+        a.id.localeCompare(b.id)
+      );
+    });
+  });
   const environments = computed(() => environmentData.value ?? []);
   const projectsFailure = loadFailure(projectList, "Could not load projects.");
   const environmentsFailure = loadFailure(
@@ -140,7 +149,9 @@ export function useProjectsController() {
       const own = environments.value
         .filter((environment) => environment.projectId === project.id)
         .sort((a, b) => a.name.localeCompare(b.name));
-      const nameMatches = project.name.toLowerCase().includes(query);
+      const nameMatches =
+        project.name.toLowerCase().includes(query) ||
+        (project.workspaceName?.toLowerCase().includes(query) ?? false);
       const envMatches = own.filter((environment) =>
         environment.name.toLowerCase().includes(query),
       );

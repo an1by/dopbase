@@ -597,4 +597,38 @@ describe("useProjectsController edges", () => {
 
     expect(c.deleteError.value).toBe("The environment could not be deleted.");
   });
+
+  it("sorts projects by workspace name before project name and filters by workspace", async () => {
+    const blipsuOps = project("prj_b_ops", "ops", { workspaceName: "blipsu" });
+    const piarumOps = project("prj_p_ops", "ops", { workspaceName: "piarum" });
+    const blipsuSite = project("prj_b_site", "site", {
+      workspaceName: "blipsu",
+    });
+    const piarumAdmin = project("prj_p_admin", "admin", {
+      workspaceName: "piarum",
+    });
+    vi.mocked(projectsApi.listProjects).mockResolvedValue([
+      piarumAdmin,
+      blipsuOps,
+      piarumOps,
+      blipsuSite,
+    ]);
+    vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([]);
+
+    const c = await loaded();
+
+    expect(
+      c.rows.value.map(
+        (row) => `${row.project.workspaceName}/${row.project.name}`,
+      ),
+    ).toEqual(["blipsu/ops", "blipsu/site", "piarum/admin", "piarum/ops"]);
+    expect(c.rows.value[0]?.expanded).toBe(true);
+
+    c.filter.value = "piarum";
+    expect(
+      c.rows.value.map(
+        (row) => `${row.project.workspaceName}/${row.project.name}`,
+      ),
+    ).toEqual(["piarum/admin", "piarum/ops"]);
+  });
 });

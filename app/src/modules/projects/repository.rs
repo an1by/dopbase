@@ -6,9 +6,11 @@ use sqlx::SqlitePool;
 const SELECT: &str = "SELECT p.id, p.name, l.workspace_id, w.name AS workspace_name, l.relative_path, p.created_at, p.updated_at FROM projects p LEFT JOIN project_locations l ON l.project_id = p.id LEFT JOIN workspaces w ON w.id = l.workspace_id";
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<ProjectResponse>, sqlx::Error> {
-  sqlx::query_as(&format!("{SELECT} ORDER BY p.name, w.name, p.id"))
-    .fetch_all(pool)
-    .await
+  sqlx::query_as(&format!(
+    "{SELECT} ORDER BY COALESCE(w.name, ''), p.name, p.id"
+  ))
+  .fetch_all(pool)
+  .await
 }
 
 pub async fn find_id<'e>(
