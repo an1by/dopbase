@@ -12,6 +12,15 @@ describe("project routes", () => {
     ["/projects/billing/prod/secrets", "environment"],
     ["/projects/billing/prod/tokens", "environment-tokens"],
     ["/projects/billing/prod/import", "environment-import"],
+    ["/workspaces/blipsu/projects/admin", "ws-project"],
+    ["/projects/blipsu/admin/access", "ws-project-access"],
+    ["/projects/blipsu/admin/access/new", "ws-project-access-give"],
+    ["/projects/blipsu/admin/settings", "ws-project-settings"],
+    ["/projects/blipsu/admin/production/secrets", "ws-environment"],
+    ["/projects/blipsu/admin/production/tokens", "ws-environment-tokens"],
+    ["/projects/blipsu/admin/production/compare", "ws-environment-compare"],
+    ["/projects/blipsu/admin/production/activity", "ws-environment-activity"],
+    ["/projects/blipsu/admin/production/import", "ws-environment-import"],
     ["/projects/p/billing", "legacy-project"],
     // Project `p`'s own pages pass through the same guard.
     ["/projects/p/access", "legacy-project"],
@@ -82,6 +91,17 @@ describe("renamed routes", () => {
       {
         name: "environment",
         params: { projectRef: "billing", environmentName: "prod" },
+      },
+    ],
+    [
+      "/projects/blipsu/admin/production",
+      {
+        name: "ws-environment",
+        params: {
+          workspaceSlug: "blipsu",
+          projectRef: "admin",
+          environmentName: "production",
+        },
       },
     ],
   ])("sends %s to its new address", (path, expected) => {

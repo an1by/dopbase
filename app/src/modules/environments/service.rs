@@ -164,16 +164,18 @@ pub(crate) async fn show(
     .await?
     .ok_or_else(not_found)
 }
-/// The id a reference names, without any access check.
+/// The id a reference names, without any access check. Returns `None` if no
+/// environment matches or if the reference is ambiguous across workspaces.
 pub(crate) async fn resolve_id(
   state: &AppState,
   reference: &str,
 ) -> Result<Option<String>, HttpError> {
-  Ok(
-    repository::resolve(state.db.pool(), reference)
-      .await?
-      .map(|environment| environment.id),
-  )
+  let mut matches = repository::resolve_all(state.db.pool(), reference).await?;
+  if matches.len() == 1 {
+    Ok(Some(matches.pop().expect("len checked").id))
+  } else {
+    Ok(None)
+  }
 }
 /// The refusal for a runner that names another environment. It repeats the
 /// reference only when it has no control characters, since the message
@@ -191,27 +193,54 @@ pub async fn resolve(
   identity: &AuthIdentity,
   reference: &str,
 ) -> Result<EnvironmentResponse, HttpError> {
-  let environment = repository::resolve(state.db.pool(), reference).await?;
+  let candidates = repository::resolve_all(state.db.pool(), reference).await?;
   // A runner gets one answer for a missing reference and another
   // environment's, so the refusal can't be used to find which ones exist.
   if matches!(identity, AuthIdentity::Runner { .. }) {
-    let allowed = match environment.as_ref() {
-      Some(found) => crate::modules::tokens::access::runner_may_access_environment(
+    let mut allowed = Vec::new();
+    for found in candidates {
+      if crate::modules::tokens::access::runner_may_access_environment(
         state.db.pool(),
         identity,
         &found.id,
       )
       .await
-      .is_ok(),
-      None => false,
+      .is_ok()
+      {
+        allowed.push(found);
+      }
+    }
+    let environment = match allowed.len() {
+      0 => return Err(scope_refused(reference)),
+      1 => allowed.pop().expect("len checked"),
+      _ => {
+        return Err(HttpError::conflict(
+          "ENVIRONMENT_REFERENCE_AMBIGUOUS",
+          "Multiple environments match this reference. Use WORKSPACE/PROJECT/ENVIRONMENT, for example workspace1/api/staging.",
+        ));
+      }
     };
-    if !allowed {
-      return Err(scope_refused(reference));
+    let reach = reach_for(state, identity, &environment).await?;
+    let environment = check(environment, &reach, Level::Metadata)?;
+    return counted(state, environment).await;
+  }
+  let mut visible = Vec::new();
+  for candidate in candidates {
+    let reach = reach_for(state, identity, &candidate).await?;
+    if let Ok(env) = check(candidate, &reach, Level::Metadata) {
+      visible.push(env);
     }
   }
-  let environment = environment.ok_or_else(not_found)?;
-  let reach = reach_for(state, identity, &environment).await?;
-  let environment = check(environment, &reach, Level::Metadata)?;
+  let environment = match visible.len() {
+    0 => return Err(not_found()),
+    1 => visible.pop().expect("len checked"),
+    _ => {
+      return Err(HttpError::conflict(
+        "ENVIRONMENT_REFERENCE_AMBIGUOUS",
+        "Multiple environments match this reference. Use WORKSPACE/PROJECT/ENVIRONMENT, for example workspace1/api/staging.",
+      ));
+    }
+  };
   counted(state, environment).await
 }
 pub async fn create(

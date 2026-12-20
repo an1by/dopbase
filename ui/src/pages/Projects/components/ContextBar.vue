@@ -36,6 +36,7 @@ import SwitcherSheet, { type SwitcherItem } from "./SwitcherSheet.vue";
  * choices.
  */
 const props = defineProps<{
+  workspaceName?: string | null;
   projectName: string;
   projectId: string | null;
   projects: Project[] | null;
@@ -143,7 +144,7 @@ defineExpose({ openEnvironmentMenu });
               <!-- Long names truncate; the menu and the title show them whole. -->
               <span
                 class="truncate text-[15px] font-semibold leading-5 text-ink-strong sm:max-w-64">
-                {{ projectName }}
+                {{ workspaceName ? `${workspaceName} / ${projectName}` : projectName }}
               </span>
               <ChevronDownIcon class="h-4 w-4 shrink-0 text-ink-muted" />
             </button>
@@ -155,7 +156,11 @@ defineExpose({ openEnvironmentMenu });
             :title="candidate.name"
             @select="emit('switch-project', candidate)">
             <template #icon><FolderIcon class="h-4 w-4" /></template>
-            <span class="font-mono">{{ candidate.name }}</span>
+            <span class="font-mono">{{
+              candidate.workspaceName
+                ? `${candidate.workspaceName} / ${candidate.name}`
+                : candidate.name
+            }}</span>
             <template v-if="candidate.id === projectId" #trailing>
               <CheckIcon class="h-4 w-4 text-accent-strong" />
             </template>
@@ -226,7 +231,11 @@ defineExpose({ openEnvironmentMenu });
               <LockIcon v-if="candidate.protected" class="h-4 w-4 text-warn" />
               <LayersIcon v-else class="h-4 w-4" />
             </template>
-            <span class="font-mono">{{ candidate.name }}</span>
+            <span class="font-mono">{{
+              candidate.workspaceName
+                ? `${candidate.workspaceName} / ${candidate.name}`
+                : candidate.name
+            }}</span>
             <template #trailing>
               <span
                 v-if="candidate.level"

@@ -44,12 +44,25 @@ export function useAccessPanelController() {
   const invalidate = useInvalidate();
   const auth = useAuthStore();
 
+  const workspaceSlug = computed(() =>
+    typeof route.params.workspaceSlug === "string"
+      ? route.params.workspaceSlug
+      : null,
+  );
   const projectRef = computed(() =>
     typeof route.params.projectRef === "string" ? route.params.projectRef : "",
   );
+  const apiProjectRef = computed(() =>
+    workspaceSlug.value && projectRef.value && !projectRef.value.startsWith("prj_")
+      ? `${workspaceSlug.value}/${projectRef.value}`
+      : projectRef.value,
+  );
 
   const accessQuery = useQuery(() =>
-    onlyWhen(projectRef.value !== "", projectAccessQuery(projectRef.value)),
+    onlyWhen(
+      apiProjectRef.value !== "",
+      projectAccessQuery(apiProjectRef.value),
+    ),
   );
   // A failed reload clears the list: grants that may be out of date
   // shouldn't stay up for someone to act on.
@@ -72,10 +85,20 @@ export function useAccessPanelController() {
   const filter = ref("");
 
   /** Where Give access goes: the shared page, with this project fixed. */
-  const giveTo = computed<RouteLocationRaw>(() => ({
-    name: "project-access-give",
-    params: { projectRef: projectRef.value },
-  }));
+  const giveTo = computed<RouteLocationRaw>(() =>
+    workspaceSlug.value
+      ? {
+          name: "ws-project-access-give",
+          params: {
+            workspaceSlug: workspaceSlug.value,
+            projectRef: projectRef.value,
+          },
+        }
+      : {
+          name: "project-access-give",
+          params: { projectRef: projectRef.value },
+        },
+  );
 
   /** Project grants first, then each environment's, by environment name. */
   const grants = computed<Grant[]>(() =>

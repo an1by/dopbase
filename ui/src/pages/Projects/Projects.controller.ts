@@ -177,20 +177,61 @@ export function useProjectsController() {
     showingAll.value = new Set(showingAll.value).add(projectId);
   }
 
+  function workspaceForEnvironment(environment: Environment): string | null {
+    return (
+      environment.workspaceName ??
+      projects.value?.find((candidate) => candidate.id === environment.projectId)
+        ?.workspaceName ??
+      null
+    );
+  }
+
+  function projectRouteTarget(project: Project): string {
+    const duplicates =
+      projects.value?.filter((candidate) => candidate.name === project.name)
+        .length ?? 0;
+    return !project.workspaceName && duplicates > 1 ? project.id : project.name;
+  }
+
   function openEnvironment(environment: Environment): void {
+    const ws = workspaceForEnvironment(environment);
+    if (ws) {
+      void router.push({
+        name: "ws-environment",
+        params: {
+          workspaceSlug: ws,
+          projectRef: environment.projectName,
+          environmentName: environment.name,
+        },
+      });
+      return;
+    }
+    const owner = projects.value?.find(
+      (candidate) => candidate.id === environment.projectId,
+    );
     void router.push({
       name: "environment",
       params: {
-        projectRef: environment.projectName,
+        projectRef: owner ? projectRouteTarget(owner) : environment.projectId,
         environmentName: environment.name,
       },
     });
   }
 
   function openProjectAccess(project: Project): void {
+    if (project.workspaceName) {
+      void router.push({
+        name: "ws-project-access",
+        params: {
+          workspaceSlug: project.workspaceName,
+          projectRef: project.name,
+        },
+      });
+      return;
+    }
     void router.push({
       name: "project-access",
-      params: { projectRef: project.name },
+      params: { projectRef: projectRouteTarget(project) },
     });
   }
 
@@ -262,18 +303,29 @@ export function useProjectsController() {
         break;
       case "new-environment": {
         const created = await environmentsApi.createEnvironment(
-          dialog.project.name,
+          dialog.project.id,
           name,
         );
         expanded.value = new Set(expanded.value).add(dialog.project.id);
         await invalidate.projectTreeChanged();
-        void router.push({
-          name: "environment",
-          params: {
-            projectRef: dialog.project.name,
-            environmentName: created.name,
-          },
-        });
+        if (dialog.project.workspaceName) {
+          void router.push({
+            name: "ws-environment",
+            params: {
+              workspaceSlug: dialog.project.workspaceName,
+              projectRef: dialog.project.name,
+              environmentName: created.name,
+            },
+          });
+        } else {
+          void router.push({
+            name: "environment",
+            params: {
+              projectRef: projectRouteTarget(dialog.project),
+              environmentName: created.name,
+            },
+          });
+        }
         return;
       }
       case "rename-environment":

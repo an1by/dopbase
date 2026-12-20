@@ -2551,7 +2551,10 @@ async fn a_run_names_the_project_file_its_environment_came_from() {
   }));
 
   let mut command = fixture.command_in(&repo);
+  #[cfg(not(windows))]
   command.args(["run", "--", "true"]);
+  #[cfg(windows)]
+  command.args(["run", "--", "cmd", "/C", "exit", "0"]);
   let result = output(command, None).await;
   let stderr = String::from_utf8_lossy(&result.stderr);
   assert!(result.status.success(), "{stderr}");
@@ -2577,7 +2580,10 @@ async fn a_run_names_the_project_file_when_its_environment_is_gone() {
   }));
 
   let mut command = fixture.command_in(&repo);
+  #[cfg(not(windows))]
   command.args(["run", "--", "true"]);
+  #[cfg(windows)]
+  command.args(["run", "--", "cmd", "/C", "exit", "0"]);
   let result = output(command, None).await;
   failure(
     &result,
@@ -2622,9 +2628,19 @@ async fn a_runner_token_runs_its_own_environment_whatever_the_project_file_picks
   fs::write(repo.join(".git/HEAD"), "ref: refs/heads/staging\n").unwrap();
 
   let mut command = fixture.command_in(&repo);
-  command
-    .env("DOPBASE_TOKEN", created["plaintextToken"].as_str().unwrap())
-    .args(["run", "--", "sh", "-c", "printf child-ok"]);
+  command.env("DOPBASE_TOKEN", created["plaintextToken"].as_str().unwrap());
+  #[cfg(not(windows))]
+  command.args(["run", "--", "sh", "-c", "printf child-ok"]);
+  #[cfg(windows)]
+  command.args([
+    "run",
+    "--",
+    "powershell",
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    "[Console]::Write('child-ok')",
+  ]);
   let result = output(command, None).await;
   assert!(
     result.status.success(),

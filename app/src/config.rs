@@ -685,7 +685,6 @@ pub fn dopbase_home() -> PathBuf {
 /// folder that already exists keeps its permissions, so one an operator
 /// shares with a service account on purpose stays shared.
 pub fn ensure_data_dir(path: &Path) -> Result<()> {
-  #[cfg(unix)]
   let existed = path.exists();
   #[cfg(unix)]
   {

@@ -7,6 +7,10 @@ pub struct EnvironmentResponse {
   pub id: String,
   pub project_id: String,
   pub project_name: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub workspace_id: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub workspace_name: Option<String>,
   pub name: String,
   /// Reached only through a grant on the environment itself or a project
   /// manager grant.

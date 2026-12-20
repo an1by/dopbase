@@ -57,10 +57,20 @@ pub async fn create(
       "Only the workspace role is supported by this token endpoint.".into(),
     )])));
   }
-  let name = request.name.trim();
+  let name = request
+    .name
+    .as_deref()
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+    .ok_or_else(|| {
+      HttpError::validation(std::collections::BTreeMap::from([(
+        "TOKEN_NAME_INVALID".into(),
+        "Token name is required.".into(),
+      )]))
+    })?;
   common::validate_slug(name, "TOKEN_NAME_INVALID", "Token name")?;
   ensure_workspace(state.db.pool(), workspace_id).await?;
-  require_recent_auth(identity)?;
+  require_recent_auth(state, identity)?;
   let now = Utc::now();
   let expires_at = Some(
     (now + super::service::token_lifetime(request.expires_in.as_deref(), "Workspace")?).stamp(),
@@ -132,7 +142,7 @@ pub async fn revoke(
       "The token has already been revoked.",
     ));
   }
-  require_recent_auth(identity)?;
+  require_recent_auth(state, identity)?;
   let now = Utc::now().stamp();
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
   let updated =

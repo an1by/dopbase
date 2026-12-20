@@ -7,6 +7,7 @@ export interface Project {
   /** What you can do to the project itself. */
   level?: Level;
   workspaceId?: string | null;
+  workspaceName?: string | null;
   relativePath?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -50,10 +51,20 @@ export async function listProjects(signal?: AbortSignal): Promise<Project[]> {
   return data;
 }
 
-export async function createProject(name: string): Promise<Project> {
+export async function createProject(
+  name: string,
+  options?: { workspaceId?: string; relativePath?: string },
+): Promise<Project> {
+  const body = options?.workspaceId
+    ? {
+        name,
+        workspaceId: options.workspaceId,
+        relativePath: options.relativePath,
+      }
+    : { name };
   const { data } = await apiRequest<Project>(BASE, {
     method: "POST",
-    body: { name },
+    body,
   });
   return data;
 }

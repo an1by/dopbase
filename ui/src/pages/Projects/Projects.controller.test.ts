@@ -350,7 +350,7 @@ describe("useProjectsController dialogs", () => {
     await c.submitName("qa");
 
     expect(environmentsApi.createEnvironment).toHaveBeenCalledWith(
-      "search",
+      "prj_2",
       "qa",
     );
     expect(environmentsApi.listEnvironments).toHaveBeenCalledTimes(2);

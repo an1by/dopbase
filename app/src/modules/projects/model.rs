@@ -9,6 +9,12 @@ use utoipa::ToSchema;
 pub struct ProjectResponse {
   pub id: String,
   pub name: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub workspace_id: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub workspace_name: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub relative_path: Option<String>,
   /// What the caller can do to the project itself. `metadata` when only
   /// some of its environments are granted.
   #[sqlx(skip)]
@@ -17,8 +23,13 @@ pub struct ProjectResponse {
   pub updated_at: String,
 }
 #[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateProjectRequest {
   pub name: String,
+  #[serde(default)]
+  pub workspace_id: Option<String>,
+  #[serde(default)]
+  pub relative_path: Option<String>,
 }
 #[derive(Deserialize, ToSchema)]
 pub struct RenameProjectRequest {

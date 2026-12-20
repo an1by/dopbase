@@ -39,6 +39,10 @@ export function useImportSecretsDialogController(
     parsing.value = true;
     // Read the target now: the environment can change while the file loads.
     const target = {
+      workspaceSlug:
+        typeof route.params.workspaceSlug === "string"
+          ? route.params.workspaceSlug
+          : null,
       projectRef: route.params.projectRef,
       environmentId: environmentId.value,
       environmentName: environmentName.value,
@@ -60,13 +64,24 @@ export function useImportSecretsDialogController(
         entries: parsed.entries,
         errors: parsed.errors,
       });
-      const failure = await router.push({
-        name: "environment-import",
-        params: {
-          projectRef: target.projectRef,
-          environmentName: target.environmentName,
-        },
-      });
+      const failure = await router.push(
+        target.workspaceSlug
+          ? {
+              name: "ws-environment-import",
+              params: {
+                workspaceSlug: target.workspaceSlug,
+                projectRef: target.projectRef,
+                environmentName: target.environmentName,
+              },
+            }
+          : {
+              name: "environment-import",
+              params: {
+                projectRef: target.projectRef,
+                environmentName: target.environmentName,
+              },
+            },
+      );
       if (failure) {
         // The review screen never opened, so don't leave the file staged.
         importStore.clear();

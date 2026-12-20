@@ -18,6 +18,7 @@ import type { Environment } from "~/services";
  */
 const props = defineProps<{
   open: boolean;
+  workspaceSlug?: string | null;
   projectName: string;
   environment: Environment;
   /** Show the runner token summary. Only managers can list tokens. */
@@ -26,13 +27,25 @@ const props = defineProps<{
 
 const emit = defineEmits<{ close: [] }>();
 
-const tokensLink = computed(() => ({
-  name: "environment-tokens",
-  params: {
-    projectRef: props.projectName,
-    environmentName: props.environment.name,
-  },
-}));
+const tokensLink = computed(() => {
+  const ws = props.environment.workspaceName ?? props.workspaceSlug ?? null;
+  return ws
+    ? {
+        name: "ws-environment-tokens",
+        params: {
+          workspaceSlug: ws,
+          projectRef: props.projectName,
+          environmentName: props.environment.name,
+        },
+      }
+    : {
+        name: "environment-tokens",
+        params: {
+          projectRef: props.projectName,
+          environmentName: props.environment.name,
+        },
+      };
+});
 
 const {
   target,

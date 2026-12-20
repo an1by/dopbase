@@ -366,7 +366,7 @@ describe("useProjectController", () => {
 
     expect(listed).toContain("qa");
     expect(environmentsApi.createEnvironment).toHaveBeenCalledWith(
-      "payments",
+      "prj_1",
       "qa",
     );
     expect(push).toHaveBeenCalledWith({
@@ -498,5 +498,76 @@ describe("useProjectController", () => {
       name: "environment-tokens",
       params: { projectRef: "payments", environmentName: "old" },
     });
+  });
+
+  it("isolates same-name projects across workspaces", async () => {
+    const blipsuAdmin = {
+      id: "prj_ba",
+      name: "admin",
+      workspaceId: "wsp_blipsu",
+      workspaceName: "blipsu",
+      level: "write" as const,
+      createdAt: "",
+      updatedAt: "",
+    };
+    const piarumAdmin = {
+      id: "prj_pa",
+      name: "admin",
+      workspaceId: "wsp_piarum",
+      workspaceName: "piarum",
+      level: "write" as const,
+      createdAt: "",
+      updatedAt: "",
+    };
+    const envBa = environment("env_ba", "production", {
+      projectId: "prj_ba",
+      projectName: "admin",
+      workspaceId: "wsp_blipsu",
+      workspaceName: "blipsu",
+      level: "write",
+    });
+    const envPa = environment("env_pa", "production", {
+      projectId: "prj_pa",
+      projectName: "admin",
+      workspaceId: "wsp_piarum",
+      workspaceName: "piarum",
+      level: "write",
+    });
+    vi.mocked(projectsApi.listProjects).mockResolvedValue([
+      blipsuAdmin,
+      piarumAdmin,
+    ]);
+    vi.mocked(environmentsApi.listEnvironments).mockImplementation(
+      async (ref) => {
+        if (ref === "blipsu/admin" || ref === "prj_ba") return [envBa];
+        if (ref === "piarum/admin" || ref === "prj_pa") return [envPa];
+        return [];
+      },
+    );
+
+    at("ws-environment", {
+      workspaceSlug: "blipsu",
+      projectRef: "admin",
+      environmentName: "production",
+    });
+    const c = await loaded();
+    expect(environmentsApi.listEnvironments).toHaveBeenCalledWith(
+      "blipsu/admin",
+      expect.any(AbortSignal),
+    );
+    expect(c.project.value?.id).toBe("prj_ba");
+    expect(c.environment.value?.id).toBe("env_ba");
+
+    at("ws-environment", {
+      workspaceSlug: "piarum",
+      projectRef: "admin",
+      environmentName: "production",
+    });
+    await vi.waitFor(() => expect(c.environment.value?.id).toBe("env_pa"));
+    expect(environmentsApi.listEnvironments).toHaveBeenCalledWith(
+      "piarum/admin",
+      expect.any(AbortSignal),
+    );
+    expect(c.project.value?.id).toBe("prj_pa");
   });
 });

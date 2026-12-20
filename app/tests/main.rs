@@ -299,7 +299,7 @@ async fn project_and_environment_conflicts_leave_existing_data_unchanged() {
   let (status, conflict, _) = call(
     &router,
     "POST",
-    "/api/v1/projects/conflict-test/environments",
+    &format!("/api/v1/projects/{project_id}/environments"),
     Some(&token),
     Some(json!({"name":"production"})),
   )
@@ -2103,5 +2103,255 @@ async fn audit_records_store_the_client_ip_through_trusted_proxies_only() {
     .await
     .unwrap();
   assert!(report.ok, "chain broke: {:?}", report.broken);
+  state.db.close().await;
+}
+
+#[tokio::test]
+async fn same_name_projects_across_workspaces_stay_isolated() {
+  let (_directory, state, router) = test_app().await;
+  let setup = state.setup.read().await.token.clone().unwrap();
+  let (status, _, _) = call(
+    &router,
+    "POST",
+    "/api/v1/bootstrap/admin",
+    None,
+    Some(
+      json!({"setupToken": setup, "email": "root@dopbase.com", "password": "correct-horse-123"}),
+    ),
+  )
+  .await;
+  assert_eq!(status, 201);
+  let (_, login, _) = call(
+    &router,
+    "POST",
+    "/api/v1/auth/login",
+    None,
+    Some(
+      json!({"email": "root@dopbase.com", "password": "correct-horse-123", "sessionKind": "cli"}),
+    ),
+  )
+  .await;
+  let token = login["data"]["token"].as_str().unwrap().to_owned();
+
+  let (_, ws_blipsu, _) = call(
+    &router,
+    "POST",
+    "/api/v1/workspaces",
+    Some(&token),
+    Some(json!({"name": "blipsu", "rootPath": "/srv/blipsu"})),
+  )
+  .await;
+  let ws_blipsu_id = ws_blipsu["data"]["id"].as_str().unwrap().to_owned();
+  let (_, ws_piarum, _) = call(
+    &router,
+    "POST",
+    "/api/v1/workspaces",
+    Some(&token),
+    Some(json!({"name": "piarum", "rootPath": "/srv/piarum"})),
+  )
+  .await;
+  let ws_piarum_id = ws_piarum["data"]["id"].as_str().unwrap().to_owned();
+
+  let (status, p_blipsu_admin, _) = call(
+    &router,
+    "POST",
+    "/api/v1/projects",
+    Some(&token),
+    Some(json!({"name": "admin", "workspaceId": ws_blipsu_id, "relativePath": "admin"})),
+  )
+  .await;
+  assert_eq!(status, 201, "{p_blipsu_admin}");
+  let p_blipsu_admin_id = p_blipsu_admin["data"]["id"].as_str().unwrap().to_owned();
+
+  let (status, p_piarum_admin, _) = call(
+    &router,
+    "POST",
+    "/api/v1/projects",
+    Some(&token),
+    Some(json!({"name": "admin", "workspaceId": ws_piarum_id, "relativePath": "admin"})),
+  )
+  .await;
+  assert_eq!(status, 201, "{p_piarum_admin}");
+  let p_piarum_admin_id = p_piarum_admin["data"]["id"].as_str().unwrap().to_owned();
+  assert_ne!(p_blipsu_admin_id, p_piarum_admin_id);
+
+  let (status, p_blipsu_piarum, _) = call(
+    &router,
+    "POST",
+    "/api/v1/projects",
+    Some(&token),
+    Some(json!({"name": "piarum", "workspaceId": ws_blipsu_id, "relativePath": "piarum"})),
+  )
+  .await;
+  assert_eq!(status, 201, "{p_blipsu_piarum}");
+  let p_blipsu_piarum_id = p_blipsu_piarum["data"]["id"].as_str().unwrap().to_owned();
+
+  // Bare ambiguous project name fails with 409 PROJECT_REFERENCE_AMBIGUOUS.
+  let (status, body, _) = call(&router, "GET", "/api/v1/projects/admin", Some(&token), None).await;
+  assert_eq!(status, 409, "{body}");
+  assert!(
+    body["error"]["PROJECT_REFERENCE_AMBIGUOUS"].is_string(),
+    "{body}"
+  );
+
+  // Qualified refs resolve unambiguously.
+  let (status, b_show, _) = call(
+    &router,
+    "GET",
+    "/api/v1/projects/blipsu%2Fadmin",
+    Some(&token),
+    None,
+  )
+  .await;
+  assert_eq!(status, 200, "{b_show}");
+  assert_eq!(b_show["data"]["id"], p_blipsu_admin_id);
+  let (status, p_show, _) = call(
+    &router,
+    "GET",
+    "/api/v1/projects/piarum%2Fadmin",
+    Some(&token),
+    None,
+  )
+  .await;
+  assert_eq!(status, 200, "{p_show}");
+  assert_eq!(p_show["data"]["id"], p_piarum_admin_id);
+
+  // Create production environment in each project.
+  let (_, e_ba, _) = call(
+    &router,
+    "POST",
+    &format!("/api/v1/projects/{p_blipsu_admin_id}/environments"),
+    Some(&token),
+    Some(json!({"name": "production"})),
+  )
+  .await;
+  let env_ba = e_ba["data"]["id"].as_str().unwrap().to_owned();
+  let (_, e_pa, _) = call(
+    &router,
+    "POST",
+    &format!("/api/v1/projects/{p_piarum_admin_id}/environments"),
+    Some(&token),
+    Some(json!({"name": "production"})),
+  )
+  .await;
+  let env_pa = e_pa["data"]["id"].as_str().unwrap().to_owned();
+  let (_, e_bp, _) = call(
+    &router,
+    "POST",
+    &format!("/api/v1/projects/{p_blipsu_piarum_id}/environments"),
+    Some(&token),
+    Some(json!({"name": "production"})),
+  )
+  .await;
+  let env_bp = e_bp["data"]["id"].as_str().unwrap().to_owned();
+  assert_ne!(env_ba, env_pa);
+  assert_ne!(env_ba, env_bp);
+
+  // List environments strictly scoped by id and workspace/project.
+  for (query, expected) in [
+    (p_blipsu_admin_id.as_str(), env_ba.as_str()),
+    (p_piarum_admin_id.as_str(), env_pa.as_str()),
+    ("blipsu%2Fadmin", env_ba.as_str()),
+    ("piarum%2Fadmin", env_pa.as_str()),
+    ("blipsu%2Fpiarum", env_bp.as_str()),
+  ] {
+    let (status, list, _) = call(
+      &router,
+      "GET",
+      &format!("/api/v1/environments?project={query}"),
+      Some(&token),
+      None,
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    let items = list["data"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "query={query} body={list}");
+    assert_eq!(items[0]["id"], expected, "query={query}");
+  }
+
+  // Resolve environments.
+  let (status, amb, _) = call(
+    &router,
+    "GET",
+    "/api/v1/environments/resolve?reference=admin%2Fproduction",
+    Some(&token),
+    None,
+  )
+  .await;
+  assert_eq!(status, 409, "{amb}");
+  assert!(
+    amb["error"]["ENVIRONMENT_REFERENCE_AMBIGUOUS"].is_string(),
+    "{amb}"
+  );
+
+  let (status, r_ba, _) = call(
+    &router,
+    "GET",
+    "/api/v1/environments/resolve?reference=blipsu%2Fadmin%2Fproduction",
+    Some(&token),
+    None,
+  )
+  .await;
+  assert_eq!(status, 200, "{r_ba}");
+  assert_eq!(r_ba["data"]["id"], env_ba);
+
+  let (status, r_pa, _) = call(
+    &router,
+    "GET",
+    "/api/v1/environments/resolve?reference=piarum%2Fadmin%2Fproduction",
+    Some(&token),
+    None,
+  )
+  .await;
+  assert_eq!(status, 200, "{r_pa}");
+  assert_eq!(r_pa["data"]["id"], env_pa);
+
+  // Secrets stay completely isolated.
+  let (status, _, _) = call(
+    &router,
+    "PUT",
+    &format!("/api/v1/environments/{env_ba}/secrets/APP_NAME"),
+    Some(&token),
+    Some(json!({"value": "blipsu-admin"})),
+  )
+  .await;
+  assert_eq!(status, 200);
+  let (status, _, _) = call(
+    &router,
+    "PUT",
+    &format!("/api/v1/environments/{env_pa}/secrets/APP_NAME"),
+    Some(&token),
+    Some(json!({"value": "piarum-admin"})),
+  )
+  .await;
+  assert_eq!(status, 200);
+
+  let (_, rev_ba, _) = call(
+    &router,
+    "POST",
+    &format!("/api/v1/environments/{env_ba}/secrets/APP_NAME/reveal"),
+    Some(&token),
+    None,
+  )
+  .await;
+  let (_, rev_pa, _) = call(
+    &router,
+    "POST",
+    &format!("/api/v1/environments/{env_pa}/secrets/APP_NAME/reveal"),
+    Some(&token),
+    None,
+  )
+  .await;
+  let (_, list_bp, _) = call(
+    &router,
+    "GET",
+    &format!("/api/v1/environments/{env_bp}/secrets"),
+    Some(&token),
+    None,
+  )
+  .await;
+  assert_eq!(rev_ba["data"]["value"], "blipsu-admin");
+  assert_eq!(rev_pa["data"]["value"], "piarum-admin");
+  assert_eq!(list_bp["data"].as_array().unwrap().len(), 0);
   state.db.close().await;
 }

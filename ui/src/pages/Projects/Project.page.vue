@@ -33,6 +33,7 @@ const {
   loadError,
   projectsError,
   projectName,
+  projectWorkspaceName,
   project,
   environment,
   environmentName,
@@ -80,6 +81,7 @@ useSingleKeyShortcut("e", () => contextBar.value?.openEnvironmentMenu());
       :data-protected="environment?.protected ? '' : undefined">
       <ContextBar
         ref="contextBar"
+        :workspace-name="projectWorkspaceName"
         :project-name="projectName"
         :project-id="project?.id ?? null"
         :projects="projects"
@@ -224,6 +226,7 @@ useSingleKeyShortcut("e", () => contextBar.value?.openEnvironmentMenu());
     <RunDialog
       v-if="environment"
       :open="runOpen"
+      :workspace-slug="projectWorkspaceName"
       :project-name="projectName"
       :environment="environment"
       :can-manage="managesEnvironment"

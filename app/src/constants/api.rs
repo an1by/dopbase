@@ -46,14 +46,6 @@ fn with_query(
   format!("{path}?{name}={value}")
 }
 
-fn encode_project_ref(project_ref: &str) -> String {
-  project_ref
-    .split('/')
-    .map(|segment| url::form_urlencoded::byte_serialize(segment.as_bytes()).collect::<String>())
-    .collect::<Vec<_>>()
-    .join("%2F")
-}
-
 /// Append URL-encoded query parameters. Empty values are skipped, so callers
 /// can pass their options directly.
 fn with_params(
@@ -139,31 +131,19 @@ pub mod projects {
   pub const ACCESS: &str = api_path!("/projects/{project_ref}/access");
 
   pub fn item(project_ref: &str) -> String {
-    super::render(
-      ITEM,
-      &[("project_ref", &super::encode_project_ref(project_ref))],
-    )
+    super::render(ITEM, &[("project_ref", project_ref)])
   }
 
   pub fn environments(project_ref: &str) -> String {
-    super::render(
-      ENVIRONMENTS,
-      &[("project_ref", &super::encode_project_ref(project_ref))],
-    )
+    super::render(ENVIRONMENTS, &[("project_ref", project_ref)])
   }
 
   pub fn location(project_ref: &str) -> String {
-    super::render(
-      LOCATION,
-      &[("project_ref", &super::encode_project_ref(project_ref))],
-    )
+    super::render(LOCATION, &[("project_ref", project_ref)])
   }
 
   pub fn access(project_ref: &str) -> String {
-    super::render(
-      ACCESS,
-      &[("project_ref", &super::encode_project_ref(project_ref))],
-    )
+    super::render(ACCESS, &[("project_ref", project_ref)])
   }
 }
 

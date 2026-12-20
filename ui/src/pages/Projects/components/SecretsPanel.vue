@@ -87,7 +87,8 @@ const router = useRouter();
 watch(
   () => route.query.imported,
   () => {
-    if (route.name === "environment") void controller.reload();
+    if (route.name === "environment" || route.name === "ws-environment")
+      void controller.reload();
   },
 );
 // Destructure so refs auto-unwrap in the template.
@@ -192,6 +193,17 @@ function onCopied(): void {
 }
 
 function openProjectAccess(): void {
+  const ws =
+    typeof route.params.workspaceSlug === "string"
+      ? route.params.workspaceSlug
+      : null;
+  if (ws) {
+    void router.push({
+      name: "ws-project-access",
+      params: { workspaceSlug: ws, projectRef: props.projectName },
+    });
+    return;
+  }
   void router.push({
     name: "project-access",
     params: { projectRef: props.projectName },

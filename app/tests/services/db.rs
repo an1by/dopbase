@@ -227,10 +227,12 @@ async fn constraint_refusals_are_reported_by_kind() {
     .await
     .unwrap();
 
-  let taken_name = insert_project("prj_two", "payments")
-    .execute(db.pool())
-    .await
-    .unwrap_err();
+  let taken_name = sqlx::query(
+    "INSERT INTO workspaces(id,name,root_path,created_at,updated_at) VALUES('wsp_dup','default','/tmp','now','now')",
+  )
+  .execute(db.pool())
+  .await
+  .unwrap_err();
   assert!(is_unique_violation(&taken_name), "{taken_name}");
 
   let repeated_id = insert_project("prj_one", "billing")

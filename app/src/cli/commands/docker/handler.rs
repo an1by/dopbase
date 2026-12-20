@@ -31,7 +31,9 @@ pub(crate) async fn execute(
       let entries = load_entries(&api, &reference).await?;
       let rendered = docker_env::render(&entries)?;
       if let Some(path) = output {
-        output::write_private(&path, rendered.as_bytes(), false)?;
+        let mut file = crate::utils::private_file::Pending::create(&path, false)?;
+        file.write_all(rendered.as_bytes())?;
+        file.commit()?;
         if json_output {
           output::print_json(&serde_json::json!({
             "output": path,

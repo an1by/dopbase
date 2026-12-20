@@ -40,8 +40,16 @@ export function useImportSecretsController() {
       (importStore.pending?.entries.length ?? 0) > 0,
   );
 
+  const environmentRouteName = computed(() =>
+    typeof route.params.workspaceSlug === "string"
+      ? "ws-environment"
+      : "environment",
+  );
   if (!valid.value)
-    void router.replace({ name: "environment", params: route.params });
+    void router.replace({
+      name: environmentRouteName.value,
+      params: route.params,
+    });
   onUnmounted(() => {
     operationScope.abort();
     importStore.clear();
@@ -90,7 +98,10 @@ export function useImportSecretsController() {
 
   function backToEnvironment(): void {
     invalidateOperation();
-    void router.push({ name: "environment", params: route.params });
+    void router.push({
+      name: environmentRouteName.value,
+      params: route.params,
+    });
   }
 
   function cancel(): void {

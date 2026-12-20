@@ -124,6 +124,57 @@ export const router = createRouter({
       name: "environment-import",
       component: () => import("~/pages/Projects/ImportSecrets.page.vue"),
     },
+    // Workspace-scoped routes isolate same-name projects across workspaces.
+    {
+      path: "/workspaces/:workspaceSlug/projects/:projectRef",
+      name: "ws-project",
+      component: () => import("~/pages/Projects/Project.page.vue"),
+    },
+    {
+      path: "/projects/:workspaceSlug/:projectRef/access",
+      name: "ws-project-access",
+      component: () => import("~/pages/Projects/Project.page.vue"),
+    },
+    {
+      path: "/projects/:workspaceSlug/:projectRef/access/new",
+      name: "ws-project-access-give",
+      component: () => import("~/pages/Access/GiveAccess.page.vue"),
+      meta: { page: "projects" },
+    },
+    {
+      path: "/projects/:workspaceSlug/:projectRef/settings",
+      name: "ws-project-settings",
+      component: () => import("~/pages/Projects/Project.page.vue"),
+    },
+    {
+      path: "/projects/:workspaceSlug/:projectRef/:environmentName",
+      redirect: (to) => ({ name: "ws-environment", params: to.params }),
+    },
+    {
+      path: "/projects/:workspaceSlug/:projectRef/:environmentName/secrets",
+      name: "ws-environment",
+      component: () => import("~/pages/Projects/Project.page.vue"),
+    },
+    {
+      path: "/projects/:workspaceSlug/:projectRef/:environmentName/tokens",
+      name: "ws-environment-tokens",
+      component: () => import("~/pages/Projects/Project.page.vue"),
+    },
+    {
+      path: "/projects/:workspaceSlug/:projectRef/:environmentName/compare",
+      name: "ws-environment-compare",
+      component: () => import("~/pages/Projects/Project.page.vue"),
+    },
+    {
+      path: "/projects/:workspaceSlug/:projectRef/:environmentName/activity",
+      name: "ws-environment-activity",
+      component: () => import("~/pages/Projects/Project.page.vue"),
+    },
+    {
+      path: "/projects/:workspaceSlug/:projectRef/:environmentName/import",
+      name: "ws-environment-import",
+      component: () => import("~/pages/Projects/ImportSecrets.page.vue"),
+    },
     // Addresses from before environments were named in the URL. The static
     // `p` outranks `:projectRef`, so this one also catches project `p`'s own
     // Access, Settings and environment addresses and sorts them out.

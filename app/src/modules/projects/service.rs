@@ -71,17 +71,8 @@ pub async fn authorize(
   reference: &str,
   needed: Level,
 ) -> Result<ProjectResponse, HttpError> {
-  require_read_access(identity)?;
-  let mut project = repository::find(state.db.pool(), reference)
-    .await?
-    .ok_or_else(not_found)?;
   let mut conn = state.db.pool().acquire().await?;
-  let reach = Reach::load_project(&mut conn, identity, &project.id).await?;
-  drop(conn);
-  project.level = reach
-    .require_project(&project.id, needed)
-    .map_err(|refusal| refusal.into_http(Resource::Project))?;
-  Ok(project)
+  authorize_in(&mut conn, identity, reference, needed).await
 }
 
 /// Like [`authorize`], on the caller's write transaction, so a grant
@@ -93,10 +84,24 @@ pub(crate) async fn authorize_in(
   needed: Level,
 ) -> Result<ProjectResponse, HttpError> {
   require_read_access(identity)?;
-  let mut project = repository::find(&mut *conn, reference)
-    .await?
-    .ok_or_else(not_found)?;
-  let reach = Reach::load_project(conn, identity, &project.id).await?;
+  let candidates = repository::find_all(&mut *conn, reference).await?;
+  let mut visible = Vec::new();
+  for candidate in candidates {
+    let reach = Reach::load_project(&mut *conn, identity, &candidate.id).await?;
+    if reach.project(&candidate.id).is_some() {
+      visible.push((candidate, reach));
+    }
+  }
+  let (mut project, reach) = match visible.len() {
+    0 => return Err(not_found()),
+    1 => visible.pop().expect("len checked"),
+    _ => {
+      return Err(HttpError::conflict(
+        "PROJECT_REFERENCE_AMBIGUOUS",
+        "Multiple projects match this reference. Use WORKSPACE/PROJECT or the project ID.",
+      ));
+    }
+  };
   project.level = reach
     .require_project(&project.id, needed)
     .map_err(|refusal| refusal.into_http(Resource::Project))?;
@@ -144,9 +149,52 @@ pub async fn create(
   let id = token::public_id(PROJECT_ID_PREFIX);
   let now = Utc::now().stamp();
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
+  if let Some(workspace_id) = &request.workspace_id {
+    let path = request.relative_path.as_deref().unwrap_or(&request.name);
+    crate::modules::workspaces::validate_relative(path)?;
+    if !repository::workspace_exists(&mut tx, workspace_id).await? {
+      return Err(HttpError::not_found(
+        "WORKSPACE_NOT_FOUND",
+        "Workspace not found.",
+      ));
+    }
+    if repository::name_taken_in_workspace(&mut tx, workspace_id, &request.name, None).await? {
+      return Err(HttpError::conflict(
+        "PROJECT_ALREADY_EXISTS",
+        "A project with this name already exists in the workspace.",
+      ));
+    }
+  } else if repository::name_taken_unscoped(&mut tx, &request.name, None).await? {
+    return Err(HttpError::conflict(
+      "PROJECT_ALREADY_EXISTS",
+      "A project with this name already exists.",
+    ));
+  }
   let mut project = repository::insert(&mut tx, &id, &request.name, &now)
     .await
     .map_err(map_unique)?;
+  if let Some(workspace_id) = &request.workspace_id {
+    let path = request
+      .relative_path
+      .as_deref()
+      .unwrap_or(&request.name)
+      .replace('\\', "/");
+    repository::upsert_location(&mut tx, &project.id, workspace_id, &path)
+      .await
+      .map_err(|error| {
+        if error.to_string().contains("UNIQUE") {
+          HttpError::conflict(
+            "PROJECT_PATH_IN_USE",
+            "This workspace directory is already assigned to a project.",
+          )
+        } else {
+          error.into()
+        }
+      })?;
+    if let Some(hydrated) = repository::find_id(&mut *tx, &project.id).await? {
+      project = hydrated;
+    }
+  }
   if let Some(creator) = creator {
     grants::store::grant_creator(&mut tx, creator_actor(identity, creator, email), &id, &now)
       .await?;
@@ -180,6 +228,21 @@ pub async fn rename(
   let mut tx = crate::services::change::Change::begin(state.db.pool()).await?;
   // Checked under the write lock, so a grant revoked a moment ago is seen.
   let project = authorize_in(&mut tx, identity, reference, Level::ProjectManager).await?;
+  if let Some(workspace_id) = &project.workspace_id {
+    if repository::name_taken_in_workspace(&mut tx, workspace_id, &request.name, Some(&project.id))
+      .await?
+    {
+      return Err(HttpError::conflict(
+        "PROJECT_ALREADY_EXISTS",
+        "A project with this name already exists in the workspace.",
+      ));
+    }
+  } else if repository::name_taken_unscoped(&mut tx, &request.name, Some(&project.id)).await? {
+    return Err(HttpError::conflict(
+      "PROJECT_ALREADY_EXISTS",
+      "A project with this name already exists.",
+    ));
+  }
   let updated = sqlx::query("UPDATE projects SET name=$1,updated_at=$2 WHERE id=$3")
     .bind(&request.name)
     .bind(&now)

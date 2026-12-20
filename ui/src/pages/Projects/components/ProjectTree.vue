@@ -46,7 +46,30 @@ const environmentWord = (count: number): string =>
   count === 1 ? "1 environment" : `${count} environments`;
 
 const envLabel = (row: EnvironmentRow): string =>
-  `${row.environment.projectName} / ${row.environment.name}`;
+  row.environment.workspaceName
+    ? `${row.environment.workspaceName} / ${row.environment.projectName} / ${row.environment.name}`
+    : `${row.environment.projectName} / ${row.environment.name}`;
+
+function envLink(row: ProjectRow, env: EnvironmentRow) {
+  const ws = env.environment.workspaceName ?? row.project.workspaceName;
+  if (ws) {
+    return {
+      name: "ws-environment",
+      params: {
+        workspaceSlug: ws,
+        projectRef: env.environment.projectName,
+        environmentName: env.environment.name,
+      },
+    };
+  }
+  return {
+    name: "environment",
+    params: {
+      projectRef: env.environment.projectName,
+      environmentName: env.environment.name,
+    },
+  };
+}
 </script>
 
 <template>
@@ -80,6 +103,11 @@ const envLabel = (row: EnvironmentRow): string =>
             <FolderIcon
               class="h-4 w-4 shrink-0"
               :class="row.expanded ? 'text-accent-strong' : 'text-ink-muted'" />
+            <span
+              v-if="row.project.workspaceName"
+              class="shrink-0 rounded-control bg-panel px-1.5 font-mono text-xs leading-5 text-ink-muted">
+              {{ row.project.workspaceName }}
+            </span>
             <span
               class="truncate font-mono text-sm font-medium leading-[22px] text-ink-strong">
               {{ row.project.name }}
@@ -129,13 +157,7 @@ const envLabel = (row: EnvironmentRow): string =>
             :key="env.environment.id"
             class="group flex h-9 items-center gap-4 border-t border-line-soft bg-panel pl-2.5 pr-3 transition-colors hover:bg-raised pointer-coarse:h-11">
             <RouterLink
-              :to="{
-                name: 'environment',
-                params: {
-                  projectRef: env.environment.projectName,
-                  environmentName: env.environment.name,
-                },
-              }"
+              :to="envLink(row, env)"
               class="flex h-full min-w-0 flex-1 items-center gap-2"
               :aria-label="`Open secrets in ${envLabel(env)}`"
               @click.prevent="emit('open', env.environment)">

@@ -111,18 +111,16 @@ fn push_server_command(
       );
     }
     ServerCommand::Status => arguments.push("status".to_string()),
-    ServerCommand::Logs {
-      lines,
-      clean,
-      watch,
-    } => {
+    ServerCommand::Logs(logs) => {
       arguments.push("logs".to_string());
-      arguments.push("--lines".to_string());
-      arguments.push(lines.to_string());
-      if clean {
+      if let Some(lines) = logs.lines {
+        arguments.push("--lines".to_string());
+        arguments.push(lines.to_string());
+      }
+      if logs.clean {
         arguments.push("--clean".to_string());
       }
-      if watch {
+      if logs.watch {
         arguments.push("--watch".to_string());
       }
     }

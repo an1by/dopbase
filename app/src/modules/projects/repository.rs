@@ -1,20 +1,64 @@
 use super::model::ProjectResponse;
+use crate::constants::tokens::PROJECT_ID_PREFIX;
+use crate::utils::project_reference;
 use sqlx::SqlitePool;
+
+const SELECT: &str = "SELECT p.id, p.name, l.workspace_id, w.name AS workspace_name, l.relative_path, p.created_at, p.updated_at FROM projects p LEFT JOIN project_locations l ON l.project_id = p.id LEFT JOIN workspaces w ON w.id = l.workspace_id";
+
 pub async fn list(pool: &SqlitePool) -> Result<Vec<ProjectResponse>, sqlx::Error> {
-  sqlx::query_as("SELECT id,name,created_at,updated_at FROM projects ORDER BY name")
+  sqlx::query_as(&format!("{SELECT} ORDER BY p.name, w.name, p.id"))
     .fetch_all(pool)
     .await
 }
-pub async fn find<'e>(
+
+pub async fn find_id<'e>(
   executor: impl sqlx::SqliteExecutor<'e>,
-  reference: &str,
+  id: &str,
 ) -> Result<Option<ProjectResponse>, sqlx::Error> {
-  sqlx::query_as("SELECT id,name,created_at,updated_at FROM projects WHERE id=$1 OR name=$2")
-    .bind(reference)
-    .bind(reference)
+  sqlx::query_as(&format!("{SELECT} WHERE p.id = $1"))
+    .bind(id)
     .fetch_optional(executor)
     .await
 }
+
+pub async fn find_all(
+  conn: &mut sqlx::SqliteConnection,
+  reference: &str,
+) -> Result<Vec<ProjectResponse>, sqlx::Error> {
+  if reference.starts_with(PROJECT_ID_PREFIX) {
+    return sqlx::query_as(&format!("{SELECT} WHERE p.id = $1"))
+      .bind(reference)
+      .fetch_all(&mut *conn)
+      .await;
+  }
+  let normalized =
+    project_reference::to_api_reference(reference).unwrap_or_else(|_| reference.replace('\\', "/"));
+  if let Some((workspace, project_path)) = normalized.split_once('/') {
+    let by_name: Vec<ProjectResponse> = sqlx::query_as(&format!(
+      "{SELECT} WHERE (w.id = $1 OR w.name = $1) AND (p.id = $2 OR p.name = $2)"
+    ))
+    .bind(workspace)
+    .bind(project_path)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !by_name.is_empty() {
+      return Ok(by_name);
+    }
+    return sqlx::query_as(&format!(
+      "{SELECT} WHERE (w.id = $1 OR w.name = $1) AND l.relative_path = $2"
+    ))
+    .bind(workspace)
+    .bind(project_path)
+    .fetch_all(&mut *conn)
+    .await;
+  }
+  sqlx::query_as(&format!("{SELECT} WHERE p.id = $1 OR p.name = $2"))
+    .bind(reference)
+    .bind(reference)
+    .fetch_all(&mut *conn)
+    .await
+}
+
 pub async fn insert(
   tx: &mut sqlx::SqliteConnection,
   id: &str,
@@ -31,10 +75,46 @@ pub async fn insert(
   Ok(ProjectResponse {
     id: id.into(),
     name: name.into(),
+    workspace_id: None,
+    workspace_name: None,
+    relative_path: None,
     level: Default::default(),
     created_at: now.into(),
     updated_at: now.into(),
   })
+}
+
+pub async fn name_taken_unscoped(
+  conn: &mut sqlx::SqliteConnection,
+  name: &str,
+  exclude_project_id: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+  let taken: bool = match exclude_project_id {
+    Some(project_id) => {
+      sqlx::query_scalar(
+        "SELECT EXISTS(
+         SELECT 1 FROM projects p
+         LEFT JOIN project_locations l ON l.project_id = p.id
+         WHERE l.project_id IS NULL AND p.name = $1 AND p.id != $2)",
+      )
+      .bind(name)
+      .bind(project_id)
+      .fetch_one(&mut *conn)
+      .await?
+    }
+    None => {
+      sqlx::query_scalar(
+        "SELECT EXISTS(
+         SELECT 1 FROM projects p
+         LEFT JOIN project_locations l ON l.project_id = p.id
+         WHERE l.project_id IS NULL AND p.name = $1)",
+      )
+      .bind(name)
+      .fetch_one(&mut *conn)
+      .await?
+    }
+  };
+  Ok(taken)
 }
 
 pub async fn name_taken_in_workspace(

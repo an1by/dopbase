@@ -397,7 +397,7 @@ fn next_page(stderr: &[u8]) -> Option<Vec<String>> {
   #[cfg(windows)]
   let split = std::process::Command::new("powershell")
     .args(["-NoProfile", "-NonInteractive", "-Command"])
-    .arg(format!("& printf '%s\\n' {}", command.trim()))
+    .arg(format!("Write-Output {}", command.trim()))
     .output()
     .unwrap();
   assert!(split.status.success(), "{command}");

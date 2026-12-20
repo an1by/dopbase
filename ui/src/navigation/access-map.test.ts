@@ -43,6 +43,7 @@ describe("visibleSections", () => {
     ]);
     expect(sections.flatMap((s) => s.items.map((item) => item.name))).toEqual([
       "projects",
+      "workspaces",
       "audit",
       "users",
       "agents",

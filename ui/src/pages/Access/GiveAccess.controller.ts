@@ -46,6 +46,7 @@ const KIND_FOR_ROUTE: Record<string, GiveAccessKind> = {
   "agent-access-give": "agent",
   "group-access-give": "group",
   "project-access-give": "project",
+  "ws-project-access-give": "project",
 };
 
 /** The list each kind of page opens from, first in the breadcrumb. */
@@ -164,7 +165,17 @@ export function useGiveAccessController() {
       route.params.userId ?? route.params.agentId ?? route.params.groupId ?? "",
     ),
   );
+  const workspaceSlug = computed(() =>
+    typeof route.params.workspaceSlug === "string"
+      ? route.params.workspaceSlug
+      : null,
+  );
   const projectRef = computed(() => String(route.params.projectRef ?? ""));
+  const apiProjectRef = computed(() =>
+    workspaceSlug.value && projectRef.value && !projectRef.value.startsWith("prj_")
+      ? `${workspaceSlug.value}/${projectRef.value}`
+      : projectRef.value,
+  );
 
   const principal = ref<GrantPrincipal | null>(null);
   /** The AI agent's owner, when the page is for an agent. */
@@ -231,7 +242,7 @@ export function useGiveAccessController() {
   async function loadProject(fresh = false): Promise<void> {
     const access = await readQuery(
       cache,
-      projectAccessQuery(projectRef.value),
+      projectAccessQuery(apiProjectRef.value),
       { fresh },
     );
     projects.value = [access.project];
@@ -611,10 +622,18 @@ export function useGiveAccessController() {
   const backTo = computed<RouteLocationRaw>(() => {
     switch (kind.value) {
       case "project":
-        return {
-          name: "project-access",
-          params: { projectRef: projectRef.value },
-        };
+        return workspaceSlug.value
+          ? {
+              name: "ws-project-access",
+              params: {
+                workspaceSlug: workspaceSlug.value,
+                projectRef: projectRef.value,
+              },
+            }
+          : {
+              name: "project-access",
+              params: { projectRef: projectRef.value },
+            };
       case "agent":
         return { name: "agent", params: { agentId: principalId.value } };
       case "group":

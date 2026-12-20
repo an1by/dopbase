@@ -6,6 +6,8 @@ export interface Environment {
   id: string;
   projectId: string;
   projectName: string;
+  workspaceId?: string | null;
+  workspaceName?: string | null;
   name: string;
   /** Reached only by a grant on the environment itself or a project manager. */
   protected?: boolean;

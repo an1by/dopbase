@@ -21,10 +21,22 @@ const ENVIRONMENT_ROUTES = {
   activity: "environment-activity",
 } as const;
 
+const WS_ENVIRONMENT_ROUTES = {
+  secrets: "ws-environment",
+  compare: "ws-environment-compare",
+  tokens: "ws-environment-tokens",
+  activity: "ws-environment-activity",
+} as const;
+
 /** Tabs that belong to the whole project. */
 const PROJECT_ROUTES = {
   access: "project-access",
   settings: "project-settings",
+} as const;
+
+const WS_PROJECT_ROUTES = {
+  access: "ws-project-access",
+  settings: "ws-project-settings",
 } as const;
 
 const TAB_FOR_ROUTE: Record<string, ProjectTab> = {
@@ -34,6 +46,12 @@ const TAB_FOR_ROUTE: Record<string, ProjectTab> = {
   "environment-activity": "activity",
   "project-access": "access",
   "project-settings": "settings",
+  "ws-environment": "secrets",
+  "ws-environment-compare": "compare",
+  "ws-environment-tokens": "tokens",
+  "ws-environment-activity": "activity",
+  "ws-project-access": "access",
+  "ws-project-settings": "settings",
 };
 
 /**
@@ -64,22 +82,17 @@ export function useProjectController() {
   const auth = useAuthStore();
   const invalidate = useInvalidate();
 
+  const workspaceSlug = computed(() =>
+    typeof route.params.workspaceSlug === "string"
+      ? route.params.workspaceSlug
+      : null,
+  );
   const projectRef = computed(() =>
     typeof route.params.projectRef === "string" ? route.params.projectRef : "",
   );
 
   const projectList = useQuery(projectsQuery);
-  // Keyed by project, so another project starts empty and a late answer
-  // for the previous one never lands here.
-  const environmentList = useQuery(() =>
-    onlyWhen(projectRef.value !== "", environmentsQuery(projectRef.value)),
-  );
   const projects = shownData<Project[]>(projectList);
-  const environments = shownData<Environment[]>(environmentList);
-  const loadError = loadFailure(
-    environmentList,
-    "Could not load this project's environments.",
-  );
   /**
    * The project list failed, so the project's own level is unknown. The
    * switcher falls back to the current project, but Access and Settings
@@ -94,16 +107,51 @@ export function useProjectController() {
   );
   const projectLevel = computed(() => activeTab.value in PROJECT_ROUTES);
 
-  const project = computed(
-    () =>
-      projects.value?.find(
-        (candidate) =>
-          candidate.name === projectRef.value ||
-          candidate.id === projectRef.value,
-      ) ?? null,
+  const project = computed(() => {
+    const list = projects.value;
+    const ref = projectRef.value;
+    if (!list || !ref) return null;
+    if (ref.startsWith("prj_")) {
+      return list.find((candidate) => candidate.id === ref) ?? null;
+    }
+    if (workspaceSlug.value) {
+      return (
+        list.find(
+          (candidate) =>
+            candidate.workspaceName === workspaceSlug.value &&
+            candidate.name === ref,
+        ) ?? null
+      );
+    }
+    const matches = list.filter(
+      (candidate) => candidate.name === ref || candidate.id === ref,
+    );
+    return matches.length === 1 ? matches[0] : null;
+  });
+  const environmentQueryRef = computed(() => {
+    if (workspaceSlug.value && projectRef.value && !projectRef.value.startsWith("prj_")) {
+      return `${workspaceSlug.value}/${projectRef.value}`;
+    }
+    return projectRef.value;
+  });
+  // Keyed by immutable project id (or workspace/project before project list
+  // arrives), so same-name projects in different workspaces never share cache.
+  const environmentList = useQuery(() =>
+    onlyWhen(
+      environmentQueryRef.value !== "",
+      environmentsQuery(environmentQueryRef.value),
+    ),
+  );
+  const environments = shownData<Environment[]>(environmentList);
+  const loadError = loadFailure(
+    environmentList,
+    "Could not load this project's environments.",
   );
   /** The name to show before the project list arrives. */
   const projectName = computed(() => project.value?.name ?? projectRef.value);
+  const projectWorkspaceName = computed(
+    () => workspaceSlug.value ?? project.value?.workspaceName ?? null,
+  );
 
   /** Named in the address, or for project tabs the one last opened. */
   const environmentName = computed(() => {
@@ -122,7 +170,9 @@ export function useProjectController() {
   const environment = computed(
     () =>
       environments.value?.find(
-        (candidate) => candidate.name === environmentName.value,
+        (candidate) =>
+          candidate.name === environmentName.value &&
+          (!project.value || candidate.projectId === project.value.id),
       ) ?? null,
   );
   /** The URL names an environment this project doesn't have, or you can't reach. */
@@ -160,11 +210,13 @@ export function useProjectController() {
     await invalidate.projectTreeChanged();
   }
 
-  // /projects/:projectRef opens the first environment.
+  // /projects/:projectRef or /workspaces/:workspaceSlug/projects/:projectRef
+  // opens the first environment.
   watch(
     environments,
     (list) => {
-      if (route.name !== "project" || !list?.[0]) return;
+      if ((route.name !== "project" && route.name !== "ws-project") || !list?.[0])
+        return;
       void router.replace(environmentLocation(list[0].name, "secrets"));
     },
     { immediate: true },
@@ -217,10 +269,28 @@ export function useProjectController() {
     { immediate: true },
   );
 
+  function projectRouteTarget(target: Project): string {
+    const duplicates =
+      projects.value?.filter((candidate) => candidate.name === target.name)
+        .length ?? 0;
+    return !target.workspaceName && duplicates > 1 ? target.id : target.name;
+  }
+
   function environmentLocation(
     name: string,
     tab: keyof typeof ENVIRONMENT_ROUTES,
   ): RouteLocationRaw {
+    const ws = projectWorkspaceName.value;
+    if (ws) {
+      return {
+        name: WS_ENVIRONMENT_ROUTES[tab],
+        params: {
+          workspaceSlug: ws,
+          projectRef: projectName.value,
+          environmentName: name,
+        },
+      };
+    }
     return {
       name: ENVIRONMENT_ROUTES[tab],
       params: { projectRef: projectName.value, environmentName: name },
@@ -228,6 +298,13 @@ export function useProjectController() {
   }
 
   function projectLocation(tab: keyof typeof PROJECT_ROUTES): RouteLocationRaw {
+    const ws = projectWorkspaceName.value;
+    if (ws) {
+      return {
+        name: WS_PROJECT_ROUTES[tab],
+        params: { workspaceSlug: ws, projectRef: projectName.value },
+      };
+    }
     return {
       name: PROJECT_ROUTES[tab],
       params: { projectRef: projectName.value },
@@ -279,7 +356,17 @@ export function useProjectController() {
 
   function switchProject(target: Project): void {
     if (target.id === project.value?.id) return;
-    void router.push({ name: "project", params: { projectRef: target.name } });
+    if (target.workspaceName) {
+      void router.push({
+        name: "ws-project",
+        params: { workspaceSlug: target.workspaceName, projectRef: target.name },
+      });
+      return;
+    }
+    void router.push({
+      name: "project",
+      params: { projectRef: projectRouteTarget(target) },
+    });
   }
 
   /**
@@ -307,7 +394,7 @@ export function useProjectController() {
   /** Creates an environment from the empty-project state and opens it. */
   async function createEnvironment(name: string): Promise<void> {
     const created = await environmentsApi.createEnvironment(
-      projectName.value,
+      project.value?.id ?? environmentQueryRef.value,
       name,
     );
     await openEnvironment(created.name);
@@ -329,6 +416,8 @@ export function useProjectController() {
     reloadProjects,
     reload,
     refresh,
+    workspaceSlug,
+    projectWorkspaceName,
     projectRef,
     projectName,
     project,

@@ -146,7 +146,7 @@ pub(crate) async fn execute(
       }
     }
     ProjectCommand::Delete { project, yes } => {
-      let project = api_project_ref(&project)?;
+      let project = project_reference::to_api_reference(&project).unwrap_or(project);
       let detail = api
         .request(Method::GET, &api_paths::projects::item(&project), None)
         .await?;

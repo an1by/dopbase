@@ -77,7 +77,7 @@ export function useSettingsPanelController(
   const access = useQuery(() =>
     onlyWhen(
       project.value !== null,
-      projectAccessQuery(project.value?.name ?? ""),
+      projectAccessQuery(project.value?.id ?? ""),
     ),
   );
   const grants = computed<Grant[]>(() => access.data.value?.grants ?? []);
@@ -104,10 +104,18 @@ export function useSettingsPanelController(
         current.id,
         name.value.trim(),
       );
-      await router.replace({
-        name: "project-settings",
-        params: { projectRef: renamed.name },
-      });
+      const ws = renamed.workspaceName ?? current.workspaceName ?? null;
+      if (ws) {
+        await router.replace({
+          name: "ws-project-settings",
+          params: { workspaceSlug: ws, projectRef: renamed.name },
+        });
+      } else {
+        await router.replace({
+          name: "project-settings",
+          params: { projectRef: renamed.name },
+        });
+      }
       // The new address unmounts this panel until the project list has the
       // new name, so a `changed` event would never reach the page.
       await invalidate.projectTreeChanged();
