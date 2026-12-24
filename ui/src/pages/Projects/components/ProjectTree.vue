@@ -24,11 +24,20 @@ import EnvironmentId from "./EnvironmentId.vue";
  * and reports what was clicked. A project row only names the project and
  * counts its environments; IDs, access and dates live on environment rows.
  */
-defineProps<{
-  rows: ProjectRow[];
-  /** A filter is applied, so "Show all" doesn't apply. */
-  filtering: boolean;
-}>();
+withDefaults(
+  defineProps<{
+    rows: ProjectRow[];
+    /** A filter is applied, so "Show all" doesn't apply. */
+    filtering: boolean;
+    /** Show the workspace badge on each project row when not grouped by table. */
+    showWorkspaceBadge?: boolean;
+    ariaLabel?: string;
+  }>(),
+  {
+    showWorkspaceBadge: true,
+    ariaLabel: "Projects",
+  },
+);
 
 const emit = defineEmits<{
   toggle: [projectId: string];
@@ -75,7 +84,7 @@ function envLink(row: ProjectRow, env: EnvironmentRow) {
 <template>
   <div
     class="overflow-hidden rounded-card border border-line"
-    data-testid="project-tree">
+    data-testid="project-tree-table">
     <div
       class="hidden h-[34px] items-center gap-4 border-b border-line-soft bg-panel pl-[34px] pr-3 text-sm font-medium leading-5 text-ink-muted sm:flex"
       aria-hidden="true">
@@ -86,7 +95,7 @@ function envLink(row: ProjectRow, env: EnvironmentRow) {
       <span class="w-8 shrink-0" />
     </div>
 
-    <ul aria-label="Projects">
+    <ul :aria-label="ariaLabel">
       <li
         v-for="row in rows"
         :key="row.project.id"
@@ -104,7 +113,7 @@ function envLink(row: ProjectRow, env: EnvironmentRow) {
               class="h-4 w-4 shrink-0"
               :class="row.expanded ? 'text-accent-strong' : 'text-ink-muted'" />
             <span
-              v-if="row.project.workspaceName"
+              v-if="showWorkspaceBadge && row.project.workspaceName"
               class="shrink-0 rounded-control bg-panel px-1.5 font-mono text-xs leading-5 text-ink-muted">
               {{ row.project.workspaceName }}
             </span>

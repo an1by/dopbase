@@ -5,6 +5,7 @@ import {
 } from "./Projects.controller";
 import * as projectsApi from "~/services/projects.api";
 import * as environmentsApi from "~/services/environments.api";
+import * as workspacesApi from "~/services/workspaces.api";
 import * as secretsApi from "~/services/secrets.api";
 import * as tokensApi from "~/services/tokens.api";
 import * as authApi from "~/services/auth.api";
@@ -35,6 +36,7 @@ vi.mock("~/stores/auth.store", () => ({
 
 vi.mock("~/services/projects.api");
 vi.mock("~/services/environments.api");
+vi.mock("~/services/workspaces.api");
 vi.mock("~/services/secrets.api");
 vi.mock("~/services/tokens.api");
 vi.mock("~/services/auth.api");
@@ -67,6 +69,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   capabilities.clear();
   viewer.isRoot = false;
+  vi.mocked(workspacesApi.listWorkspaces).mockResolvedValue([]);
   vi.mocked(projectsApi.listProjects).mockResolvedValue([payments, search]);
   vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([
     environment("env_3", "staging", payments, { level: "write" }),
@@ -630,5 +633,99 @@ describe("useProjectsController edges", () => {
         (row) => `${row.project.workspaceName}/${row.project.name}`,
       ),
     ).toEqual(["piarum/admin", "piarum/ops"]);
+  });
+
+  it("groups rows by workspace with unscoped last and toggles workspace headers", async () => {
+    const unscoped = project("prj_u", "legacy");
+    const blipsuOps = project("prj_b_ops", "ops", {
+      workspaceId: "wsp_blipsu",
+      workspaceName: "blipsu",
+    });
+    const piarumAdmin = project("prj_p_admin", "admin", {
+      workspaceName: "piarum",
+    });
+    vi.mocked(workspacesApi.listWorkspaces).mockResolvedValue([
+      {
+        id: "wsp_blipsu",
+        name: "blipsu",
+        rootPath: "/srv/blipsu",
+        createdAt: "",
+        updatedAt: "",
+      },
+      {
+        id: "wsp_piarum",
+        name: "piarum",
+        rootPath: "/srv/piarum",
+        createdAt: "",
+        updatedAt: "",
+      },
+    ]);
+    vi.mocked(projectsApi.listProjects).mockResolvedValue([
+      unscoped,
+      piarumAdmin,
+      blipsuOps,
+    ]);
+    vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([]);
+
+    const c = await loaded();
+
+    expect(c.showWorkspaceHeaders.value).toBe(true);
+    expect(c.workspaceGroups.value.map((group) => group.key)).toEqual([
+      "ws:blipsu",
+      "ws:piarum",
+      "unscoped",
+    ]);
+    expect(c.workspaceGroups.value[0]?.workspaceId).toBe("wsp_blipsu");
+    expect(c.workspaceGroups.value[1]?.workspaceId).toBe("wsp_piarum");
+    expect(c.workspaceGroups.value[2]?.workspaceId).toBeNull();
+  });
+
+  it("creates a project inside a workspace and navigates to ws-project", async () => {
+    const piarumWs = {
+      id: "wsp_piarum",
+      name: "piarum",
+      rootPath: "/srv/piarum",
+      createdAt: "",
+      updatedAt: "",
+    };
+    const api = project("prj_api", "api", {
+      workspaceId: "wsp_piarum",
+      workspaceName: "piarum",
+      level: "project_manager",
+    });
+    vi.mocked(workspacesApi.listWorkspaces).mockResolvedValue([piarumWs]);
+    vi.mocked(projectsApi.createProject).mockResolvedValue(api);
+
+    const c = await loaded();
+    await vi.waitFor(() => expect(c.workspaces.value).toHaveLength(1));
+
+    c.nameDialog.value = { kind: "new-project", workspaceId: "wsp_piarum" };
+    expect(c.nameDialogCopy.value.initialWorkspaceId).toBe("wsp_piarum");
+    expect(c.nameDialogCopy.value.workspaceOptions).toEqual([
+      { value: "", label: "No workspace" },
+      { value: "wsp_piarum", label: "piarum" },
+    ]);
+
+    await c.submitName("api", "wsp_piarum");
+
+    expect(projectsApi.createProject).toHaveBeenCalledWith("api", {
+      workspaceId: "wsp_piarum",
+    });
+    expect(routerPush).toHaveBeenCalledWith({
+      name: "ws-project",
+      params: { workspaceSlug: "piarum", projectRef: "api" },
+    });
+  });
+
+  it("keeps loading projects when listWorkspaces fails", async () => {
+    vi.mocked(workspacesApi.listWorkspaces).mockRejectedValue(new Error("403"));
+    const c = await loaded();
+
+    expect(c.loadError.value).toBeNull();
+    expect(c.rows.value.map((row) => row.project.id)).toEqual([
+      "prj_1",
+      "prj_2",
+    ]);
+    expect(c.showWorkspaceHeaders.value).toBe(false);
   });
 });

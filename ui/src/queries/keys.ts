@@ -14,6 +14,7 @@ export const PUBLIC = "public";
  * value is `null`, never `undefined`, because keys are serialized as JSON.
  */
 export const keys = {
+  workspaces: ["workspaces"],
   projects: ["projects"],
   environments: {
     root: ["environments"],

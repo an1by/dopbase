@@ -25,7 +25,8 @@ const {
   projects,
   loadError,
   filter,
-  rows,
+  workspaceGroups,
+  showWorkspaceHeaders,
   canCreateProjects,
   showSetupChecklist,
   accountEmail,
@@ -39,6 +40,9 @@ const {
 } = controller;
 
 const CREATE_COMMAND = "dopbase project create payments";
+
+const projectCountWord = (count: number): string =>
+  count === 1 ? "1 project" : `${count} projects`;
 </script>
 
 <template>
@@ -150,31 +154,80 @@ const CREATE_COMMAND = "dopbase project create payments";
           v-model="filter"
           class="mb-4 w-full sm:w-[280px]"
           placeholder="Filter projects and environments" />
-        <ProjectTree
-          v-if="rows.length > 0"
-          :rows="rows"
-          :filtering="filter.trim() !== ''"
-          @toggle="controller.toggleProject"
-          @show-all="controller.showAllEnvironments"
-          @open="controller.openEnvironment"
-          @project-access="controller.openProjectAccess"
-          @new-environment="
-            (project) => (nameDialog = { kind: 'new-environment', project })
-          "
-          @rename-project="
-            (project) => (nameDialog = { kind: 'rename-project', project })
-          "
-          @delete-project="
-            (project) => controller.startDelete({ kind: 'project', project })
-          "
-          @rename-environment="
-            (environment) =>
-              (nameDialog = { kind: 'rename-environment', environment })
-          "
-          @delete-environment="
-            (environment) =>
-              controller.startDelete({ kind: 'environment', environment })
-          " />
+        <div
+          v-if="workspaceGroups.length > 0"
+          class="flex flex-col gap-6"
+          data-testid="project-tree">
+          <section
+            v-for="group in workspaceGroups"
+            :key="group.key"
+            class="flex flex-col gap-2"
+            :data-testid="
+              group.workspaceName
+                ? `workspace-group-${group.workspaceName}`
+                : 'workspace-group-unscoped'
+            ">
+            <div
+              v-if="showWorkspaceHeaders"
+              class="flex items-center justify-between gap-3">
+              <div class="flex min-w-0 items-center gap-2">
+                <h2
+                  class="truncate font-mono text-sm font-semibold text-ink-strong">
+                  {{ group.workspaceName ?? "No workspace" }}
+                </h2>
+                <span class="shrink-0 font-mono text-xs text-ink-faint">
+                  {{ projectCountWord(group.rows.length) }}
+                </span>
+              </div>
+              <DbButton
+                v-if="canCreateProjects && group.workspaceId"
+                size="sm"
+                variant="ghost"
+                :aria-label="`Add project to ${group.workspaceName}`"
+                :data-testid="`add-project-${group.workspaceName}`"
+                @click="
+                  nameDialog = {
+                    kind: 'new-project',
+                    workspaceId: group.workspaceId,
+                  }
+                ">
+                <PlusIcon class="h-3.5 w-3.5" />
+                Add project
+              </DbButton>
+            </div>
+            <ProjectTree
+              :rows="group.rows"
+              :filtering="filter.trim() !== ''"
+              :show-workspace-badge="!showWorkspaceHeaders"
+              :aria-label="
+                group.workspaceName
+                  ? `${group.workspaceName} projects`
+                  : 'Projects'
+              "
+              @toggle="controller.toggleProject"
+              @show-all="controller.showAllEnvironments"
+              @open="controller.openEnvironment"
+              @project-access="controller.openProjectAccess"
+              @new-environment="
+                (project) => (nameDialog = { kind: 'new-environment', project })
+              "
+              @rename-project="
+                (project) => (nameDialog = { kind: 'rename-project', project })
+              "
+              @delete-project="
+                (project) =>
+                  controller.startDelete({ kind: 'project', project })
+              "
+              @rename-environment="
+                (environment) =>
+                  (nameDialog = { kind: 'rename-environment', environment })
+              "
+              @delete-environment="
+                (environment) =>
+                  controller.startDelete({ kind: 'environment', environment })
+              " />
+          </section>
+        </div>
         <p
           v-else
           class="rounded-card border border-dashed border-line px-4 py-8 text-center text-sm text-ink-muted"
@@ -192,6 +245,8 @@ const CREATE_COMMAND = "dopbase project create payments";
       :submit-label="nameDialogCopy.submitLabel"
       :hint="nameDialogCopy.hint"
       :placeholder="nameDialogCopy.placeholder"
+      :workspace-options="nameDialogCopy.workspaceOptions"
+      :initial-workspace-id="nameDialogCopy.initialWorkspaceId"
       :action="controller.submitName"
       @close="nameDialog = null" />
 

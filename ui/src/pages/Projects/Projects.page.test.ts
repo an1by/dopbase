@@ -3,10 +3,11 @@ import { createApp, defineComponent, h, nextTick } from "vue";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as projectsApi from "~/services/projects.api";
 import * as environmentsApi from "~/services/environments.api";
+import * as workspacesApi from "~/services/workspaces.api";
 import { installQueryLayer } from "~/tests/pinia";
 
 const { controller, payments, prod } = await vi.hoisted(async () => {
-  const { ref } = await import("vue");
+  const { computed, ref } = await import("vue");
   const payments = {
     id: "prj_1",
     name: "payments",
@@ -22,31 +23,80 @@ const { controller, payments, prod } = await vi.hoisted(async () => {
     createdAt: "",
     updatedAt: "",
   };
+  const rows = ref<
+    Array<{
+      project: {
+        id: string;
+        name: string;
+        workspaceId?: string | null;
+        workspaceName?: string | null;
+        createdAt: string;
+        updatedAt: string;
+      };
+      environmentCount: number;
+      expanded: boolean;
+      environments: unknown[];
+      hiddenCount: number;
+      canManage: boolean;
+    }>
+  >([
+    {
+      project: payments,
+      environmentCount: 8,
+      expanded: true,
+      environments: [
+        {
+          environment: prod,
+          meter: { label: "Names only", filled: 1, strong: false },
+          updated: "4m ago",
+          canManage: true,
+        },
+      ],
+      hiddenCount: 2,
+      canManage: true,
+    },
+  ]);
+  const workspaceGroups = computed(() => {
+    const groups: Array<{
+      key: string;
+      workspaceId: string | null;
+      workspaceName: string | null;
+      rows: typeof rows.value;
+    }> = [];
+    const byKey = new Map<string, (typeof groups)[number]>();
+    for (const row of rows.value) {
+      const name = row.project.workspaceName ?? null;
+      const key = name ? `ws:${name}` : "unscoped";
+      let group = byKey.get(key);
+      if (!group) {
+        group = {
+          key,
+          workspaceId: row.project.workspaceId ?? null,
+          workspaceName: name,
+          rows: [],
+        };
+        byKey.set(key, group);
+        groups.push(group);
+      }
+      group.rows.push(row);
+    }
+    return groups;
+  });
+  const showWorkspaceHeaders = computed(() =>
+    workspaceGroups.value.some((group) => group.workspaceName !== null),
+  );
   return {
     payments,
     prod,
     controller: {
+      workspaces: ref<unknown[]>([]),
       projects: ref<unknown[] | null>([payments]),
       loadError: ref<string | null>(null),
       load: vi.fn(),
       filter: ref(""),
-      rows: ref<unknown[]>([
-        {
-          project: payments,
-          environmentCount: 8,
-          expanded: true,
-          environments: [
-            {
-              environment: prod,
-              meter: { label: "Names only", filled: 1, strong: false },
-              updated: "4m ago",
-              canManage: true,
-            },
-          ],
-          hiddenCount: 2,
-          canManage: true,
-        },
-      ]),
+      rows,
+      workspaceGroups,
+      showWorkspaceHeaders,
       toggleProject: vi.fn(),
       showAllEnvironments: vi.fn(),
       openEnvironment: vi.fn(),
@@ -56,13 +106,24 @@ const { controller, payments, prod } = await vi.hoisted(async () => {
       accountEmail: ref("root@dopbase.com"),
       signInMethods: ref<unknown>(null),
       nameDialog: ref<unknown>(null),
-      nameDialogCopy: ref({
+      nameDialogCopy: ref<{
+        title: string;
+        label: string;
+        initialName: string;
+        submitLabel: string;
+        hint: string;
+        placeholder: string;
+        workspaceOptions?: Array<{ label: string; value: string }>;
+        initialWorkspaceId?: string;
+      }>({
         title: "New project",
         label: "Project name",
         initialName: "",
         submitLabel: "Create",
         hint: "",
         placeholder: "",
+        workspaceOptions: undefined,
+        initialWorkspaceId: "",
       }),
       submitName: vi.fn(async () => undefined),
       deleting: ref(null),
@@ -89,6 +150,7 @@ vi.mock("vue-router", () => ({
 }));
 vi.mock("~/services/projects.api");
 vi.mock("~/services/environments.api");
+vi.mock("~/services/workspaces.api");
 vi.mock("~/services/auth.api");
 
 vi.mock("~/layouts", async () => {
@@ -479,11 +541,77 @@ describe("Projects page menus and dialogs", () => {
       host.querySelector('button[aria-label="Actions for search"]'),
     ).toBeNull();
   });
+
+  it("renders separate tables per workspace, hides row badges, and opens preselected add-project dialog", async () => {
+    controller.rows.value = [
+      {
+        project: {
+          id: "prj_b",
+          name: "admin",
+          workspaceId: "wsp_blipsu",
+          workspaceName: "blipsu",
+          createdAt: "",
+          updatedAt: "",
+        },
+        environmentCount: 1,
+        expanded: false,
+        environments: [],
+        hiddenCount: 0,
+        canManage: true,
+      },
+      {
+        project: {
+          id: "prj_p",
+          name: "ops",
+          workspaceId: "wsp_piarum",
+          workspaceName: "piarum",
+          createdAt: "",
+          updatedAt: "",
+        },
+        environmentCount: 1,
+        expanded: false,
+        environments: [],
+        hiddenCount: 0,
+        canManage: true,
+      },
+    ];
+    const host = mountPage();
+
+    expect(host.querySelectorAll('[data-testid="project-tree"]')).toHaveLength(
+      1,
+    );
+    expect(
+      host.querySelectorAll('[data-testid="project-tree-table"]'),
+    ).toHaveLength(2);
+    const blipsuGroup = host.querySelector(
+      '[data-testid="workspace-group-blipsu"]',
+    )!;
+    const piarumGroup = host.querySelector(
+      '[data-testid="workspace-group-piarum"]',
+    )!;
+    expect(blipsuGroup.textContent).toContain("blipsu");
+    expect(blipsuGroup.textContent).toContain("1 project");
+    expect(
+      blipsuGroup.querySelector("button[aria-expanded]")?.textContent,
+    ).not.toContain("blipsu");
+    expect(piarumGroup.textContent).toContain("piarum");
+
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="add-project-piarum"]')!
+      .click();
+    await nextTick();
+
+    expect(controller.nameDialog.value).toEqual({
+      kind: "new-project",
+      workspaceId: "wsp_piarum",
+    });
+  });
 });
 
 describe("Projects page with its controller", () => {
   it("shows each environment's access level", async () => {
     real.on = true;
+    vi.mocked(workspacesApi.listWorkspaces).mockResolvedValue([]);
     vi.mocked(projectsApi.listProjects).mockResolvedValue([payments]);
     vi.mocked(environmentsApi.listEnvironments).mockResolvedValue([
       { ...prod, level: "metadata" },

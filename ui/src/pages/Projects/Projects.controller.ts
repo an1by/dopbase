@@ -5,12 +5,17 @@ import * as projectsApi from "~/services/projects.api";
 import * as environmentsApi from "~/services/environments.api";
 import type { AuthMethods } from "~/services/auth.api";
 import type { AffectedCounts, Environment, Project } from "~/services";
+import type { Workspace } from "~/services/workspaces.api";
 import { reaches } from "~/services/access.api";
 import { useAuthStore } from "~/stores/auth.store";
 import { authMethodsQuery } from "~/queries/auth";
 import { loadFailure, onlyWhen, readQuery, shownData } from "~/queries/helpers";
 import { useInvalidate } from "~/queries/invalidate";
-import { environmentsQuery, projectsQuery } from "~/queries/projects";
+import {
+  environmentsQuery,
+  projectsQuery,
+  workspacesQuery,
+} from "~/queries/projects";
 import { secretsQuery } from "~/queries/secrets";
 import { runnerTokensQuery } from "~/queries/tokens";
 import { formatRelativeTime } from "~/utils/format";
@@ -36,8 +41,15 @@ export interface ProjectRow {
   canManage: boolean;
 }
 
+export interface WorkspaceGroup {
+  key: string;
+  workspaceId: string | null;
+  workspaceName: string | null;
+  rows: ProjectRow[];
+}
+
 export type NameDialogState =
-  | { kind: "new-project" }
+  | { kind: "new-project"; workspaceId?: string }
   | { kind: "rename-project"; project: Project }
   | { kind: "new-environment"; project: Project }
   | { kind: "rename-environment"; environment: Environment };
@@ -61,17 +73,23 @@ export function useProjectsController() {
   const cache = useQueryCache();
   const invalidate = useInvalidate();
 
+  const workspaceList = useQuery(workspacesQuery);
   const projectList = useQuery(projectsQuery);
   const environmentList = useQuery(() => environmentsQuery(null));
+  const workspacesData = shownData<Workspace[]>(workspaceList);
+  const workspaces = computed(() => workspacesData.value ?? []);
   const projectData = shownData<Project[]>(projectList);
   const environmentData = shownData<Environment[]>(environmentList);
   /** Null until both lists have loaded, so the tree never shows half. */
   const projects = computed(() => {
     if (!projectData.value || !environmentData.value) return null;
     return [...projectData.value].sort((a, b) => {
+      const wsRankA = a.workspaceName ? 0 : 1;
+      const wsRankB = b.workspaceName ? 0 : 1;
       const wsA = a.workspaceName ?? "";
       const wsB = b.workspaceName ?? "";
       return (
+        wsRankA - wsRankB ||
         wsA.localeCompare(wsB) ||
         a.name.localeCompare(b.name) ||
         a.id.localeCompare(b.id)
@@ -92,7 +110,11 @@ export function useProjectsController() {
   const showingAll = ref(new Set<string>());
 
   async function load(): Promise<void> {
-    await Promise.all([projectList.refetch(), environmentList.refetch()]);
+    await Promise.all([
+      workspaceList.refetch(),
+      projectList.refetch(),
+      environmentList.refetch(),
+    ]);
   }
 
   // Open the first project the first time the tree shows, cached or not.
@@ -177,6 +199,50 @@ export function useProjectsController() {
     return result;
   });
 
+  const workspaceOptions = computed(() => {
+    if (workspaces.value.length === 0) return [];
+    const sorted = [...workspaces.value].sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    return [
+      { value: "", label: "No workspace" },
+      ...sorted.map((ws) => ({ value: ws.id, label: ws.name })),
+    ];
+  });
+
+  const workspaceGroups = computed<WorkspaceGroup[]>(() => {
+    const groups: WorkspaceGroup[] = [];
+    const byKey = new Map<string, WorkspaceGroup>();
+    for (const row of rows.value) {
+      const name = row.project.workspaceName ?? null;
+      const key = name ? `ws:${name}` : "unscoped";
+      let group = byKey.get(key);
+      if (!group) {
+        const resolvedId =
+          row.project.workspaceId ??
+          (name
+            ? (workspaces.value.find((ws) => ws.name === name)?.id ?? null)
+            : null);
+        group = {
+          key,
+          workspaceId: resolvedId,
+          workspaceName: name,
+          rows: [],
+        };
+        byKey.set(key, group);
+        groups.push(group);
+      } else if (!group.workspaceId && row.project.workspaceId) {
+        group.workspaceId = row.project.workspaceId;
+      }
+      group.rows.push(row);
+    }
+    return groups;
+  });
+
+  const showWorkspaceHeaders = computed(() =>
+    workspaceGroups.value.some((group) => group.workspaceName !== null),
+  );
+
   function toggleProject(projectId: string): void {
     const next = new Set(expanded.value);
     if (next.has(projectId)) next.delete(projectId);
@@ -191,8 +257,9 @@ export function useProjectsController() {
   function workspaceForEnvironment(environment: Environment): string | null {
     return (
       environment.workspaceName ??
-      projects.value?.find((candidate) => candidate.id === environment.projectId)
-        ?.workspaceName ??
+      projects.value?.find(
+        (candidate) => candidate.id === environment.projectId,
+      )?.workspaceName ??
       null
     );
   }
@@ -263,6 +330,8 @@ export function useProjectsController() {
           submitLabel: "Rename",
           hint: "Names are unique on this server. Example: payment-service",
           placeholder: "e.g. payment-service",
+          workspaceOptions: undefined,
+          initialWorkspaceId: "",
         };
       case "new-environment":
         return {
@@ -272,6 +341,8 @@ export function useProjectsController() {
           submitLabel: "Create",
           hint: "Example: local, stag, prod",
           placeholder: "e.g. prod",
+          workspaceOptions: undefined,
+          initialWorkspaceId: "",
         };
       case "rename-environment":
         return {
@@ -281,6 +352,8 @@ export function useProjectsController() {
           submitLabel: "Rename",
           hint: "Links to the old name stop working.",
           placeholder: "e.g. prod",
+          workspaceOptions: undefined,
+          initialWorkspaceId: "",
         };
       default:
         return {
@@ -288,25 +361,49 @@ export function useProjectsController() {
           label: "Project name",
           initialName: "",
           submitLabel: "Create",
-          hint: "Names are unique on this server. Example: payment-service",
+          hint:
+            workspaceOptions.value.length > 0
+              ? "Names are unique within a workspace. Example: payment-service"
+              : "Names are unique on this server. Example: payment-service",
           placeholder: "e.g. payment-service",
+          workspaceOptions:
+            workspaceOptions.value.length > 0
+              ? workspaceOptions.value
+              : undefined,
+          initialWorkspaceId:
+            dialog?.kind === "new-project" ? (dialog.workspaceId ?? "") : "",
         };
     }
   });
 
-  async function submitName(name: string): Promise<void> {
+  async function submitName(name: string, workspaceId?: string): Promise<void> {
     const dialog = nameDialog.value;
     if (!dialog) return;
     switch (dialog.kind) {
       case "new-project": {
-        const created = await projectsApi.createProject(name);
+        const selectedWorkspaceId = workspaceId?.trim() || undefined;
+        const created = selectedWorkspaceId
+          ? await projectsApi.createProject(name, {
+              workspaceId: selectedWorkspaceId,
+            })
+          : await projectsApi.createProject(name);
         // The project page looks the project up in the cached list, so the
         // list has to know it before the page opens.
         await invalidate.projectTreeChanged();
-        void router.push({
-          name: "project",
-          params: { projectRef: created.name },
-        });
+        if (created.workspaceName) {
+          void router.push({
+            name: "ws-project",
+            params: {
+              workspaceSlug: created.workspaceName,
+              projectRef: created.name,
+            },
+          });
+        } else {
+          void router.push({
+            name: "project",
+            params: { projectRef: created.name },
+          });
+        }
         return;
       }
       case "rename-project":
@@ -410,11 +507,14 @@ export function useProjectsController() {
   }
 
   return {
+    workspaces,
     projects,
     loadError,
     load,
     filter,
     rows,
+    workspaceGroups,
+    showWorkspaceHeaders,
     toggleProject,
     showAllEnvironments,
     openEnvironment,

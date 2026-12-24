@@ -62,6 +62,7 @@ export function useInvalidate({ refetch = true }: { refetch?: boolean } = {}) {
       refreshWhere(
         cache,
         (entry) =>
+          hasPrefix(entry.key, keys.workspaces) ||
           hasPrefix(entry.key, keys.projects) ||
           hasPrefix(entry.key, everyEnvironment),
         { refetch, offScreenToo: refetch },

@@ -70,7 +70,13 @@ describe("NameDialog", () => {
     expect(nameInput()?.value).toBe("payments");
   });
 
-  async function openWith(action: (name: string) => Promise<void>) {
+  async function openWith(
+    action: (name: string, workspaceId?: string) => Promise<void>,
+    extraProps: {
+      workspaceOptions?: Array<{ label: string; value: string }>;
+      initialWorkspaceId?: string;
+    } = {},
+  ) {
     const onClose = vi.fn();
     const onSuccess = vi.fn();
     const state = reactive({ open: false });
@@ -83,6 +89,7 @@ describe("NameDialog", () => {
           title: "Rename",
           label: "Name",
           initialName: "payments",
+          ...extraProps,
           action,
           onClose,
           onSuccess,
@@ -178,5 +185,60 @@ describe("NameDialog", () => {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
 
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("omits workspace select when workspaceOptions is not provided", async () => {
+    const action = vi.fn(async () => undefined);
+    const { submit } = await openWith(action);
+
+    expect(document.body.querySelector("select")).toBeNull();
+    await submit("billing");
+    expect(action).toHaveBeenCalledWith("billing");
+  });
+
+  it("renders workspace select, preselects initialWorkspaceId, and submits workspaceId", async () => {
+    const action = vi.fn(async () => undefined);
+    const { submit, onClose, onSuccess } = await openWith(action, {
+      workspaceOptions: [
+        { label: "No workspace", value: "" },
+        { label: "blipsu", value: "wsp_blipsu" },
+        { label: "piarum", value: "wsp_piarum" },
+      ],
+      initialWorkspaceId: "wsp_piarum",
+    });
+
+    const select = document.body.querySelector<HTMLSelectElement>("select")!;
+    expect(select).not.toBeNull();
+    expect(select.value).toBe("wsp_piarum");
+
+    select.value = "wsp_blipsu";
+    select.dispatchEvent(new Event("change"));
+    await nextTick();
+
+    await submit("api");
+
+    expect(action).toHaveBeenCalledWith("api", "wsp_blipsu");
+    expect(onSuccess).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [
+      new ApiError(409, { PROJECT_PATH_IN_USE: "Path used." }),
+      "This workspace directory is already assigned to another project.",
+    ],
+    [
+      new ApiError(404, { WORKSPACE_NOT_FOUND: "Missing." }),
+      "Selected workspace was not found.",
+    ],
+  ])("maps workspace error code to a field message", async (cause, message) => {
+    const { submit, onClose } = await openWith(async () => {
+      throw cause;
+    });
+
+    await submit("api");
+
+    expect(document.body.textContent).toContain(message);
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

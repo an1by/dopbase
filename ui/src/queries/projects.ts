@@ -1,12 +1,19 @@
 import { defineQueryOptions, useQueryCache } from "@pinia/colada";
 import { listProjects } from "~/services/projects.api";
 import { listEnvironments } from "~/services/environments.api";
+import { listWorkspaces } from "~/services/workspaces.api";
 import type { SecretMetadata } from "~/services/secrets.api";
 import type { RunnerToken } from "~/services/tokens.api";
 import { keys } from "./keys";
 import { readQuery } from "./helpers";
 import { secretsQuery } from "./secrets";
 import { runnerTokensQuery } from "./tokens";
+
+/** Every workspace on the server. */
+export const workspacesQuery = defineQueryOptions({
+  key: keys.workspaces,
+  query: ({ signal }) => listWorkspaces(signal),
+});
 
 /** Every project the viewer reaches. */
 export const projectsQuery = defineQueryOptions({
